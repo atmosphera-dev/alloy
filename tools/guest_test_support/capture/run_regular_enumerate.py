@@ -8,7 +8,7 @@ Runs 'unbound', 'ungranted', 'granted', 'revoke' and Note (8) negative control
 trace coverage.
 """
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,7 @@ import subprocess
 import threading
 import urllib.parse
 
+from guest_test_support.ending_server import EndingServer
 from guest_test_support.report_token import ReportToken
 import enumerate_rules
 import trace_coverage
@@ -108,7 +109,7 @@ def run_case(binary, page_bytes, spec, case, trace):
             self.end_headers()
             self.wfile.write(page_bytes)
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with EndingServer(('127.0.0.1', 0), Handler) as server:
         srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
         srv_thread.start()
         url = f'http://127.0.0.1:{server.server_port}/enumerate_probe.html?mode={mode}'

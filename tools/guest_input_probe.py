@@ -524,10 +524,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         clipboard = NativeClipboard(stack, env, output, x11=bool(regular))
         seat = stack.enter_context(VirtualSeat(sock))
         seat.keyboard(layout)
-        server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', 0),
-                                                                     partial(Handler, fixture)))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        stack.callback(server.shutdown)
+        server = stack.enter_context(fixture.reports.serving(partial(Handler, fixture)))
         log = stack.enter_context((output / 'app.log').open('wb'))
         target = f'http://127.0.0.1:{server.server_port}{path}'
         env['WAYLAND_DEBUG'] = 'client'
@@ -646,7 +643,6 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         if bundle:
             for name in ('consumer.log', 'summary.json'):
                 (output / name).write_bytes((result / name).read_bytes())
-        fixture.reports.check()
         return parity_failures + clipboard_failures
 
 

@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 
+from guest_test_support.ending_server import EndingServer
 from workspace import namespace_prefix, temp_path, validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -64,9 +65,7 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2)+'\n')
 
 
-class Server(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-
+class Server(EndingServer):
     def __init__(self, evidence):
         super().__init__(('127.0.0.1', 0), Handler)
         self.paths = []
@@ -74,7 +73,8 @@ class Server(http.server.ThreadingHTTPServer):
         self.evidence = evidence
 
     def server_close(self):
-        """The probe ends with this, also after a failure. Then the history is written, once."""
+        """The probe ends with this, also after a failure. No request adds to the history any more
+        then, and it is written, once."""
         super().server_close()
         with self.events_lock:
             save(self.evidence/'requests.json', self.paths)

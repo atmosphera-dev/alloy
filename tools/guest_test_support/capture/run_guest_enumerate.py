@@ -205,42 +205,36 @@ def run_case(spec, out, probe, page_bytes, root):
             self.wfile.write(page_bytes)
 
     receipt = {}
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
-    srv_thread.start()
-    try:
-        case.wait('ready')
-        assert case.wait('filesystem')['value'] == 'unavailable'
-        assert case.wait('scratch')['value'] == 'verified-tmpfs'
-        sandbox = json.loads(case.wait('sandbox')['value'])
-        assert sandbox['route'] == 'userns' and sandbox['renderer']['seccomp'] == 2, sandbox
-        if mode != 'unbound':
-            case.send(f'bind {mode}')
-            assert case.wait('bound')['value'] == 'ok'
-        case.send(f'navigate http://127.0.0.1:{server.server_port}/enum?mode={mode}')
-        loaded = case.wait('load')
-        assert loaded['value'] == '200' and int(loaded['document']) > 0, loaded
-        if tracer_killed:
-            trace_coverage.kill_tracer(case.tracer)
-        case.wait('title', lambda e: e['value'] == 'ALLOY_ENUM_DONE', timeout=90)
-        reports.check()
-        assert result_holder['body'] is not None, 'missing /result POST'
-        receipt['page'] = json.loads(result_holder['body'].decode('utf-8'))
-        processes = OwnedProcesses(case.process.pid, out)
+    with reports.serving(Handler) as server:
         try:
-            assert {'supervisor', 'browser', 'renderer'} <= processes.live_roles(), processes.members
-            case.send('close')
-            terminal = case.wait('closed')
-            assert terminal['value'] == 'closed', terminal
-            processes.exited()
-            receipt['reaped'] = processes.members
+            case.wait('ready')
+            assert case.wait('filesystem')['value'] == 'unavailable'
+            assert case.wait('scratch')['value'] == 'verified-tmpfs'
+            sandbox = json.loads(case.wait('sandbox')['value'])
+            assert sandbox['route'] == 'userns' and sandbox['renderer']['seccomp'] == 2, sandbox
+            if mode != 'unbound':
+                case.send(f'bind {mode}')
+                assert case.wait('bound')['value'] == 'ok'
+            case.send(f'navigate http://127.0.0.1:{server.server_port}/enum?mode={mode}')
+            loaded = case.wait('load')
+            assert loaded['value'] == '200' and int(loaded['document']) > 0, loaded
+            if tracer_killed:
+                trace_coverage.kill_tracer(case.tracer)
+            case.wait('title', lambda e: e['value'] == 'ALLOY_ENUM_DONE', timeout=90)
+            assert result_holder['body'] is not None, 'missing /result POST'
+            receipt['page'] = json.loads(result_holder['body'].decode('utf-8'))
+            processes = OwnedProcesses(case.process.pid, out)
+            try:
+                assert {'supervisor', 'browser', 'renderer'} <= processes.live_roles(), processes.members
+                case.send('close')
+                terminal = case.wait('closed')
+                assert terminal['value'] == 'closed', terminal
+                processes.exited()
+                receipt['reaped'] = processes.members
+            finally:
+                processes.close()
         finally:
-            processes.close()
-    finally:
-        case.finish()
-        server.shutdown()
-        server.server_close()
-        srv_thread.join(timeout=10)
+            case.finish()
 
     receipt['trace'] = trace_coverage.check_trace(
         case.folder, 'trace', case.folder / 'stderr.log',

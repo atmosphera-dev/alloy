@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
@@ -60,6 +61,37 @@ class InputReports(Serving):
                 self.assertEqual(self.fixture.events('/us'), [])
                 with self.assertRaisesRegex(AssertionError, f'^{number} report'):
                     self.fixture.reports.check()
+
+
+class LateReports(unittest.TestCase):
+    def test_a_report_that_is_refused_while_the_server_ends_fails_the_case(self):
+        reports, entered = ReportToken(), threading.Event()
+
+        class Late(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                entered.set()
+                give_up = time.monotonic() + 20
+                while self.server.socket.fileno() != -1 and time.monotonic() < give_up:
+                    time.sleep(.01)
+                reports.admit(self, '')
+
+        with self.assertRaisesRegex(AssertionError, '^1 report'):
+            with reports.serving(Late) as server:
+                connection = http.client.HTTPConnection('127.0.0.1', server.server_port, timeout=30)
+                self.addCleanup(connection.close)
+                connection.request('POST', '/result', b'')
+                self.assertTrue(entered.wait(20))
+                reports.check()  # Nothing yet.
+
+    def test_a_failure_in_the_case_is_not_hidden(self):
+        reports = ReportToken()
+        with self.assertRaisesRegex(RuntimeError, 'the case failed'):
+            with reports.serving(http.server.BaseHTTPRequestHandler):
+                reports.refused = 1
+                raise RuntimeError('the case failed')
 
 
 class CloseRaceReports(Serving):

@@ -1,12 +1,19 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Tell the reports of a probe's own page from those of any other local process."""
+"""Tell the reports of a probe's own page from those of another page or of an earlier run."""
+from contextlib import contextmanager
 import hmac
 import secrets
+import threading
+
+from guest_test_support.ending_server import EndingServer
 
 
 class ReportToken:
-    """A secret of one run. The page sends it along with each report that decides a result."""
+    """A secret of one run. The page sends it along with each report that decides a result.
+
+    It keeps out reports of another page and of an earlier run, not a local process that reads
+    the page first: these servers listen on the loopback of a test machine only."""
 
     PLACEHOLDER = b'__ALLOY_REPORT_TOKEN__'
 
@@ -26,6 +33,17 @@ class ReportToken:
         self.refused += 1
         handler.send_error(403)
         return False
+
+    @contextmanager
+    def serving(self, handler):
+        """A server for `handler`. It counts the refused reports once the last request has ended."""
+        with EndingServer(('127.0.0.1', 0), handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+        self.check()
 
     def check(self):
         """Something else reported during this run, so its result says nothing."""

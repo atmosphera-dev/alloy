@@ -29,14 +29,11 @@
 #include <poll.h>
 #include <pulse/error.h>
 #include <sstream>
-#include <spawn.h>
 #include <span>
 #include <fcntl.h>
-#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
-extern char** environ;
 namespace alloy::reference {
 PictureCode Inspect(int width, int height, size_t stride,
                      const std::function<size_t(void*, size_t, size_t)>& read) {
@@ -111,28 +108,6 @@ std::vector<float> Interleaved(CefRefPtr<AlloyGuestAudioPacket> packet) {
       output[f * channels + c] = planar[c * frames + f];
   return output;
 }
-pid_t Spawn(std::vector<std::string> args, int input, const std::string& log) {
-  int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-  if (fd < 0) return -1;
-  posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO);
-  posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
-  if (input >= 0) posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO);
-  std::vector<char*> argv;
-  for (auto& arg : args) argv.push_back(arg.data());
-  argv.push_back(nullptr);
-  pid_t pid = -1;
-  int error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-  posix_spawn_file_actions_destroy(&actions); close(fd);
-  return error ? -1 : pid;
-}
-bool Wait(pid_t pid) {
-  int status = 0;
-  if (pid < 0) return false;
-  while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return false; }
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
 // The default page writes its pointer-down ordinal and coordinates in three
 // opaque pixels. Decode only the immutable frame, never a live DOM query.
 uint64_t ClickMarker(const Picture& picture) {
@@ -154,8 +129,8 @@ class Player::State {
   bool Start(std::string root, std::function<uint64_t()> clock, Report report,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
              WaylandWindow::Resize resize, bool display_only, Report receipt) {
-    if (started_ || (display_only && (!wayland_window || interactive)) || !CreateOutputDirectory(root)) return false;
-    root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
+    if (started_ || (display_only && (!wayland_window || interactive)) || !directory_.Make(root)) return false;
+    now_ = std::move(clock); report_ = std::move(report);
     receipt_ = std::move(receipt);
     timing_ = std::move(timing);
     wayland_window_ = wayland_window;
@@ -171,11 +146,11 @@ class Player::State {
       cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
       return playback_prepared_ && !failed_;
     }
-    presented_.open(root_ + "/presented.jsonl");
-    if (!display_only_) recorded_.open(root_ + "/recorded.jsonl");
-    playback_.open(root_ + "/playback.jsonl"); monitor_.open(root_ + "/monitor.jsonl");
-    monitor_pcm_.open(root_ + "/monitor.f32", std::ios::binary);
-    if (!display_only_) audio_.open(root_ + "/audio.f32", std::ios::binary);
+    directory_.Open(presented_, "presented.jsonl");
+    if (!display_only_) directory_.Open(recorded_, "recorded.jsonl");
+    directory_.Open(playback_, "playback.jsonl"); directory_.Open(monitor_, "monitor.jsonl");
+    directory_.Open(monitor_pcm_, "monitor.f32", std::ios::binary);
+    if (!display_only_) directory_.Open(audio_, "audio.f32", std::ios::binary);
     if (!presented_ || !playback_ || !monitor_ || !monitor_pcm_ ||
         (!display_only_ && (!recorded_ || !audio_))) return false;
     started_ = true;
@@ -358,8 +333,8 @@ class Player::State {
     monitor_pcm_.close();
     bool muxed = false;
     if (encoded && audio_samples_ && video_frames_) {
-      muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_admission_base_),
-                         -1, root_ + "/muxer.log"));
+      muxed = Wait(directory_.Spawn(RecordingMuxArguments(OutputDirectory::kInChild, video_base_, audio_admission_base_),
+                                    -1, "muxer.log"));
     }
     std::ostringstream result;
     result << ",\"encoded\":" << (encoded ? "true" : "false") << ",\"muxed\":" << (muxed ? "true" : "false")
@@ -383,7 +358,7 @@ class Player::State {
            << ",\"failed\":" << (failed_ ? "true" : "false");
     const auto fields = result.str();
     if (receipt_) receipt_("player-result", fields);
-    std::ofstream(root_ + "/result.json") << '{' << fields.substr(1) << "}\n";
+    directory_.Write("result.json", "{" + fields.substr(1) + "}\n");
     started_ = false;
     return (display_only_ ? !output_lost_ : encoded && muxed) && !failed_;
   }
@@ -462,7 +437,8 @@ class Player::State {
     return true;
   }
   void WriteAudioObservations() {
-    std::ofstream log(root_ + "/audio-observations.jsonl");
+    std::ofstream log;
+    directory_.Open(log, "audio-observations.jsonl");
     auto write = [&](const auto& observations, const char* channel) {
       for (const auto& value : observations)
         log << '{' << AudioObservationFields(value, channel).substr(1) << "}\n";
@@ -503,7 +479,8 @@ class Player::State {
   void WriteLiveAudioSheds() {
     // Finish owns reporting, after the writer has stopped, even for a window
     // without recording. Keep the same structured event in the proof file.
-    std::ofstream log(root_ + "/live-audio-shed.jsonl");
+    std::ofstream log;
+    directory_.Open(log, "live-audio-shed.jsonl");
     for (const auto& row : live_audio_sheds_) {
       if (receipt_) receipt_("playback-shed", ",\"app_us\":" + std::to_string(row.app_us) +
           ",\"generation\":" + std::to_string(row.generation) + ",\"omitted_reference_start_us\":" +
@@ -819,7 +796,7 @@ class Player::State {
     const auto identity = indices + names;
     const std::string mode = ",\"mode\":\"sink-input-on-selected-sink\"";
     if (receipt_) receipt_("monitor-route", mode + identity);
-    std::ofstream(root_ + "/monitor-route.json") << '{' << mode.substr(1) << identity << "}\n";
+    directory_.Write("monitor-route.json", "{" + mode.substr(1) + identity + "}\n");
     report_("audio-monitor", identity);
     auto emit = [&](const std::string& fields) {
       if (receipt_) receipt_("monitor-sample", fields + indices);
@@ -1042,7 +1019,7 @@ class Player::State {
       { std::lock_guard lock(mutex_); clear = ClearTiming(); }
       if (timing_ && clear.document) timing_(clear);
     };
-    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; },
+    if (!window_.Run(directory_, now_, select, presented, report_, [this] { return stopping_ || failed_; },
                      reset, interactive_, resize_))
       Fail("native-wayland-presentation");
   }
@@ -1274,10 +1251,10 @@ class Player::State {
     const auto suffix = std::to_string(video_segments_.size());
     const auto file = "video-part-" + suffix + ".mkv";
     const auto log = video_segments_.empty() ? "encoder.log" : "encoder-" + suffix + ".log";
-    const auto encoder = Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts", "-f", "matroska", "-i", "pipe:0",
+    const auto encoder = directory_.Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts", "-f", "matroska", "-i", "pipe:0",
         "-an", "-c:v", "libx264rgb", "-preset", "ultrafast", "-crf", "0", "-pix_fmt", "bgr0",
         "-x264-params", "repeat-headers=1", "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
-        "-g", "60", "-threads", "8", root_ + "/" + file}, pipe[0], root_ + "/" + log);
+        "-g", "60", "-threads", "8", OutputDirectory::kInChild + ("/" + file)}, pipe[0], log);
     close(pipe[0]); video_pipe_ = pipe[1];
     if (encoder < 0) { CloseVideoPipe(); return false; }
     encoders_.push_back(encoder);
@@ -1294,9 +1271,10 @@ class Player::State {
     encoders_.clear();
     if (!ok || failed_) return false;
     if (video_segments_.size() == 1)
-      return rename((root_ + "/" + video_segments_[0].file).c_str(), (root_ + "/video.mkv").c_str()) == 0;
-    const std::string path = root_ + "/video-parts.ffconcat";
-    std::ofstream list(path);
+      return directory_.Rename(video_segments_[0].file, "video.mkv");
+    const std::string parts = "video-parts.ffconcat", in_child = std::string(OutputDirectory::kInChild) + "/";
+    std::ofstream list;
+    directory_.Open(list, parts);
     list << "ffconcat version 1.0\n";
     for (size_t i = 0; i < video_segments_.size(); ++i) {
       const auto& part = video_segments_[i];
@@ -1306,10 +1284,10 @@ class Player::State {
     }
     list.close();
     if (!list) return false;
-    const bool joined = Wait(Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
-        "-f", "concat", "-safe", "1", "-i", path, "-c:v", "copy", root_ + "/video.mkv"},
-        -1, root_ + "/video-concat.log"));
-    if (joined) for (const auto& part : video_segments_) unlink((root_ + "/" + part.file).c_str());
+    const bool joined = Wait(directory_.Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
+        "-f", "concat", "-safe", "1", "-i", in_child + parts, "-c:v", "copy", in_child + "video.mkv"},
+        -1, "video-concat.log"));
+    if (joined) for (const auto& part : video_segments_) directory_.Remove(part.file);
     return joined;
   }
   std::atomic<bool> started_{false};
@@ -1321,7 +1299,7 @@ class Player::State {
   std::mutex& mutex_ = queue_locks_.StateMutex();
   std::condition_variable cv_;
   std::condition_variable playback_cv_, record_audio_cv_;
-  std::string root_;
+  OutputDirectory directory_;
   std::function<uint64_t()> now_;
   Report report_, receipt_;
   Timing timing_;

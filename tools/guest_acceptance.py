@@ -21,7 +21,7 @@ import tempfile
 sys.dont_write_bytecode = True
 from ark_media_test import verify_bundle
 from guest_stream_probe import GPU_STREAM_CHECKS, STREAM_PASS
-from guest_test_support.sdk_compile import compile_consumer
+from guest_test_support.sdk_compile import check_program, compile_consumer
 from package_sdk_linux import EXCLUDED_CEF_HEADERS, EXCLUDED_CEF_SYMBOLS, SDK_API_HASH, stage_sdk_headers
 from workspace import runtime_lock, temp_path, validate_output, workspace_path
 
@@ -224,13 +224,18 @@ BUILD_TARGETS = (
     'libcef', 'libcef_dll_wrapper', 'alloy_guest_host', 'alloy_guest_engine',
     'alloy_guest_sdk_consumer', 'alloy_guest_stream_consumer', 'alloy_guest_media_consumer',
     'alloy_guest_accessibility_consumer', 'alloy_guest_integration_consumer',
-    'alloy_guest_devtools_consumer',
+    'alloy_guest_devtools_consumer', 'alloy_regular_input_probe',
     'alloy_guest_render_grant_fixture', 'alloy_native_grants_unittests', 'cefclient',
     'leveldb_leveldbutil', 'alloy_profile_cpp_consumer', 'alloy_keyring_consumer',
     'alloy_encrypted_context_consumer', 'alloy_encrypted_record_delete_consumer',
     'alloy_guest_settings_consumer', 'alloy_local_state_consumer', 'alloy_site_settings_consumer',
     *UNIT_ROWS,
 )
+# Programs that some runner under tools/tests builds or expects, and that no build target and
+# no probe of this file compiles.
+REFERENCE_PROGRAMS = tuple(sorted(path for pattern in (
+    'tests/*.c', 'tests/*.cc', 'testdata/reference-*.c', 'testdata/reference-*.cc', 'testdata/presentation-timing.cc',
+) for path in TOOLS.glob(pattern)))
 UNIT_GUARD_LOG_SWITCHES = {
     'alloy_api_compatibility_unittests': '--alloy-test-log-dir',
     'alloy_navigation_mock_unittests': '--alloy-mock-log-dir',
@@ -742,12 +747,20 @@ def complete_receipt(kind, identity, rows, out, evidence, manifest_path, *, sdk_
     print(receipt['status'], flush=True)
 
 
+def check_reference_programs(out, evidence):
+    logs = evidence / 'reference-programs'
+    logs.mkdir()
+    broken = [path.name for path in REFERENCE_PROGRAMS if not check_program(path, out, logs / (path.name + '.log'))]
+    require(not broken, f'Programs that no longer compile: {", ".join(broken)}; see {logs}')
+
+
 def run_runtime_check(args, out, evidence, lock_fd):
     host = platform.node()
     context = dict(out=out, host=host, tools=TOOLS, alloy_data_dir=args.alloy_data_dir.resolve(),
                    render_node=args.render_node, strace=args.strace)
     if args.check == 'cpu':
         identity = prepare(out, evidence, BUILD_TARGETS, args.source_manifest, lock_fd=lock_fd)
+        check_reference_programs(out, evidence)
         sdk_dir = evidence / 'sdk-examples'
         sdk_dir.mkdir()
         sdk_examples = run_sdk_examples(out, sdk_dir)

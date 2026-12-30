@@ -173,6 +173,19 @@ Completion methods may be called from app I/O threads; metadata getters are
 queued back to that sequence before sending the reply. A true return means queue
 admission, not consumer completion. Invalid results retire the request.
 
+`CanRead()` and `CanWrite()` hold in the app's process too, whatever the guest asks.
+Before each `OnOperation` the library asks the file, and answers `denied` itself
+when the operation needs what the file does not allow. The app hears nothing of it:
+
+| # | Operation | Needs |
+|---:|---|---|
+| 1 | `read`, `entries`, `child-file`, `child-directory`, `permission` to read | `CanRead()` |
+| 2 | `open-write`, `write`, `truncate`, `close`, `abort`, `remove`, `child-entry`, `rename`, `move`, `permission` to write, everything with `GetCreate()` | `CanWrite()`; for `rename` and `move` also that of the destination, which has to belong to the same document |
+| 3 | `stat`, `compare`, `resolve` | Nothing |
+| 4 | Any other kind | Always denied |
+
+A write transaction is a file of its own: its `CanWrite()` has to be true.
+
 Each app entry has an opaque `GetIdentifier()` identity (use
 `AlloyCreateGuestFileIdentity()`) and canonical opaque ancestor identities, root
 first. Preserve these when returning the same entry from a different picker or

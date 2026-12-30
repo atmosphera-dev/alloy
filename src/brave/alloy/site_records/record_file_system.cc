@@ -1339,8 +1339,7 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
         new RecordFileSystem(std::move(impl)));
   } else {
     // The next creation does this again if it can't be done now.
-    impl.reset();
-    std::ignore = ObjectDirectory::RemoveUnfinished(unfinished);
+    std::ignore = impl->root->RemoveUnfinished();
   }
   return status;
 }

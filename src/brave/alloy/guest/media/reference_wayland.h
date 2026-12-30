@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 #include "brave/alloy/guest/media/reference_pixels.h"
+#include "brave/alloy/guest/media/reference_player_io.h"
 #include "brave/alloy/guest/media/reference_window_geometry.h"
 namespace alloy::reference {
 class ClipboardRequests;
@@ -159,7 +160,8 @@ class WaylandWindow {
   void Wake();
   // Only after Run has returned and its thread has joined.
   bool WriteLog();
-  bool Run(const std::string& root, Clock clock, Select select, Presented presented,
+  // |directory| takes the log and has to outlive this window.
+  bool Run(const OutputDirectory& directory, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop, std::function<void()> timing_reset = {},
            std::shared_ptr<InteractiveWindow> interactive = {}, Resize resize = {});
  private:

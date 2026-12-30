@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 
+from guest_test_support.ending_server import EndingServer
 from workspace import namespace_prefix, temp_path, validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -64,6 +65,21 @@ def save(path, value):
     path.write_text(json.dumps(value, indent=2)+'\n')
 
 
+class Server(EndingServer):
+    def __init__(self, evidence):
+        super().__init__(('127.0.0.1', 0), Handler)
+        self.paths = []
+        self.events_lock = threading.Lock()
+        self.evidence = evidence
+
+    def server_close(self):
+        """The probe ends with this, also after a failure. No request adds to the history any more
+        then, and it is written, once."""
+        super().server_close()
+        with self.events_lock:
+            save(self.evidence/'requests.json', self.paths)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -71,7 +87,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.events_lock:
             self.server.paths.append(self.path)
-            save(self.server.evidence/'requests.json', self.server.paths)
         body = PAGE if self.path=='/page' else SCRIPTS.get(self.path, b'')
         self.send_response(200)
         self.send_header('Content-Type', 'text/html' if self.path=='/page' else 'application/javascript')
@@ -106,11 +121,7 @@ def main():
     save(evidence/'isolation.json',dict(interfaces=interfaces,routes=routes,
          netns=os.readlink('/proc/self/ns/net'),uid=os.geteuid()))
     print('WORKER_PROBE_EVIDENCE',evidence,flush=True)
-    server = http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
-    server.daemon_threads=True
-    server.paths=[]
-    server.events_lock=threading.Lock()
-    server.evidence=evidence
+    server = Server(evidence)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     with socket.socket() as s:
         s.bind(('127.0.0.1',0)); port=s.getsockname()[1]

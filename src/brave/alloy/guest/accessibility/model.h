@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "base/functional/function_ref.h"
 #include "base/values.h"
 namespace alloy::guest::accessibility {
 // Portable app-side validation. A gap invalidates action admission until a new
@@ -34,6 +35,10 @@ class Model {
   std::map<std::string, Tree> trees_;
 };
 bool ValidateTree(const base::DictValue& tree);
+// Whether the way up from every one of |ids| ends. |parent| names the next one, or
+// null at the end. It is asked once for each, however deep they are nested.
+bool AllParentsEnd(const std::vector<std::string>& ids,
+                   base::FunctionRef<const std::string*(const std::string&)> parent);
 
 // Checked atomic multipart delivery; peer-supplied sizes never cause an eager
 // allocation. The existing envelope bounds each part, not the whole forest.

@@ -133,7 +133,8 @@ TEST(GuestReferenceWayland, PendingAcquireFenceCannotHideConfigureTimeout) {
   uint64_t now = 0;
   int ticks = 0, selections = 0;
   bool timeout = false;
-  EXPECT_FALSE(window.Run("", [&] { return now; },
+  const OutputDirectory none;
+  EXPECT_FALSE(window.Run(none, [&] { return now; },
       [&](uint64_t) { ++selections; return picture; },
       [](const auto&, const auto&) { ADD_FAILURE() << "Unexpected presentation"; },
       [&](std::string event, std::string) { timeout |= event == "display-error"; },

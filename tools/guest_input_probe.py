@@ -19,6 +19,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from ark_media_test import MediaClient, ScratchTracker, environment
 from bundle_interactive_harness import BundleInteractiveRun
@@ -26,6 +27,7 @@ from guest_test_support.media.devices import AudioService
 from guest_test_support.media.input_checks import check_input
 from guest_test_support.media.input_wayland import VirtualSeat
 from guest_test_support.media.selection_fixture import SelectionFixture
+from guest_test_support.report_token import ReportToken
 from workspace import is_build_host, temp_path, validate_output, workspace_path
 
 
@@ -99,7 +101,8 @@ class Fixture:
     def __init__(self, fixture, evidence):
         page = Path(__file__).parent / 'guest_test_support/media'
         logger = (page / 'input_observer.js').read_bytes().replace(b'</script>', b'<\\/script>')
-        self.page = fixture.read_bytes() + b'\n<script>\n' + logger + b'\n</script>\n'
+        self.reports = ReportToken()
+        self.page = self.reports.page(fixture.read_bytes() + b'\n<script>\n' + logger + b'\n</script>\n')
         self.rows = []
         self.evidence = evidence
         self.lock = threading.Lock()
@@ -140,8 +143,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print(message % args, file=log)
 
     def do_POST(self):
-        if self.path != '/event':
+        url = urlsplit(self.path)
+        if url.path != '/event':
             self.send_error(404)
+            return
+        if not self.fixture.reports.admit(self, parse_qs(url.query).get('report', [''])[0]):
             return
         self.fixture.observe(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
         self.send_response(204)
@@ -467,7 +473,7 @@ def regular_retirement(seat, ready, env, fixture, path, case):
     def resize(_):
         sway_command(env, '[app_id="alloy-m4-reference"] floating enable, resize set 850 480')
         resized = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'resized' and
-                                     r['seq'] > held['seq'] and r['size'] == [1700, 960]), None), case)
+                                     r['seq'] > held['seq'] and r['size'] == [850, 480]), None), case)
         await_input_target(seat, fixture, path, case, resized['seq'], 500, 200)
 
     balanced = check_held_key(seat, fixture, path, case, resize)
@@ -518,10 +524,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         clipboard = NativeClipboard(stack, env, output, x11=bool(regular))
         seat = stack.enter_context(VirtualSeat(sock))
         seat.keyboard(layout)
-        server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', 0),
-                                                                     partial(Handler, fixture)))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        stack.callback(server.shutdown)
+        server = stack.enter_context(fixture.reports.serving(partial(Handler, fixture)))
         log = stack.enter_context((output / 'app.log').open('wb'))
         target = f'http://127.0.0.1:{server.server_port}{path}'
         env['WAYLAND_DEBUG'] = 'client'

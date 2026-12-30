@@ -67,6 +67,20 @@ def setup(d):
         run(['ip', 'netns', 'exec', l['ns'], 'sysctl', '-w',
              'net.ipv6.conf.all.disable_ipv6=1', 'net.ipv6.conf.default.disable_ipv6=1'])
         l['guest_mac'] = json.loads(run(['ip','netns','exec',l['ns'],'ip','-j','link','show',l['peer']]).stdout)[0]['address']
+    (d / 'gate.nft').write_text('\n'.join(gate_rules(nat)) + '\n')
+    run(['nft', '--check', '-f', d / 'gate.nft'])
+    run(['nft', '-f', d / 'gate.nft'])
+    run(['sysctl', '-w', 'net.ipv4.ip_forward=1'])
+    after = ipv4_settings()
+    settings = json.loads((d / 'host-settings.json').read_text())
+    settings['task_changed_sysctls'] = {k: v for k, v in before.items() if k in after and after[k] != v}
+    save(d / 'host-settings.json', settings)
+    save(d / 'network-ready.json', dict(time=now(), lanes=LANES, table=TABLE))
+
+
+def gate_rules(nat):
+    """The rules of all lanes. `nat` is the host's own address outside."""
+    sealed = f'{{10.77.0.0/16,{nat}}}'
     rows = [f'table inet {TABLE} {{', 'chain count { type filter hook prerouting priority -160; policy accept;']
     for l in LANES:
         mapping=classes()
@@ -86,7 +100,10 @@ def setup(d):
     rows += [f'oifname {{ {interfaces} }} ct state established,related accept',
              f'oifname {{ {interfaces} }} counter log prefix "alloy-inbound " group 77 drop', '}',
              'chain prerouting { type nat hook prerouting priority dstnat; policy accept;']
-    rows += [f'iifname "{l["veth"]}" tcp dport {{80,443}} counter redirect to :{l["port"]}' for l in LANES if l['mode'] == 'observe']
+    # Only what the seal below does not hold back: the proxy connects from the host
+    # and would reach the host's own services for the lane.
+    rows += [f'iifname "{l["veth"]}" ip daddr != {sealed} fib daddr type != local tcp dport {{80,443}} counter redirect to :{l["port"]}'
+             for l in LANES if l['mode'] == 'observe']
     rows += ['}', 'chain nat { type nat hook postrouting priority srcnat; policy accept;']
     for l in LANES:
         lo = 62000 + (l['n'] - 1) * 500
@@ -105,20 +122,13 @@ def setup(d):
                  f'meta nfproto ipv6 counter log prefix "{prefix}ipv6 " group 77 drop']
         if l['mode'] == 'observe':
             rows += [f'ct status dnat tcp dport {l["port"]} counter log prefix "{prefix}proxy " group 77 accept',
-                     f'ip daddr {{10.77.0.0/16,{nat}}} counter log prefix "{prefix}host-seal " group 77 drop',
+                     f'ip daddr {sealed} counter log prefix "{prefix}host-seal " group 77 drop',
+                     f'fib daddr type local counter log prefix "{prefix}host-seal " group 77 drop',
                      f'counter log prefix "{prefix}outside " group 77 accept']
         else:
             rows += [f'counter log prefix "{prefix}drop " group 77 drop']
         rows += ['}']
-    (d / 'gate.nft').write_text('\n'.join([*rows, '}']) + '\n')
-    run(['nft', '--check', '-f', d / 'gate.nft'])
-    run(['nft', '-f', d / 'gate.nft'])
-    run(['sysctl', '-w', 'net.ipv4.ip_forward=1'])
-    after = ipv4_settings()
-    settings = json.loads((d / 'host-settings.json').read_text())
-    settings['task_changed_sysctls'] = {k: v for k, v in before.items() if k in after and after[k] != v}
-    save(d / 'host-settings.json', settings)
-    save(d / 'network-ready.json', dict(time=now(), lanes=LANES, table=TABLE))
+    return [*rows, '}']
 
 
 def services(d, runtime):

@@ -8,7 +8,7 @@ Runs 'unbound', 'ungranted', 'granted', 'revoke' and Note (8) negative control
 trace coverage.
 """
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 from pathlib import Path
@@ -17,6 +17,8 @@ import subprocess
 import threading
 import urllib.parse
 
+from guest_test_support.ending_server import EndingServer
+from guest_test_support.report_token import ReportToken
 import enumerate_rules
 import trace_coverage
 
@@ -34,6 +36,8 @@ def run_case(binary, page_bytes, spec, case, trace):
     mode, tracer_killed = trace_coverage.split_mode(spec)
     ack_queue = queue.Queue()
     proc_holder = {'proc': None}
+    reports = ReportToken()
+    page_bytes = reports.page(page_bytes)
     stash_holder = {'body': b'null'}
     lines = []
 
@@ -43,6 +47,9 @@ def run_case(binary, page_bytes, spec, case, trace):
 
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ('/stash', '/result') and not reports.admit(
+                    self, urllib.parse.parse_qs(parsed.query).get('report', [''])[0]):
+                return
             if parsed.path == '/stash':
                 length = int(self.headers.get('Content-Length', '0'))
                 stash_holder['body'] = self.rfile.read(length)
@@ -102,7 +109,7 @@ def run_case(binary, page_bytes, spec, case, trace):
             self.end_headers()
             self.wfile.write(page_bytes)
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with EndingServer(('127.0.0.1', 0), Handler) as server:
         srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
         srv_thread.start()
         url = f'http://127.0.0.1:{server.server_port}/enumerate_probe.html?mode={mode}'
@@ -158,9 +165,9 @@ def run_case(binary, page_bytes, spec, case, trace):
     result = json.loads(rows[-1].removeprefix('ALLOY_ENUM_RESULT ')) if rows else None
     faults = [line for line in lines if 'ALLOY_CAPTURE_FIXTURE_FAULT' in line]
     rules_ok, detail = JUDGES[mode](result)
-    case_ok = code == 0 and not faults and rules_ok and traced
+    case_ok = code == 0 and not faults and rules_ok and traced and not reports.refused
     print(spec, f'exit={code}', f'rules={rules_ok}', f'traced={traced}',
-          f'faults={len(faults)}', flush=True)
+          f'faults={len(faults)}', f'refused_reports={reports.refused}', flush=True)
     return case_ok, {'exit': code, 'rules_ok': rules_ok, 'traced': traced,
                      'faults': faults, 'detail': detail, 'result': result}
 

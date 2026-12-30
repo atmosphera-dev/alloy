@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -183,6 +184,7 @@ class RuntimeGateTest(unittest.TestCase):
              patch.object(acceptance, 'source_identity', return_value=self.identity['source']), \
              patch.object(acceptance, 'validate_receipt'), \
              patch.object(acceptance, 'run_sdk_examples', return_value={}), \
+             patch.object(acceptance, 'check_reference_programs'), \
              patch.object(acceptance, 'cpu_rows', side_effect=cpu_rows), \
              patch.object(acceptance, 'run_probe', side_effect=probe), \
              patch.object(acceptance, 'run_logged'), \
@@ -373,6 +375,37 @@ class ProducerReceiptTest(unittest.TestCase):
                                                'result_sha256': acceptance.digest(result)}))
                 with self.assertRaisesRegex(ValueError, 'required passing stream case'):
                     acceptance.stream_run_proof(name, source, self.evidence, identity, summary, gpu)
+
+
+class EverythingIsBuiltTest(unittest.TestCase):
+    # Built by the list of the release round, which is kept outside of this repository.
+    RELEASE_ROUND = {
+        'alloy_app_network_boundary_unittests', 'alloy_app_network_unittests', 'alloy_browser_creation_consumer',
+        'alloy_embedded_profile_consumer', 'alloy_encrypted_adblock_consumer', 'alloy_encrypted_ssl_consumer',
+        'alloy_guard_boundary_unittests', 'alloy_profile_auto_lock_consumer', 'alloy_reference_audio_quantization',
+        'alloy_status_boundary_unittests', 'alloy_status_unittests', 'alloy_windowed_retirement_consumer',
+    }
+
+    def test_no_program_of_ours_is_missing_in_every_list(self):
+        targets = set()
+        for path in (acceptance.REPO / 'src/brave/alloy').rglob('BUILD.gn'):
+            targets |= set(re.findall(r'^ *(?:test|executable)\("([^"]+)"\)', path.read_text(), re.M))
+        self.assertIn('alloy_regular_input_probe', targets)
+        self.assertEqual(targets - set(acceptance.BUILD_TARGETS), self.RELEASE_ROUND)
+
+    def test_a_program_that_does_not_compile_is_named_after_all_were_tried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence, tried = Path(directory), []
+
+            def check(source, out, log):
+                tried.append(source)
+                return source.name != 'reference_wayland_probe.cc'
+
+            with patch.object(acceptance, 'check_program', check), \
+                    self.assertRaisesRegex(ValueError, 'no longer compile: reference_wayland_probe.cc;'):
+                acceptance.check_reference_programs(evidence, evidence)
+        self.assertEqual(tuple(tried), acceptance.REFERENCE_PROGRAMS)
+        self.assertIn('reference-hidden.cc', {path.name for path in tried})
 
 
 class SourceManifestTest(unittest.TestCase):

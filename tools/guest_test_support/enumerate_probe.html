@@ -10,7 +10,7 @@ const phase = params.get('phase') || 'initial';
 async function report(result) {
   const payload = JSON.stringify(result);
   try {
-    await fetch('/result', {
+    await fetch('/result?report=__ALLOY_REPORT_TOKEN__', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: payload,
@@ -84,7 +84,7 @@ async function action(name) {
 }
 
 async function saveStash(obj) {
-  const res = await fetch('/stash', {
+  const res = await fetch('/stash?report=__ALLOY_REPORT_TOKEN__', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(obj),

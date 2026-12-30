@@ -68,6 +68,8 @@ struct VideoFramePool::Slot {
   VideoFrameFormat format{};
   uint64_t token = 0;
   unsigned written_planes = 0;
+  // A mute came while the app held this frame, so it is never delivered.
+  bool withheld = false;
 };
 
 VideoFramePool::VideoFramePool(guest::Owner owner,
@@ -189,6 +191,7 @@ std::optional<VideoFrameSlot> VideoFramePool::Acquire(VideoFrameFormat format) {
   slot.layout = *layout;
   slot.format = format;
   slot.written_planes = 0;
+  slot.withheld = false;
   slot.token = next_token_++;
   slot.state = Slot::State::kAcquired;
   return VideoFrameSlot{{owner_, slot.token, i}, format};
@@ -226,10 +229,13 @@ bool VideoFramePool::WritePlane(VideoFrameCredit credit,
       src.size() < src_bytes) {
     return false;
   }
-  auto storage = slot->Bytes();
-  for (size_t row = 0; row < rows; ++row) {
-    storage.subspan(dst.offset + row * dst.stride, row_bytes)
-        .copy_from(src.subspan(row * src_stride, row_bytes));
+  slot->withheld |= muted_;
+  if (!slot->withheld) {
+    auto storage = slot->Bytes();
+    for (size_t row = 0; row < rows; ++row) {
+      storage.subspan(dst.offset + row * dst.stride, row_bytes)
+          .copy_from(src.subspan(row * src_stride, row_bytes));
+    }
   }
   slot->written_planes |= 1u << plane;
   return true;
@@ -248,7 +254,7 @@ VideoFramePool::SubmitResult VideoFramePool::Submit(VideoFrameCredit credit) {
     ++dropped_;
     return SubmitResult::kInvalid;
   }
-  if (muted_) {
+  if (muted_ || slot->withheld) {
     slot->state = Slot::State::kFree;
     ++dropped_;
   } else {
@@ -262,7 +268,20 @@ bool VideoFramePool::SetMuted(bool muted) {
     return false;
   }
   muted_ = muted;
+  if (muted_) {
+    WithholdHeldFrames();
+  }
   return true;
+}
+
+void VideoFramePool::WithholdHeldFrames() {
+  for (auto& slot : slots_) {
+    if (slot->state == Slot::State::kAcquired ||
+        slot->state == Slot::State::kInvalid) {
+      slot->withheld = true;
+      std::ranges::fill(slot->Bytes(), 0);
+    }
+  }
 }
 
 std::optional<VideoFrameFormat> VideoFramePool::FormatOf(

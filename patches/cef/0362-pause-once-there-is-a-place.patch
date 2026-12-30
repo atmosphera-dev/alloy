@@ -22,7 +22,7 @@ index 9bd3d65..fa77034 100644
            return;
          }
          item->Pause();
-@@ -288,16 +285,10 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {
+@@ -288,16 +285,7 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {
  
      if (manager_) {
        DownloadItem* item = manager_->GetDownload(download_id_);
@@ -36,14 +36,11 @@ index 9bd3d65..fa77034 100644
 -              base::BindOnce(&CefDownloadItemCallbackImpl::DoResume, this));
 -          return;
 -        }
-+      if (item && alloy::downloads::WaitsForPlace(*item)) {
-+        // It isn't paused yet, see DoPause.
-+        alloy::downloads::SetPauseWish(*item, false);
-+      } else if (item && item->CanResume()) {
++      if (item && alloy::downloads::ResumesNow(*item)) {
          item->Resume(true);
        }
      }
-@@ -329,6 +320,13 @@ CefDownloadManagerDelegateImpl::~CefDownloadManagerDelegateImpl() {
+@@ -329,6 +317,13 @@ CefDownloadManagerDelegateImpl::~CefDownloadManagerDelegateImpl() {
  }
  
  void CefDownloadManagerDelegateImpl::OnDownloadUpdated(DownloadItem* download) {

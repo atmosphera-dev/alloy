@@ -102,11 +102,12 @@ TEST_F(AdBlockGenerationTest, QueuedStaleDATWriteCannotPublishAndRevocationStill
       nullptr,issuer.Issue(StorePurpose::kProfileCustomFilters),&storage));std::vector<FileStatus> errors;
   brave_shields::AdBlockDATCacheManager cache(MakeProfileFilterDATBackend(storage,
       base::SequencedTaskRunner::GetCurrentDefault(),base::BindLambdaForTesting([&](FileStatus s){errors.push_back(s);})));
-  auto stale=std::make_shared<Epoch>();cache.WriteDATFile(false,{1,2,3},stale);stale->Revoke();
-  task_environment()->RunUntilIdle();DATFileDataBuffer bytes;EXPECT_EQ(FileStatus::kNotFound,storage->Read("dat-additional",&bytes));
-  EXPECT_TRUE(errors.empty());auto fresh=std::make_shared<Epoch>();cache.WriteDATFile(false,{4,5,6},fresh);
-  task_environment()->RunUntilIdle();EXPECT_EQ(FileStatus::kOk,storage->Read("dat-additional",&bytes));
-  EXPECT_EQ(DATFileDataBuffer({4,5,6}),bytes);issuer.Revoke();cache.WriteDATFile(false,{7,8,9},fresh);
+  const std::string identity(brave_shields::kSnapshotIdentitySize,'i');
+  auto stale=std::make_shared<Epoch>();cache.WriteSnapshot(false,identity,{1,2,3},stale);stale->Revoke();
+  task_environment()->RunUntilIdle();DATFileDataBuffer bytes;EXPECT_EQ(FileStatus::kNotFound,storage->Read("dat-snapshot-additional",&bytes));
+  EXPECT_TRUE(errors.empty());auto fresh=std::make_shared<Epoch>();cache.WriteSnapshot(false,identity,{4,5,6},fresh);
+  task_environment()->RunUntilIdle();EXPECT_EQ(FileStatus::kOk,storage->Read("dat-snapshot-additional",&bytes));
+  EXPECT_EQ(brave_shields::PackSnapshot(identity,DATFileDataBuffer({4,5,6})),bytes);issuer.Revoke();cache.WriteSnapshot(false,identity,{7,8,9},fresh);
   task_environment()->RunUntilIdle();ASSERT_EQ(1u,errors.size());EXPECT_EQ(FileStatus::kDenied,errors[0]);
 }
 }  // namespace

@@ -19,7 +19,6 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
   using Parse=base::OnceCallback<void(rust::Box<adblock::FilterSet>*)>;
   using Loaded=base::OnceCallback<void(Parse)>;
   AdBlockFiltersProviderManager();
-  explicit AdBlockFiltersProviderManager(bool use_dat_cache);
   ~AdBlockFiltersProviderManager() override;
   AdBlockFiltersProviderManager(const AdBlockFiltersProviderManager&)=delete;
   AdBlockFiltersProviderManager& operator=(const AdBlockFiltersProviderManager&)=delete;
@@ -33,7 +32,6 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
   std::string GetNameForDebugging() override;
   const base::flat_set<raw_ptr<AdBlockFiltersProvider>>& GetProviders(bool is_default) const;
  private:
-  bool MaybeConsumeEngineStartupChangeNotification(bool);
   bool AreAllProvidersInitialized(bool) const;
   void InvalidateLoads(bool);
   void SourceLoaded(uint64_t,Parse);
@@ -45,8 +43,6 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
   uint64_t next_load_=0;
   base::flat_set<raw_ptr<AdBlockFiltersProvider>> default_engine_filters_providers_;
   base::flat_set<raw_ptr<AdBlockFiltersProvider>> additional_engine_filters_providers_;
-  bool suppress_default_engine_startup_change_notification_=false;
-  bool suppress_additional_engine_startup_change_notification_=false;
   base::CancelableTaskTracker task_tracker_;
   base::WeakPtrFactory<AdBlockFiltersProviderManager> weak_factory_{this};
 };

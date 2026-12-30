@@ -731,6 +731,7 @@ test("alloy_no_disk_owner_unittests") {
 test("alloy_native_grants_unittests") {
   configs += [ "//cef/libcef/features:config" ]
   sources = [
+    "//brave/components/brave_shields/core/test/ad_block_filters_provider_manager_unittest.cc",
     "bootstrap_factory_unittest.cc",
     "activity_compatibility_unittest.cc",
     "adblock_profile_owner_unittest.cc",
@@ -804,6 +805,7 @@ test("alloy_native_grants_unittests") {
     "//brave/browser/misc_metrics",
     "//brave/components/misc_metrics",
     "//brave/components/brave_shields/content/browser",
+    "//brave/components/brave_shields/content/test:test_support",
     "//brave/components/brave_shields/core/common",
     "//brave/test:test_support",
     "//chrome/browser/ui/webui/settings",

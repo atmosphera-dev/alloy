@@ -86,9 +86,11 @@ Callback OK acknowledges durable wrapped-key removal, generated-reference
 pruning and retirement of the site's live documents, workers and grants.
 `files_pending=true` means unreadable opaque objects await unlink, not that
 keys or old live access remain. Cleanup retries on unlock. CANCELLED means that the
-profile closed first, also because of an error in what was saved for the other sites, or
-that a deletion of all sites was running. The site can be deleted all the same, as the
-list says once that has ended or after the next unlock.
+profile closed first, also because of an error in what was saved for the other sites, that
+a deletion of all sites was running, or that the same site was deleted while this request
+waited. The site can be deleted all the same, as the list says once that has ended or
+after the next unlock. Several sites can be deleted in a row, without waiting for the
+answers.
 
 Other records and explicitly selected external user files survive. The outer
 site's considered-first-party list belongs to its record; generated references

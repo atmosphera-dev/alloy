@@ -65,4 +65,9 @@ bool TakePauseWish(download::DownloadItem& item) {
   return true;
 }
 
+bool ResumesNow(download::DownloadItem& item) {
+  SetPauseWish(item, false);
+  return !WaitsForPlace(item) && item.CanResume();
+}
+
 }  // namespace alloy::downloads

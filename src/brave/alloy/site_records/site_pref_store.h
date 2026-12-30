@@ -186,6 +186,9 @@ class SitePrefStore final : public NativePrefSource {
   PreferredVersion Install(PrefValueMap* next, bool notify, bool admission_changed = false,
                            std::string_view publication_key = kPreferredApps);
   void RetireAdmission();
+  // The end of one site's record. What waits and does not depend on that site stays
+  // admitted. A lock or an error admits nothing that waits.
+  void RetireSite(std::string_view domain);
   void NotifyChange(std::string_view key);
   void PublishRetirementNotifications(bool success, bool keep_serialized = false);
 

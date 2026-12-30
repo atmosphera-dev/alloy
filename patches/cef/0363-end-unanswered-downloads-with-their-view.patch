@@ -10,7 +10,7 @@ index fa77034..1f8567d 100644
  
  #include "base/files/file_util.h"
  #include "base/functional/bind.h"
-@@ -480,14 +481,23 @@ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
+@@ -477,14 +478,23 @@ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
  
  void CefDownloadManagerDelegateImpl::OnBrowserDestroyed(
      CefBrowserHostBase* browser) {

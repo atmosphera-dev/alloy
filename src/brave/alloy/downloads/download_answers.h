@@ -26,6 +26,9 @@ std::optional<download::DownloadTargetInfo> AcceptedTarget(
 void SetPauseWish(download::DownloadItem& item, bool pause);
 // True once, as soon as the download has a place and is wished to pause.
 bool TakePauseWish(download::DownloadItem& item);
+// The app wants the download to go on. That takes back every wish to pause, also one
+// that is left from a place that failed. True if there is something to resume now.
+bool ResumesNow(download::DownloadItem& item);
 // True while the download has no place yet.
 bool WaitsForPlace(const download::DownloadItem& item);
 

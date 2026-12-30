@@ -664,6 +664,29 @@ def pause_taken_back(case, app):
     app.quit()
 
 
+def pause_before_a_failed_place(case, app):
+    """A wish to pause that the app has taken back does not stop the download at its next place."""
+    case.context(app)
+    question = ask_later(case, app, 'held')
+    app.wait('update', 'view')
+    app.send('pause', 'view', id=question['id'])
+    app.ask('settle', 'view', 'settled')
+    case.folder.chmod(0o500)
+    try:
+        answer(app, question, save=True)
+        app.state('view', 'interrupted')
+    finally:
+        case.folder.chmod(0o700)
+    case.held.release.set()
+    app.ask('policy', 'view', 'policy', allowed=True, answer='save')
+    after = len(app.events)
+    app.send('resume', 'view', id=question['id'])
+    app.wait('before-download', 'view', after=after)
+    case.downloaded(app)
+    assert not [row for row in app.seen('update', 'view') if row['paused']]
+    app.quit()
+
+
 def user_files(case):
     """Every file outside the engine's own data."""
     return {name for name in listing(case.root)
@@ -1622,6 +1645,7 @@ CASES = {
     **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
     'pause-while-asked': pause_while_asked,
     'pause-taken-back': pause_taken_back,
+    'pause-before-a-failed-place': pause_before_a_failed_place,
     **{f'question-open-{name}{suffix}': run for name, ending in (
         ('saved', saved), ('refused', refused), ('killed', killed), ('view-closed', left_with_its_view),
         ('context-released', left_with_its_context), ('app-ended', left_at_the_end), ('page-left', page_left))

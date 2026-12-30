@@ -116,6 +116,25 @@ TEST_F(DownloadAnswersTest, TheLastWishCounts) {
   EXPECT_FALSE(TakePauseWish(item_));
 }
 
+TEST_F(DownloadAnswersTest, AResumeTakesBackAWishThatAFailedPlaceHasLeft) {
+  ON_CALL(item_, CanResume()).WillByDefault(Return(true));
+  SetPauseWish(item_, true);
+  State(download::DownloadItem::INTERRUPTED);
+  LastReason(download::DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE);
+  EXPECT_TRUE(ResumesNow(item_));
+  State(download::DownloadItem::IN_PROGRESS);
+  file_ = base::FilePath("/good/name");
+  EXPECT_FALSE(TakePauseWish(item_));
+}
+
+TEST_F(DownloadAnswersTest, ThereIsNothingToResumeWithoutAPlace) {
+  ON_CALL(item_, CanResume()).WillByDefault(Return(true));
+  SetPauseWish(item_, true);
+  EXPECT_FALSE(ResumesNow(item_));
+  file_ = base::FilePath("/kept/name");
+  EXPECT_FALSE(TakePauseWish(item_));
+}
+
 TEST_F(DownloadAnswersTest, AnEndedDownloadIsNotPaused) {
   SetPauseWish(item_, true);
   State(download::DownloadItem::CANCELLED);

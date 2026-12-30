@@ -167,10 +167,10 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
         std::string(), id, media::VideoCaptureApi::VIRTUAL_DEVICE));
     info.supported_formats.push_back(format);
     source_provider_->AddSharedMemoryVirtualDevice(
-        info, std::move(producer), device_.BindNewPipeAndPassReceiver());
+        info, std::move(producer), device_.BindNewPipeAndPassReceiver(),
+        base::BindOnce(&CameraEndpoint::OnRegistered,
+                       weak_factory_.GetWeakPtr()));
     device_.set_disconnect_handler(DisconnectHandler());
-    device_.QueryVersion(base::BindOnce(&CameraEndpoint::OnRegistered,
-                                       weak_factory_.GetWeakPtr()));
   }
 
   void OnNewBuffer(int32_t id,
@@ -268,7 +268,13 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
                           weak_factory_.GetWeakPtr());
   }
 
-  void OnRegistered(uint32_t version) {
+  void OnRegistered(
+      video_capture::mojom::VideoSourceProvider::AddVirtualDeviceResult result) {
+    if (result != video_capture::mojom::VideoSourceProvider::
+                      AddVirtualDeviceResult::kSuccess) {
+      OnDisconnected();
+      return;
+    }
     if (ready_) {
       std::move(ready_).Run(true);
     }

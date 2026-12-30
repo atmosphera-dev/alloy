@@ -1,54 +1,3 @@
---- a/third_party/blink/renderer/modules/buckets/storage_bucket_manager.cc
-+++ b/third_party/blink/renderer/modules/buckets/storage_bucket_manager.cc
-@@ -5,6 +5,7 @@
- #include "third_party/blink/renderer/modules/buckets/storage_bucket_manager.h"
- 
- #include <cstdint>
-+#include "mojo/public/cpp/bindings/callback_helpers.h"
- 
- #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
- #include "third_party/blink/public/platform/task_type.h"
-@@ -140,8 +141,11 @@
-   GetBucketManager(script_state)
-       ->OpenBucket(
-           name, std::move(bucket_policies),
--          BindOnce(&StorageBucketManager::DidOpen, WrapPersistent(this),
--                   WrapPersistent(resolver), name));
-+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-+              blink::BindOnce(&StorageBucketManager::DidOpen,
-+                              WrapPersistent(this), WrapPersistent(resolver),
-+                              name),
-+              mojo::NullRemote(), mojom::blink::BucketError::kUnknown));
-   return promise;
- }
- 
-@@ -166,8 +170,10 @@
-   }
- 
-   GetBucketManager(script_state)
--      ->Keys(BindOnce(&StorageBucketManager::DidGetKeys, WrapPersistent(this),
--                      WrapPersistent(resolver)));
-+      ->Keys(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-+          blink::BindOnce(&StorageBucketManager::DidGetKeys,
-+                          WrapPersistent(this), WrapPersistent(resolver)),
-+          Vector<String>(), false));
-   return promise;
- }
- 
-@@ -200,8 +206,11 @@
- 
-   GetBucketManager(script_state)
-       ->DeleteBucket(
--          name, BindOnce(&StorageBucketManager::DidDelete, WrapPersistent(this),
--                         WrapPersistent(resolver)));
-+          name,
-+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-+              resolver->WrapCallbackInScriptScope(blink::BindOnce(
-+                  &StorageBucketManager::DidDelete, WrapPersistent(this))),
-+              false));
-   return promise;
- }
- 
 --- a/third_party/blink/renderer/modules/buckets/storage_bucket.cc
 +++ b/third_party/blink/renderer/modules/buckets/storage_bucket.cc
 @@ -5,6 +5,7 @@
@@ -59,7 +8,7 @@
  #include "third_party/blink/public/platform/task_type.h"
  #include "third_party/blink/renderer/bindings/core/v8/active_script_wrappable_creation_key.h"
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
-@@ -53,8 +54,10 @@
+@@ -56,8 +57,10 @@ ScriptPromise<IDLBoolean> StorageBucket::persist(ScriptState* script_state) {
      return promise;
    }
  
@@ -72,7 +21,7 @@
    return promise;
  }
  
-@@ -71,8 +74,10 @@
+@@ -74,8 +77,10 @@ ScriptPromise<IDLBoolean> StorageBucket::persisted(ScriptState* script_state) {
      return promise;
    }
  
@@ -85,7 +34,7 @@
    return promise;
  }
  
-@@ -90,8 +95,10 @@
+@@ -93,8 +98,10 @@ ScriptPromise<StorageEstimate> StorageBucket::estimate(
      return promise;
    }
  
@@ -98,7 +47,7 @@
    return promise;
  }
  
-@@ -110,8 +117,10 @@
+@@ -113,8 +120,10 @@ ScriptPromise<V8StorageBucketDurability> StorageBucket::durability(
      return promise;
    }
  
@@ -111,7 +60,7 @@
    return promise;
  }
  
-@@ -130,9 +139,12 @@
+@@ -133,9 +142,12 @@ ScriptPromise<IDLUndefined> StorageBucket::setExpires(
      return promise;
    }
  
@@ -127,7 +76,7 @@
    return promise;
  }
  
-@@ -150,9 +162,10 @@
+@@ -153,9 +165,10 @@ ScriptPromise<IDLNullable<IDLDOMHighResTimeStamp>> StorageBucket::expires(
      return promise;
    }
  
@@ -141,7 +90,7 @@
    return promise;
  }
  
-@@ -201,8 +214,8 @@
+@@ -211,8 +224,8 @@ ScriptPromise<FileSystemDirectoryHandle> StorageBucket::getDirectory(
      ExceptionState& exception_state) {
    return StorageManagerFileSystemAccess::CheckStorageAccessIsAllowed(
        script_state, exception_state,
@@ -152,7 +101,7 @@
  }
  
  void StorageBucket::GetDirectoryForDevTools(
-@@ -328,9 +341,14 @@
+@@ -338,9 +351,14 @@ void StorageBucket::GetSandboxedFileSystem(
      return;
    }
  
@@ -170,7 +119,7 @@
  }
  
  void StorageBucket::GetSandboxedFileSystemForDevtools(
-@@ -355,8 +373,14 @@
+@@ -365,8 +383,14 @@ void StorageBucket::GetSandboxedFileSystemForDevtools(
  
    remote_->GetDirectoryForDevtools(
        directory_path_components,
@@ -188,3 +137,54 @@
 +          mojo::NullRemote()));
  }
  }  // namespace blink
+--- a/third_party/blink/renderer/modules/buckets/storage_bucket_manager.cc
++++ b/third_party/blink/renderer/modules/buckets/storage_bucket_manager.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/modules/buckets/storage_bucket_manager.h"
+ 
+ #include <stdint.h>
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ 
+ #include "third_party/blink/public/platform/browser_interface_broker_proxy.h"
+ #include "third_party/blink/public/platform/task_type.h"
+@@ -157,8 +158,11 @@ ScriptPromise<StorageBucket> StorageBucketManager::open(
+   GetBucketManager(script_state)
+       ->OpenBucket(
+           name, std::move(bucket_policies),
+-          BindOnce(&StorageBucketManager::DidOpen, WrapPersistent(this),
+-                   WrapPersistent(resolver), name));
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              blink::BindOnce(&StorageBucketManager::DidOpen,
++                              WrapPersistent(this), WrapPersistent(resolver),
++                              name),
++              mojo::NullRemote(), mojom::blink::BucketError::kUnknown));
+   return promise;
+ }
+ 
+@@ -187,8 +191,10 @@ ScriptPromise<IDLSequence<IDLString>> StorageBucketManager::keys(
+   }
+ 
+   GetBucketManager(script_state)
+-      ->Keys(BindOnce(&StorageBucketManager::DidGetKeys, WrapPersistent(this),
+-                      WrapPersistent(resolver)));
++      ->Keys(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          blink::BindOnce(&StorageBucketManager::DidGetKeys,
++                          WrapPersistent(this), WrapPersistent(resolver)),
++          Vector<String>(), false));
+   return promise;
+ }
+ 
+@@ -225,8 +231,11 @@ ScriptPromise<IDLUndefined> StorageBucketManager::Delete(
+ 
+   GetBucketManager(script_state)
+       ->DeleteBucket(
+-          name, BindOnce(&StorageBucketManager::DidDelete, WrapPersistent(this),
+-                         WrapPersistent(resolver)));
++          name,
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              resolver->WrapCallbackInScriptScope(blink::BindOnce(
++                  &StorageBucketManager::DidDelete, WrapPersistent(this))),
++              false));
+   return promise;
+ }
+ 

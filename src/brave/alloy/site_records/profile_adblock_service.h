@@ -4,7 +4,7 @@
 #define BRAVE_ALLOY_SITE_RECORDS_PROFILE_ADBLOCK_SERVICE_H_
 
 #include "brave/alloy/site_records/profile_filter_preferences.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 
 namespace alloy::site_records {
 // Browser-owner composition of one explicit configuration and native engine

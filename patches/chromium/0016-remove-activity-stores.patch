@@ -1,3 +1,17 @@
+diff --git a/brave/browser/history_embeddings/history_embeddings_service_factory.cc b/brave/browser/history_embeddings/history_embeddings_service_factory.cc
+--- a/brave/browser/history_embeddings/history_embeddings_service_factory.cc
++++ b/brave/browser/history_embeddings/history_embeddings_service_factory.cc
+@@ -77,9 +77,7 @@ HistoryEmbeddingsServiceFactory::GetInstance() {
+ HistoryEmbeddingsServiceFactory::HistoryEmbeddingsServiceFactory()
+     : ProfileKeyedServiceFactory(
+           "BraveHistoryEmbeddingsService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              .Build()) {
++          ProfileSelections::BuildNoProfilesSelected()) {
+   DependsOn(HistoryServiceFactory::GetInstance());
+   DependsOn(
+       passage_embeddings::PassageEmbedderModelObserverFactory::GetInstance());
 diff --git a/chrome/browser/autocomplete/shortcuts_backend_factory.cc b/chrome/browser/autocomplete/shortcuts_backend_factory.cc
 --- a/chrome/browser/autocomplete/shortcuts_backend_factory.cc
 +++ b/chrome/browser/autocomplete/shortcuts_backend_factory.cc
@@ -21,7 +35,7 @@ diff --git a/chrome/browser/autocomplete/shortcuts_backend_factory.cc b/chrome/b
 diff --git a/chrome/browser/context_hub/context_hub_service_factory.cc b/chrome/browser/context_hub/context_hub_service_factory.cc
 --- a/chrome/browser/context_hub/context_hub_service_factory.cc
 +++ b/chrome/browser/context_hub/context_hub_service_factory.cc
-@@ -56,11 +56,8 @@ ContextHubServiceFactory* ContextHubServiceFactory::GetInstance() {
+@@ -65,11 +65,8 @@ ContextHubServiceFactory* ContextHubServiceFactory::GetInstance() {
  }
  
  ContextHubServiceFactory::ContextHubServiceFactory()
@@ -38,7 +52,7 @@ diff --git a/chrome/browser/context_hub/context_hub_service_factory.cc b/chrome/
 diff --git a/chrome/browser/critical_actions/critical_action_factory.cc b/chrome/browser/critical_actions/critical_action_factory.cc
 --- a/chrome/browser/critical_actions/critical_action_factory.cc
 +++ b/chrome/browser/critical_actions/critical_action_factory.cc
-@@ -37,13 +37,8 @@ CriticalActionService* CriticalActionFactory::GetForProfile(Profile* profile) {
+@@ -38,13 +38,8 @@ CriticalActionService* CriticalActionFactory::GetForProfileIfExistsForTesting(
  }
  
  CriticalActionFactory::CriticalActionFactory()
@@ -233,88 +247,6 @@ diff --git a/chrome/browser/history/top_sites_factory.cc b/chrome/browser/histor
    DependsOn(HistoryServiceFactory::GetInstance());
    DependsOn(TemplateURLServiceFactory::GetInstance());
    // This dependency is only used when the experimental
-diff --git a/chrome/browser/history_embeddings/history_embeddings_service_factory.cc b/chrome/browser/history_embeddings/history_embeddings_service_factory.cc
---- a/chrome/browser/history_embeddings/history_embeddings_service_factory.cc
-+++ b/chrome/browser/history_embeddings/history_embeddings_service_factory.cc
-@@ -118,14 +118,8 @@ std::unique_ptr<KeyedService> HistoryEmbeddingsServiceFactory::
- }
- 
- HistoryEmbeddingsServiceFactory::HistoryEmbeddingsServiceFactory()
--    : ProfileKeyedServiceFactory(
--          "HistoryEmbeddingsService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOriginalOnly)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOriginalOnly)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("HistoryEmbeddingsService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(HistoryServiceFactory::GetInstance());
-   DependsOn(PageContentAnnotationsServiceFactory::GetInstance());
-   DependsOn(OptimizationGuideKeyedServiceFactory::GetInstance());
-diff --git a/chrome/browser/login_detection/login_detection_prefs.cc b/chrome/browser/login_detection/login_detection_prefs.cc
---- a/chrome/browser/login_detection/login_detection_prefs.cc
-+++ b/chrome/browser/login_detection/login_detection_prefs.cc
-@@ -34,54 +34,16 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
-   registry->RegisterDictionaryPref(kOAuthSignedInSitesPref);
- }
- 
--void RemoveLoginDetectionData(PrefService* prefs) {
--  prefs->ClearPref(kOAuthSignedInSitesPref);
--}
--
--void SaveSiteToOAuthSignedInList(PrefService* pref_service, const GURL& url) {
--  ScopedDictPrefUpdate update(pref_service, kOAuthSignedInSitesPref);
--  base::DictValue& dict = update.Get();
--  dict.Set(GetSiteNameForURL(url), base::TimeToValue(base::Time::Now()));
-+void RemoveLoginDetectionData(PrefService* prefs) {}
- 
--  // Try making space by removing sites having invalid sign-in time. This should
--  // not happen unless the pref is corrupt somehow.
--  if (dict.size() > GetOauthLoggedInSitesMaxSize()) {
--    std::vector<std::string> invalid_sites;
--    for (auto site_entry : dict) {
--      if (!base::ValueToTime(site_entry.second))
--        invalid_sites.push_back(site_entry.first);
--    }
--    for (const auto& invalid_site : invalid_sites)
--      dict.Remove(invalid_site);
--  }
--
--  // Limit the dict to its allowed max size, by removing the site entries which
--  // are signed-in the earliest.
--  while (dict.size() > GetOauthLoggedInSitesMaxSize()) {
--    // Holds the pair of site name, its last login time for the site that was
--    // least recently signed-in to be removed.
--    std::optional<std::pair<std::string, base::Time>> site_entry_to_remove;
--    for (auto site_entry : dict) {
--      base::Time signin_time = *base::ValueToTime(site_entry.second);
--      if (!site_entry_to_remove || signin_time < site_entry_to_remove->second) {
--        site_entry_to_remove = std::make_pair(site_entry.first, signin_time);
--      }
--    }
--    dict.Remove(site_entry_to_remove->first);
--  }
--}
-+void SaveSiteToOAuthSignedInList(PrefService* pref_service, const GURL& url) {}
- 
- bool IsSiteInOAuthSignedInList(PrefService* pref_service, const GURL& url) {
--  return pref_service->GetDict(kOAuthSignedInSitesPref)
--      .contains(GetSiteNameForURL(url));
-+  return false;
- }
- 
- std::vector<url::Origin> GetOAuthSignedInSites(PrefService* pref_service) {
--  std::vector<url::Origin> sites;
--  for (const auto site_entry : pref_service->GetDict(kOAuthSignedInSitesPref)) {
--    sites.push_back(url::Origin::Create(GURL(site_entry.first)));
--  }
--  return sites;
-+  return {};
- }
- 
- }  // namespace prefs
 diff --git a/chrome/browser/notifications/persistent_notification_handler.cc b/chrome/browser/notifications/persistent_notification_handler.cc
 --- a/chrome/browser/notifications/persistent_notification_handler.cc
 +++ b/chrome/browser/notifications/persistent_notification_handler.cc
@@ -696,7 +628,7 @@ diff --git a/chrome/browser/segmentation_platform/segmentation_platform_service_
 diff --git a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc b/chrome/browser/ui/omnibox/chrome_omnibox_client.cc
 --- a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc
 +++ b/chrome/browser/ui/omnibox/chrome_omnibox_client.cc
-@@ -835,15 +835,17 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
+@@ -832,15 +832,17 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
      content::WebContents* web_contents = location_bar_->GetWebContents();
      AutocompleteActionPredictor* action_predictor =
          predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_);
@@ -723,7 +655,7 @@ diff --git a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc b/chrome/browser
    }
  
    switch (recommended_action) {
-@@ -873,7 +875,9 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
+@@ -870,7 +872,9 @@ void ChromeOmniboxClient::OnTextChanged(const AutocompleteMatch& current_match,
  void ChromeOmniboxClient::OnRevert() {
    AutocompleteActionPredictor* action_predictor =
        predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_);
@@ -734,7 +666,7 @@ diff --git a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc b/chrome/browser
  }
  
  void ChromeOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
-@@ -896,8 +900,11 @@ void ChromeOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
+@@ -888,8 +892,11 @@ void ChromeOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
      }
    }
  
@@ -748,7 +680,7 @@ diff --git a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc b/chrome/browser
  }
  
  void ChromeOmniboxClient::OnBookmarkLaunched() {
-@@ -1145,8 +1152,11 @@ void ChromeOmniboxClient::DoPrerender(const AutocompleteMatch& match) {
+@@ -1136,8 +1143,11 @@ void ChromeOmniboxClient::DoPrerender(const AutocompleteMatch& match) {
    CHECK(!AutocompleteMatch::IsSearchType(match.type),
          base::NotFatalUntil::M162);
  
@@ -765,10 +697,10 @@ diff --git a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc b/chrome/browser
 diff --git a/chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_client.cc b/chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_client.cc
 --- a/chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_client.cc
 +++ b/chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_client.cc
-@@ -139,8 +139,11 @@ void SearchboxOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
-           SearchPrefetchServiceFactory::GetForProfile(profile_)) {
-     search_prefetch_service->OnURLOpenedFromOmnibox(log);
-   }
+@@ -140,8 +140,11 @@ gfx::Image SearchboxOmniboxClient::GetFaviconForPageUrl(
+ }
+ 
+ void SearchboxOmniboxClient::OnURLOpenedFromOmnibox(OmniboxLog* log) {
 -  predictors::AutocompleteActionPredictorFactory::GetForProfile(profile_)
 -      ->OnOmniboxOpenedUrl(*log);
 +  if (auto* predictor =
@@ -782,7 +714,7 @@ diff --git a/chrome/browser/ui/webui/cr_components/searchbox/searchbox_omnibox_c
 diff --git a/chrome/browser/user_education/browser_user_education_storage_service.cc b/chrome/browser/user_education/browser_user_education_storage_service.cc
 --- a/chrome/browser/user_education/browser_user_education_storage_service.cc
 +++ b/chrome/browser/user_education/browser_user_education_storage_service.cc
-@@ -153,10 +153,6 @@ base::Value WriteKeyData(const std::string& key,
+@@ -152,10 +152,6 @@ base::Value WriteKeyData(const std::string& key,
  }
  
  // Common logic for clearing recent sessions.
@@ -793,7 +725,7 @@ diff --git a/chrome/browser/user_education/browser_user_education_storage_servic
  
  }  // namespace
  
-@@ -197,11 +193,7 @@ void BrowserUserEducationStorageService::RegisterProfilePrefs(
+@@ -196,11 +192,7 @@ void BrowserUserEducationStorageService::RegisterProfilePrefs(
  }
  
  // static
@@ -806,7 +738,7 @@ diff --git a/chrome/browser/user_education/browser_user_education_storage_servic
  
  void BrowserUserEducationStorageService::Reset(
      const base::Feature& iph_feature) {
-@@ -579,6 +571,4 @@ void BrowserUserEducationStorageService::SaveRecentSessionData(
+@@ -578,6 +570,4 @@ void BrowserUserEducationStorageService::SaveRecentSessionData(
    }
  }
  
@@ -980,7 +912,7 @@ diff --git a/components/content_settings/core/browser/content_settings_pref_prov
  // These settings are no longer used, and should be deleted on profile startup.
  
  #if !BUILDFLAG(IS_IOS) && !BUILDFLAG(IS_ANDROID)
-@@ -168,6 +175,9 @@ PrefProvider::PrefProvider(PrefService* prefs,
+@@ -178,6 +185,9 @@ PrefProvider::PrefProvider(PrefService* prefs,
    WebsiteSettingsRegistry* website_settings =
        WebsiteSettingsRegistry::GetInstance();
    for (const WebsiteSettingsInfo* info : *website_settings) {
@@ -990,7 +922,7 @@ diff --git a/components/content_settings/core/browser/content_settings_pref_prov
      content_settings_prefs_.insert(std::make_pair(
          info->type(), std::make_unique<ContentSettingsPref>(
                            info->type(), prefs_, &pref_change_registrar_,
-@@ -234,6 +244,9 @@ bool PrefProvider::SetWebsiteSetting(
+@@ -244,6 +254,9 @@ bool PrefProvider::SetWebsiteSetting(
    DCHECK(CalledOnValidThread());
    DCHECK(prefs_);
  
@@ -1045,10 +977,93 @@ diff --git a/components/heavy_ad_intervention/heavy_ad_service.cc b/components/h
  }
  
  void HeavyAdService::InitializeOffTheRecord() {
+diff --git a/components/login_detection/login_detection_prefs.cc b/components/login_detection/login_detection_prefs.cc
+--- a/components/login_detection/login_detection_prefs.cc
++++ b/components/login_detection/login_detection_prefs.cc
+@@ -17,56 +17,16 @@ void RegisterProfilePrefs(PrefRegistrySimple* registry) {
+   registry->RegisterDictionaryPref(kOAuthSignedInSitesPref);
+ }
+ 
+-void RemoveLoginDetectionData(PrefService* prefs) {
+-  prefs->ClearPref(kOAuthSignedInSitesPref);
+-}
+-
+-void SaveSiteToOAuthSignedInList(PrefService* pref_service, const GURL& url) {
+-  ScopedDictPrefUpdate update(pref_service, kOAuthSignedInSitesPref);
+-  base::DictValue& dict = update.Get();
+-  dict.Set(GetSiteNameForURL(url), base::TimeToValue(base::Time::Now()));
++void RemoveLoginDetectionData(PrefService* prefs) {}
+ 
+-  // Try making space by removing sites having invalid sign-in time. This should
+-  // not happen unless the pref is corrupt somehow.
+-  if (dict.size() > GetOauthLoggedInSitesMaxSize()) {
+-    std::vector<std::string> invalid_sites;
+-    for (auto site_entry : dict) {
+-      if (!base::ValueToTime(site_entry.second)) {
+-        invalid_sites.push_back(site_entry.first);
+-      }
+-    }
+-    for (const auto& invalid_site : invalid_sites) {
+-      dict.Remove(invalid_site);
+-    }
+-  }
+-
+-  // Limit the dict to its allowed max size, by removing the site entries which
+-  // are signed-in the earliest.
+-  while (dict.size() > GetOauthLoggedInSitesMaxSize()) {
+-    // Holds the pair of site name, its last login time for the site that was
+-    // least recently signed-in to be removed.
+-    std::optional<std::pair<std::string, base::Time>> site_entry_to_remove;
+-    for (auto site_entry : dict) {
+-      base::Time signin_time = *base::ValueToTime(site_entry.second);
+-      if (!site_entry_to_remove || signin_time < site_entry_to_remove->second) {
+-        site_entry_to_remove = std::make_pair(site_entry.first, signin_time);
+-      }
+-    }
+-    dict.Remove(site_entry_to_remove->first);
+-  }
+-}
++void SaveSiteToOAuthSignedInList(PrefService* pref_service, const GURL& url) {}
+ 
+ bool IsSiteInOAuthSignedInList(PrefService* pref_service, const GURL& url) {
+-  return pref_service->GetDict(kOAuthSignedInSitesPref)
+-      .contains(GetSiteNameForURL(url));
++  return false;
+ }
+ 
+ std::vector<url::Origin> GetOAuthSignedInSites(PrefService* pref_service) {
+-  std::vector<url::Origin> sites;
+-  for (const auto site_entry : pref_service->GetDict(kOAuthSignedInSitesPref)) {
+-    sites.push_back(url::Origin::Create(GURL(site_entry.first)));
+-  }
+-  return sites;
++  return {};
+ }
+ 
+ }  // namespace login_detection::prefs
+diff --git a/components/login_detection/login_detection_util.cc b/components/login_detection/login_detection_util.cc
+--- a/components/login_detection/login_detection_util.cc
++++ b/components/login_detection/login_detection_util.cc
+@@ -13,13 +13,8 @@
+ 
+ namespace login_detection {
+ 
+-BASE_FEATURE(kLoginDetection,
+-#if BUILDFLAG(IS_ANDROID)
+-             base::FEATURE_ENABLED_BY_DEFAULT
+-#else
+-             base::FEATURE_ENABLED_BY_DEFAULT
+-#endif
+-);
++// Alloy keeps no list of sites with a sign-in.
++BASE_FEATURE(kLoginDetection, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ bool IsLoginDetectionFeatureEnabled() {
+   return base::FeatureList::IsEnabled(kLoginDetection);
 diff --git a/components/omnibox/browser/omnibox_prefs.cc b/components/omnibox/browser/omnibox_prefs.cc
 --- a/components/omnibox/browser/omnibox_prefs.cc
 +++ b/components/omnibox/browser/omnibox_prefs.cc
-@@ -59,42 +59,13 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+@@ -60,42 +60,13 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
  void SetUserPreferenceForZeroSuggestCachedResponse(PrefService* prefs,
                                                     const std::string& page_url,
                                                     const std::string& response,
@@ -1113,7 +1128,7 @@ diff --git a/components/omnibox/browser/zero_suggest_cache_service.cc b/componen
 diff --git a/components/performance_manager/persistence/site_data/site_data_cache_factory.cc b/components/performance_manager/persistence/site_data/site_data_cache_factory.cc
 --- a/components/performance_manager/persistence/site_data/site_data_cache_factory.cc
 +++ b/components/performance_manager/persistence/site_data/site_data_cache_factory.cc
-@@ -102,34 +102,10 @@ void SiteDataCacheFactory::SetCacheInspectorForTesting(
+@@ -65,29 +65,10 @@ void SiteDataCacheFactory::SetCacheForTesting(
  void SiteDataCacheFactory::OnBrowserContextCreated(
      const base::UnguessableToken& browser_context_id,
      const base::FilePath& context_path,
@@ -1123,21 +1138,16 @@ diff --git a/components/performance_manager/persistence/site_data/site_data_cach
 -  DCHECK(!data_cache_map_.contains(browser_context_id));
 -
 -  if (parent_context_id) {
--    SiteDataCacheInspector* parent_debug =
--        GetInspectorForBrowserContext(parent_context_id.value());
--    DCHECK(parent_debug);
 -    DCHECK(data_cache_map_.contains(parent_context_id.value()));
 -    SiteDataCache* data_cache_for_readers =
 -        data_cache_map_[parent_context_id.value()].get();
 -    DCHECK(data_cache_for_readers);
 -    data_cache_map_.emplace(
--        std::move(browser_context_id),
--        std::make_unique<NonRecordingSiteDataCache>(
--            browser_context_id, parent_debug, data_cache_for_readers));
+-        browser_context_id,
+-        std::make_unique<NonRecordingSiteDataCache>(*data_cache_for_readers));
 -  } else {
--    data_cache_map_.emplace(
--        std::move(browser_context_id),
--        std::make_unique<SiteDataCacheImpl>(browser_context_id, context_path));
+-    data_cache_map_.emplace(browser_context_id,
+-                            std::make_unique<SiteDataCacheImpl>(context_path));
 -  }
 -}
 +    std::optional<base::UnguessableToken> parent_context_id) {}
@@ -1494,7 +1504,7 @@ diff --git a/components/site_isolation/site_isolation_policy.cc b/components/sit
 diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
 --- a/content/browser/browser_context_impl.cc
 +++ b/content/browser/browser_context_impl.cc
-@@ -401,15 +401,7 @@ void BrowserContextImpl::WriteIntoTrace(
+@@ -443,15 +443,7 @@ void BrowserContextImpl::WriteIntoTrace(
  
  namespace {
  bool ShouldEnableBtm(BrowserContext* browser_context) {
@@ -1514,7 +1524,7 @@ diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_c
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -1262,27 +1262,7 @@ void NetworkContext::GetRestrictedDeviceBoundSessionManager(
+@@ -1364,27 +1364,7 @@ void NetworkContext::GetRestrictedDeviceBoundSessionManager(
  
  void NetworkContext::GetTrustTokenQueryAnswerer(
      mojo::PendingReceiver<mojom::TrustTokenQueryAnswerer> receiver,
@@ -1543,7 +1553,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  
  void NetworkContext::GetStoredTrustTokenCounts(
      GetStoredTrustTokenCountsCallback callback) {
-@@ -1357,7 +1337,7 @@ void NetworkContext::DeleteStoredTrustTokens(
+@@ -1459,7 +1439,7 @@ void NetworkContext::DeleteStoredTrustTokens(
  }
  
  void NetworkContext::SetBlockTrustTokens(bool block) {
@@ -1552,7 +1562,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  }
  
  void NetworkContext::OnProxyLookupComplete(
-@@ -1465,30 +1445,7 @@ void NetworkContext::ClearTrustTokenData(mojom::ClearDataFilterPtr filter,
+@@ -1602,30 +1582,7 @@ void NetworkContext::ClearTrustTokenData(mojom::ClearDataFilterPtr filter,
  
  void NetworkContext::ClearTrustTokenSessionOnlyData(
      ClearTrustTokenSessionOnlyDataCallback callback) {
@@ -1584,7 +1594,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  }
  
  void NetworkContext::ClearNetworkingHistoryBetween(
-@@ -3173,27 +3130,6 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+@@ -3687,27 +3644,6 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
      builder.set_network_quality_estimator(
          network_service_->network_quality_estimator());
    }
@@ -1615,7 +1625,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
 diff --git a/services/network/url_loader_factory.cc b/services/network/url_loader_factory.cc
 --- a/services/network/url_loader_factory.cc
 +++ b/services/network/url_loader_factory.cc
-@@ -222,6 +222,17 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
+@@ -225,6 +225,17 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      return;
    }
  

@@ -168,7 +168,7 @@
    TRACE_EVENT0("navigation", "DocumentAssociatedData::~DocumentAssociatedData");
    base::ScopedUmaHistogramTimer histogram_timer(
        "Navigation.DocumentAssociatedDataDestructor");
-@@ -108,6 +113,10 @@ DocumentAssociatedData::~DocumentAssociatedData() {
+@@ -111,6 +116,10 @@ DocumentAssociatedData::~DocumentAssociatedData() {
  
  void DocumentAssociatedData::set_navigation_or_document_handle(
      scoped_refptr<NavigationOrDocumentHandle> handle) {
@@ -181,7 +181,7 @@
  
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -1743,6 +1743,7 @@ NavigationRequest::GetAlloyNetworkGeneration() {
+@@ -1727,6 +1727,7 @@ NavigationRequest::GetAlloyNetworkGeneration() {
      } else if (auto* parent = frame_tree_node_->parent()) {
        alloy_network_generation_ = GetAlloyNetworkGenerationForDocument(parent);
      } else {
@@ -189,7 +189,7 @@
        alloy_network_generation_ =
            static_cast<StoragePartitionImpl*>(
                frame_tree_node_->current_frame_host()->GetStoragePartition())
-@@ -1752,6 +1753,10 @@ NavigationRequest::GetAlloyNetworkGeneration() {
+@@ -1736,6 +1737,10 @@ NavigationRequest::GetAlloyNetworkGeneration() {
    return alloy_network_generation_;
  }
  
@@ -200,7 +200,7 @@
  NavigationRequest::NavigationRequest(
      FrameTreeNode* frame_tree_node,
      blink::mojom::CommonNavigationParamsPtr common_params,
-@@ -2413,6 +2418,11 @@ NavigationRequest::NavigationRequest(
+@@ -2409,6 +2414,11 @@ NavigationRequest::NavigationRequest(
  }
  
  NavigationRequest::~NavigationRequest() {
@@ -212,7 +212,7 @@
    TRACE_EVENT("navigation", "NavigationRequest::~NavigationRequest",
                perfetto::TerminatingFlow::FromPointer(this));
    is_destructing_ = true;
-@@ -3660,6 +3670,7 @@ void NavigationRequest::ResetForCrossDocumentRestart() {
+@@ -3713,6 +3723,7 @@ void NavigationRequest::ResetForCrossDocumentRestart() {
    // Convert the navigation type to the appropriate cross-document one.
    common_params_->navigation_type =
        ConvertToCrossDocumentType(common_params_->navigation_type);
@@ -222,7 +222,7 @@
    // Reset navigation handle timings.
 --- a/content/browser/renderer_host/navigation_request.h
 +++ b/content/browser/renderer_host/navigation_request.h
-@@ -1879,6 +1879,7 @@ class CONTENT_EXPORT NavigationRequest
+@@ -1900,6 +1900,7 @@ class CONTENT_EXPORT NavigationRequest
        NavigationThrottle::ThrottleCheckResult result);
  
    scoped_refptr<AlloyNetworkGeneration> GetAlloyNetworkGeneration();
@@ -230,7 +230,7 @@
  
    const base::UnguessableToken& network_restrictions_id() const {
      return network_restrictions_id_;
-@@ -3929,6 +3930,7 @@ class CONTENT_EXPORT NavigationRequest
+@@ -3952,6 +3953,7 @@ class CONTENT_EXPORT NavigationRequest
    // stored in the DocumentAssociatedData at commit. Only used for
    // cross-document navigations.
    scoped_refptr<AlloyNetworkGeneration> alloy_network_generation_;
@@ -240,15 +240,15 @@
  
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -48,6 +48,7 @@
+@@ -53,6 +53,7 @@
  #include "content/browser/worker_host/worker_script_fetcher.h"
  #include "content/browser/worker_host/worker_util.h"
  #include "content/common/features.h"
 +#include "content/public/browser/alloy_document_state.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_thread.h"
- #include "content/public/browser/network_service_util.h"
-@@ -197,13 +198,19 @@ DedicatedWorkerHost::~DedicatedWorkerHost() {
+ #include "content/public/browser/disallow_activation_reason.h"
+@@ -252,13 +253,19 @@ DedicatedWorkerHost::~DedicatedWorkerHost() {
  
  GlobalRenderFrameHostId DedicatedWorkerHost::GetAncestorRenderFrameHostId()
      const {

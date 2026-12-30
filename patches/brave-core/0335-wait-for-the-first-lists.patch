@@ -1,6 +1,29 @@
---- a/components/brave_shields/content/browser/ad_block_service.cc
-+++ b/components/brave_shields/content/browser/ad_block_service.cc
-@@ -317,6 +317,11 @@
+--- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
++++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
+@@ -23,6 +23,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "brave/alloy/bundled_data.h"
+ #include "brave/alloy/status/data_readiness.h"
+ #include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
+@@ -156,8 +157,10 @@ AdBlockComponentServiceManager::AdBlockComponentServiceManager(
+   // since that's the path that benefits from deferring the first build;
+   // without DAT cache, the pre-existing startup-suppression flag is
+   // sufficient and we want to avoid changing behavior for users not on
+-  // the new path.
+-  if (base::FeatureList::IsEnabled(features::kAdblockDATCache)) {
++  // the new path. With bundled lists Alloy always wants them: they are what
++  // tells an engine without any list that it has all there is.
++  if (base::FeatureList::IsEnabled(features::kAdblockDATCache) ||
++      (cus && alloy::DataDirectory())) {
+     default_gate_ = std::make_unique<ComponentProvidersGate>(
+         true, filters_provider_manager_);
+     additional_gate_ = std::make_unique<ComponentProvidersGate>(
+--- a/components/brave_shields/core/browser/ad_block_service.cc
++++ b/components/brave_shields/core/browser/ad_block_service.cc
+@@ -317,6 +317,11 @@ AdBlockService::AdBlockService(
                   << "Extra CPU and memory usage are expected.";
    }
  
@@ -12,7 +35,7 @@
    dat_cache_manager_ = backends
        ? std::make_unique<AdBlockDATCacheManager>(std::move(backends->dat))
        : std::make_unique<AdBlockDATCacheManager>(profile_dir_);
-@@ -430,6 +435,7 @@
+@@ -430,6 +435,7 @@ bool AdBlockService::Close(base::OnceClosure done) {
      resource_provider_.reset();
      filters_provider_manager_.reset();
      dat_cache_manager_.reset();
@@ -20,7 +43,7 @@
      engine_wrapper_.Reset();
      closing_in_progress_=false;
    }
-@@ -452,7 +458,7 @@
+@@ -452,7 +458,7 @@ void AdBlockService::OnResourcesLoaded(
    if(!epoch->current())return;
    const bool cached=dat.has_value();
    const bool serialize=use_dat_cache_;
@@ -29,7 +52,7 @@
        [](bool which,bool serialize,std::shared_ptr<AdBlockLoadEpoch> epoch,
            std::unique_ptr<rust::Box<adblock::FilterSet>> filters,AdblockResourceStorageBox resources,
            std::optional<DATFileDataBuffer> dat,AdBlockEngineWrapper* wrapper) {
-@@ -465,6 +471,10 @@
+@@ -465,6 +471,10 @@ void AdBlockService::OnResourcesLoaded(
            AdBlockEngineWrapper::LoadResult result) {
          if (!self || !result.current)
            return;
@@ -40,7 +63,7 @@
          const bool replaced_additional =
              !which && result.loaded && !result.resources_only;
          const auto custom_rules = replaced_additional
-@@ -485,7 +495,14 @@
+@@ -485,7 +495,14 @@ void AdBlockService::OnResourcesLoaded(
          else self->OnEngineLoaded(which,{!result.loaded ? FilterListLoadResult::kFailed :
              result.resources_only ? FilterListLoadResult::kResourcesOnly : FilterListLoadResult::kLoaded,
              std::move(result.dat)});
@@ -56,9 +79,9 @@
  }
  
  void AdBlockService::OnDATLoaded(bool is_default_engine, bool success) {
---- a/components/brave_shields/content/browser/ad_block_service.h
-+++ b/components/brave_shields/content/browser/ad_block_service.h
-@@ -207,14 +207,30 @@
+--- a/components/brave_shields/core/browser/ad_block_service.h
++++ b/components/brave_shields/core/browser/ad_block_service.h
+@@ -206,14 +206,30 @@ class AdBlockService {
    }
  
    // Call a callback on the task runner with the engine wrapper and post the
@@ -91,7 +114,7 @@
          [](base::OnceCallback<T(AdBlockEngineWrapper * wrapper)> task,
             base::OnceCallback<void(T)> reply,
             scoped_refptr<base::SequencedTaskRunner> task_runner,
-@@ -224,9 +240,11 @@
+@@ -223,9 +239,11 @@ class AdBlockService {
                FROM_HERE, base::BindOnce(std::move(reply), std::move(result)));
          },
          std::move(task), std::move(reply),
@@ -105,7 +128,7 @@
  
    void AddObserver(Observer* observer);
    void RemoveObserver(Observer* observer);
-@@ -342,6 +360,8 @@
+@@ -341,6 +359,8 @@ class AdBlockService {
  
    const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
    alloy::status::BundledFilterReadiness bundled_filters_readiness_;
@@ -114,26 +137,3 @@
    // The custom source belongs to the additional engine only.
    alloy::status::CustomFilterReadiness custom_filter_readiness_
        GUARDED_BY_CONTEXT(sequence_checker_);
---- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
-+++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
-@@ -23,6 +23,7 @@
- #include "base/sequence_checker.h"
- #include "base/time/time.h"
- #include "base/values.h"
-+#include "brave/alloy/bundled_data.h"
- #include "brave/alloy/status/data_readiness.h"
- #include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
- #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
-@@ -156,8 +157,10 @@
-   // since that's the path that benefits from deferring the first build;
-   // without DAT cache, the pre-existing startup-suppression flag is
-   // sufficient and we want to avoid changing behavior for users not on
--  // the new path.
--  if (base::FeatureList::IsEnabled(features::kAdblockDATCache)) {
-+  // the new path. With bundled lists Alloy always wants them: they are what
-+  // tells an engine without any list that it has all there is.
-+  if (base::FeatureList::IsEnabled(features::kAdblockDATCache) ||
-+      (cus && alloy::DataDirectory())) {
-     default_gate_ = std::make_unique<ComponentProvidersGate>(
-         true, filters_provider_manager_);
-     additional_gate_ = std::make_unique<ComponentProvidersGate>(

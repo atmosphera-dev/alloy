@@ -1,97 +1,24 @@
 --- a/components/brave_shields/core/browser/BUILD.gn
 +++ b/components/brave_shields/core/browser/BUILD.gn
-@@ -15,6 +15,7 @@
+@@ -19,6 +19,7 @@ static_library("browser") {
      "ad_block_custom_resource_provider.h",
      "ad_block_dat_cache_manager.cc",
      "ad_block_dat_cache_manager.h",
 +    "ad_block_load_epoch.h",
      "ad_block_default_resource_provider.cc",
      "ad_block_default_resource_provider.h",
-     "ad_block_filter_list_catalog_provider.cc",
---- a/components/brave_shields/core/browser/ad_block_filters_provider.h
-+++ b/components/brave_shields/core/browser/ad_block_filters_provider.h
-@@ -28,6 +28,7 @@
-  public:
-   class Observer : public base::CheckedObserver {
-    public:
-+    virtual void OnInvalidated(bool is_for_default_engine) {}
-     virtual void OnChanged(bool is_for_default_engine) = 0;
-   };
- 
-@@ -60,6 +61,9 @@
- 
-   raw_ptr<AdBlockFiltersProviderManager> filters_provider_manager_;
-   void NotifyObservers(bool is_for_default_engine);
-+  void NotifyInvalidated(bool which) {
-+    observers_.Notify(&Observer::OnInvalidated,which);
-+  }
- 
-  private:
-   base::ObserverList<Observer> observers_;
---- a/components/brave_shields/content/browser/ad_block_engine_wrapper.h
-+++ b/components/brave_shields/content/browser/ad_block_engine_wrapper.h
-@@ -18,6 +18,7 @@
- #include "base/sequence_checker.h"
- #include "base/thread_annotations.h"
- #include "base/values.h"
-+#include "brave/components/brave_shields/core/browser/ad_block_load_epoch.h"
- #include "brave/components/brave_shields/core/browser/ad_block_resource_provider.h"
- #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
- #include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
-@@ -50,6 +51,29 @@
-       bool previously_matched_exception,
-       bool previously_matched_important);
- 
-+  class PreparedLoad {
-+   public:
-+    ~PreparedLoad();
-+   private:
-+    friend class AdBlockEngineWrapper;
-+    PreparedLoad() = default;
-+    std::unique_ptr<AdBlockEngine> engine;
-+    std::optional<AdblockResourceStorageBox> resources;
-+    std::optional<DATFileDataBuffer> dat;
-+    bool loaded=false;
-+    bool resources_only=false;
-+  };
-+  struct LoadResult {
-+    bool current=false;
-+    bool loaded=false;
-+    bool resources_only=false;
-+    std::optional<DATFileDataBuffer> dat;
-+  };
-+  std::unique_ptr<PreparedLoad> PrepareLoad(bool is_default,
-+      std::unique_ptr<rust::Box<adblock::FilterSet>>,AdblockResourceStorageBox,
-+      bool serialize,std::optional<DATFileDataBuffer> cached=std::nullopt);
-+  LoadResult PublishLoad(bool is_default,std::unique_ptr<PreparedLoad>,
-+      const std::shared_ptr<AdBlockLoadEpoch>&);
-   bool Load(bool is_default_engine,
-             std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
-             AdblockResourceStorageBox storage);
-@@ -97,9 +120,10 @@
-                                  bool force_hide);
- 
-  private:
--  const std::unique_ptr<AdBlockEngine> default_engine_
-+  std::optional<adblock::RegexManagerDiscardPolicy> discard_policy_;
-+  std::unique_ptr<AdBlockEngine> default_engine_
-       GUARDED_BY_CONTEXT(sequence_checker_);
--  const std::unique_ptr<AdBlockEngine> additional_filters_engine_
-+  std::unique_ptr<AdBlockEngine> additional_filters_engine_
-       GUARDED_BY_CONTEXT(sequence_checker_);
- 
-   SEQUENCE_CHECKER(sequence_checker_);
---- a/components/brave_shields/content/browser/ad_block_engine_wrapper.cc
-+++ b/components/brave_shields/content/browser/ad_block_engine_wrapper.cc
-@@ -195,6 +195,7 @@
+     "ad_block_engine.cc",
+--- a/components/brave_shields/core/browser/ad_block_engine_wrapper.cc
++++ b/components/brave_shields/core/browser/ad_block_engine_wrapper.cc
+@@ -194,6 +194,7 @@ void AdBlockEngineWrapper::DiscardRegex(uint64_t regex_id) {
  void AdBlockEngineWrapper::SetupDiscardPolicy(
-     const adblock::RegexManagerDiscardPolicy& policy) {
+     const adblock::RegexDiscardPolicy& policy) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 +  discard_policy_=policy;
    default_engine_->SetupDiscardPolicy(policy);
    additional_filters_engine_->SetupDiscardPolicy(policy);
  }
-@@ -358,4 +359,36 @@
+@@ -357,4 +358,36 @@ void AdBlockEngineWrapper::MergeResourcesInto(base::DictValue from,
    }
  }
  
@@ -128,50 +55,90 @@
 +}
 +
  }  // namespace brave_shields
---- a/components/brave_shields/content/browser/ad_block_service.h
-+++ b/components/brave_shields/content/browser/ad_block_service.h
-@@ -106,6 +106,12 @@
-     // AdBlockFiltersProvider::Observer
-+    void OnInvalidated(bool which) override {
-+      if(which!=engine_is_default_)return;
-+      epoch_->Revoke();pending_filter_set_.reset();
-+    }
-     void OnChanged(bool is_default_engine) override;
-+    std::shared_ptr<AdBlockLoadEpoch> epoch() const {return epoch_;}
-+    bool CanLoadDAT() const {return accepts_cache_&&epoch_->current();}
+--- a/components/brave_shields/core/browser/ad_block_engine_wrapper.h
++++ b/components/brave_shields/core/browser/ad_block_engine_wrapper.h
+@@ -18,6 +18,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/thread_annotations.h"
+ #include "base/values.h"
++#include "brave/components/brave_shields/core/browser/ad_block_load_epoch.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_request_type.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_resource_provider.h"
+ #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
+@@ -50,6 +51,29 @@ class AdBlockEngineWrapper {
+       bool previously_matched_exception,
+       bool previously_matched_important);
  
-     void OnDATFileRead(DATFileDataBuffer dat);
++  class PreparedLoad {
++   public:
++    ~PreparedLoad();
++   private:
++    friend class AdBlockEngineWrapper;
++    PreparedLoad() = default;
++    std::unique_ptr<AdBlockEngine> engine;
++    std::optional<AdblockResourceStorageBox> resources;
++    std::optional<DATFileDataBuffer> dat;
++    bool loaded=false;
++    bool resources_only=false;
++  };
++  struct LoadResult {
++    bool current=false;
++    bool loaded=false;
++    bool resources_only=false;
++    std::optional<DATFileDataBuffer> dat;
++  };
++  std::unique_ptr<PreparedLoad> PrepareLoad(bool is_default,
++      std::unique_ptr<rust::Box<adblock::FilterSet>>,AdblockResourceStorageBox,
++      bool serialize,std::optional<DATFileDataBuffer> cached=std::nullopt);
++  LoadResult PublishLoad(bool is_default,std::unique_ptr<PreparedLoad>,
++      const std::shared_ptr<AdBlockLoadEpoch>&);
+   bool Load(bool is_default_engine,
+             std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
+             AdblockResourceStorageBox storage);
+@@ -97,9 +121,10 @@ class AdBlockEngineWrapper {
+                                  bool force_hide);
  
-    private:
-@@ -137,5 +148,8 @@
-         nullptr;  // not owned
+  private:
+-  const std::unique_ptr<AdBlockEngine> default_engine_
++  std::optional<adblock::RegexDiscardPolicy> discard_policy_;
++  std::unique_ptr<AdBlockEngine> default_engine_
+       GUARDED_BY_CONTEXT(sequence_checker_);
+-  const std::unique_ptr<AdBlockEngine> additional_filters_engine_
++  std::unique_ptr<AdBlockEngine> additional_filters_engine_
+       GUARDED_BY_CONTEXT(sequence_checker_);
  
-+    std::shared_ptr<AdBlockLoadEpoch> epoch_=std::make_shared<AdBlockLoadEpoch>();
-+    std::unique_ptr<rust::Box<adblock::FilterSet>> pending_filter_set_;
-+    bool accepts_cache_=true;
-     base::WeakPtrFactory<SourceProviderObserver> weak_factory_{this};
+   SEQUENCE_CHECKER(sequence_checker_);
+--- a/components/brave_shields/core/browser/ad_block_filters_provider.h
++++ b/components/brave_shields/core/browser/ad_block_filters_provider.h
+@@ -28,6 +28,7 @@ class AdBlockFiltersProvider {
+  public:
+   class Observer : public base::CheckedObserver {
+    public:
++    virtual void OnInvalidated(bool is_for_default_engine) {}
+     virtual void OnChanged(bool is_for_default_engine) = 0;
    };
  
-@@ -299,6 +313,8 @@
-   bool default_filter_list_loaded_for_testing_ = false;
-   bool additional_filter_list_loaded_for_testing_ = false;
+@@ -60,6 +61,9 @@ class AdBlockFiltersProvider {
  
-+  std::shared_ptr<AdBlockLoadEpoch> read_default_epoch_,read_additional_epoch_;
-+
-   SEQUENCE_CHECKER(sequence_checker_);
+   raw_ptr<AdBlockFiltersProviderManager> filters_provider_manager_;
+   void NotifyObservers(bool is_for_default_engine);
++  void NotifyInvalidated(bool which) {
++    observers_.Notify(&Observer::OnInvalidated,which);
++  }
  
-   base::WeakPtrFactory<AdBlockService> weak_factory_{this};
---- a/components/brave_shields/content/browser/ad_block_service.cc
-+++ b/components/brave_shields/content/browser/ad_block_service.cc
-@@ -21,6 +21,7 @@
+  private:
+   base::ObserverList<Observer> observers_;
+--- a/components/brave_shields/core/browser/ad_block_service.cc
++++ b/components/brave_shields/core/browser/ad_block_service.cc
+@@ -22,6 +22,7 @@
  #include "base/memory/scoped_refptr.h"
  #include "base/sequence_checker.h"
  #include "base/trace_event/trace_event.h"
 +#include "brave/alloy/bundled_data.h"
- #include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
- #include "brave/components/brave_shields/content/browser/ad_block_engine.h"
- #include "brave/components/brave_shields/content/browser/ad_block_engine_wrapper.h"
-@@ -63,6 +63,7 @@
+ #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_component_service_manager.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_custom_filters_provider.h"
+@@ -64,6 +65,7 @@ AdBlockService::SourceProviderObserver::SourceProviderObserver(
  }
  
  AdBlockService::SourceProviderObserver::~SourceProviderObserver() {
@@ -179,7 +146,7 @@
    filters_provider_manager_->RemoveObserver(this);
    resource_provider_->RemoveObserver(this);
  }
-@@ -72,9 +73,14 @@
+@@ -73,9 +75,14 @@ void AdBlockService::SourceProviderObserver::OnChanged(bool is_default_engine) {
      return;
    }
  
@@ -196,7 +163,7 @@
    filters_provider_manager_->LoadFilterSetForEngine(is_default_engine,
                                                      std::move(on_loaded_cb));
  }
-@@ -84,16 +93,21 @@
+@@ -85,26 +92,35 @@ void AdBlockService::SourceProviderObserver::OnFilterSetLoaded(
    task_runner_->PostTaskAndReplyWithResult(
        FROM_HERE,
        base::BindOnce(
@@ -224,7 +191,6 @@
 +      },weak_factory_.GetWeakPtr(),epoch_));
  }
  
-@@ -100,9 +117,13 @@
  void AdBlockService::SourceProviderObserver::LoadResources(
      std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set) {
 +  pending_filter_set_=std::move(filter_set);
@@ -240,14 +206,17 @@
 +      },weak_factory_.GetWeakPtr(),epoch_));
  }
  
-@@ -126,5 +149,6 @@
+ void AdBlockService::SourceProviderObserver::OnDATFileRead(
+@@ -126,6 +142,7 @@ void AdBlockService::SourceProviderObserver::OnFilterSetCreated(
+ 
  void AdBlockService::SourceProviderObserver::OnResourcesLoaded(
      AdblockResourceStorageBox storage) {
 +  if(!epoch_->current())return;
    on_resources_loaded_.Run(engine_is_default_, std::nullopt, nullptr,
                             std::move(storage));
  }
-@@ -247,6 +271,7 @@
+@@ -246,7 +263,8 @@ AdBlockService::AdBlockService(
+ 
    const bool debug_mode = IsDebugMode();
    use_dat_cache_ =
 -      base::FeatureList::IsEnabled(features::kAdblockDATCache) && !debug_mode;
@@ -256,7 +225,10 @@
    if (!use_dat_cache_) {
      LOG(WARNING) << "DAT caching is disabled. Debug mode" << debug_mode
                   << "Extra CPU and memory usage are expected.";
-@@ -258,9 +282,2 @@
+@@ -255,13 +273,6 @@ AdBlockService::AdBlockService(
+   dat_cache_manager_ = backends
+       ? std::make_unique<AdBlockDATCacheManager>(std::move(backends->dat))
+       : std::make_unique<AdBlockDATCacheManager>(profile_dir_);
 -  if (use_dat_cache_) {
 -    // Start reading cached DAT files from disk as early as possible so the
 -    // engine can be populated before components arrive from the network.
@@ -266,7 +238,9 @@
 -
    filters_provider_manager_ =
        std::make_unique<AdBlockFiltersProviderManager>(use_dat_cache_);
-@@ -306,5 +323,11 @@
+ 
+@@ -307,6 +318,12 @@ AdBlockService::AdBlockService(
+           filters_provider_manager_.get(), false, debug_mode, task_runner_);
    if (backends) retirement_ = backends->observe_close.Run(base::BindRepeating(
        &AdBlockService::OnProfileClosing, weak_factory_.GetWeakPtr()));
 +  if(use_dat_cache_) {
@@ -278,10 +252,7 @@
  }
  
  AdBlockService::~AdBlockService() = default;
-@@ -327,48 +350,28 @@
- void AdBlockService::OnResourcesLoaded(
-     bool is_default_engine,
-     std::optional<DATFileDataBuffer> dat,
+@@ -349,47 +366,27 @@ void AdBlockService::OnResourcesLoaded(
      std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
      AdblockResourceStorageBox storage) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -348,13 +319,18 @@
 +            std::move(result.dat)});
 +      },weak_factory_.GetWeakPtr(),epoch,is_default_engine,cached));
  }
-@@ -397,3 +400,5 @@
+ 
+ void AdBlockService::OnDATLoaded(bool is_default_engine, bool success) {
+@@ -416,6 +413,8 @@ void AdBlockService::OnEngineLoaded(
+     bool is_default_engine,
      std::pair<FilterListLoadResult, std::optional<DATFileDataBuffer>> result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 +  auto epoch=(is_default_engine ? default_service_observer_ : additional_filters_service_observer_)->epoch();
 +  auto weak=weak_factory_.GetWeakPtr();
    auto [load_result, serialized_dat] = std::move(result);
-@@ -411,8 +416,9 @@
+ 
+   if (load_result != FilterListLoadResult::kResourcesOnly) {
+@@ -428,9 +427,10 @@ void AdBlockService::OnEngineLoaded(
                        load_result);
    }
  
@@ -365,22 +341,11 @@
 +                                     std::move(*serialized_dat),epoch);
    }
  }
-@@ -419,20 +431,16 @@
- void AdBlockService::OnReadCachedDATFiles(
+ 
+@@ -438,21 +438,17 @@ void AdBlockService::OnReadCachedDATFiles(
      std::optional<DATFileDataBuffer> default_dat,
      std::optional<DATFileDataBuffer> additional_dat) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-+  auto stale=[&](SourceProviderObserver& observer,const std::shared_ptr<AdBlockLoadEpoch>& expected,bool which) {
-+    if(observer.epoch()==expected&&observer.CanLoadDAT())return false;
-+    if(!observer.epoch()->current())filters_provider_manager_->ForceNotifyObserver(observer,which);
-+    return true;
-+  };
-+  if(stale(*default_service_observer_,read_default_epoch_,true))default_dat.reset();
-+  else if(default_dat)default_service_observer_->OnDATFileRead(std::move(*default_dat));
-+  else OnDATLoaded(true,false);
-+  if(stale(*additional_filters_service_observer_,read_additional_epoch_,false))additional_dat.reset();
-+  else if(additional_dat)additional_filters_service_observer_->OnDATFileRead(std::move(*additional_dat));
-+  else OnDATLoaded(false,false);
 -  // Load cached DATs unconditionally for immediate ad-blocking protection.
 -  // If a DAT file is missing or fails to load, OnDATLoaded will
 -  // fall back to loading from filter lists via ForceNotifyObserver.
@@ -396,4 +361,52 @@
 -  } else {
 -    OnDATLoaded(false, false);
 -  }
++  auto stale=[&](SourceProviderObserver& observer,const std::shared_ptr<AdBlockLoadEpoch>& expected,bool which) {
++    if(observer.epoch()==expected&&observer.CanLoadDAT())return false;
++    if(!observer.epoch()->current())filters_provider_manager_->ForceNotifyObserver(observer,which);
++    return true;
++  };
++  if(stale(*default_service_observer_,read_default_epoch_,true))default_dat.reset();
++  else if(default_dat)default_service_observer_->OnDATFileRead(std::move(*default_dat));
++  else OnDATLoaded(true,false);
++  if(stale(*additional_filters_service_observer_,read_additional_epoch_,false))additional_dat.reset();
++  else if(additional_dat)additional_filters_service_observer_->OnDATFileRead(std::move(*additional_dat));
++  else OnDATLoaded(false,false);
  }
+ 
+ void AdBlockService::AddObserver(Observer* observer) {
+--- a/components/brave_shields/core/browser/ad_block_service.h
++++ b/components/brave_shields/core/browser/ad_block_service.h
+@@ -105,7 +105,13 @@ class AdBlockService {
+     ~SourceProviderObserver() override;
+ 
+     // AdBlockFiltersProvider::Observer
++    void OnInvalidated(bool which) override {
++      if(which!=engine_is_default_)return;
++      epoch_->Revoke();pending_filter_set_.reset();
++    }
+     void OnChanged(bool is_default_engine) override;
++    std::shared_ptr<AdBlockLoadEpoch> epoch() const {return epoch_;}
++    bool CanLoadDAT() const {return accepts_cache_&&epoch_->current();}
+ 
+     void OnDATFileRead(DATFileDataBuffer dat);
+ 
+@@ -135,6 +141,9 @@ class AdBlockService {
+     raw_ptr<AdBlockFiltersProviderManager> filters_provider_manager_ =
+         nullptr;  // not owned
+ 
++    std::shared_ptr<AdBlockLoadEpoch> epoch_=std::make_shared<AdBlockLoadEpoch>();
++    std::unique_ptr<rust::Box<adblock::FilterSet>> pending_filter_set_;
++    bool accepts_cache_=true;
+     base::WeakPtrFactory<SourceProviderObserver> weak_factory_{this};
+   };
+ 
+@@ -321,6 +330,8 @@ class AdBlockService {
+   bool default_filter_list_loaded_for_testing_ = false;
+   bool additional_filter_list_loaded_for_testing_ = false;
+ 
++  std::shared_ptr<AdBlockLoadEpoch> read_default_epoch_,read_additional_epoch_;
++
+   SEQUENCE_CHECKER(sequence_checker_);
+ 
+   base::WeakPtrFactory<AdBlockService> weak_factory_{this};

@@ -1,7 +1,7 @@
 diff --git a/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc b/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
 --- a/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
 +++ b/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
-@@ -175,6 +175,12 @@ BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
+@@ -176,6 +176,12 @@ BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
      return BrowserWindowInterface::CreationStatus::kErrorShuttingDown;
    }
  
@@ -13,4 +13,4 @@ diff --git a/chrome/browser/ui/browser_window/internal/create_browser_window_non
 +
    if (!IncognitoModePrefs::CanOpenBrowser(&profile) ||
        !profile.AllowsBrowserWindows() ||
-       IsProfileDirectoryMarkedForDeletion(profile.GetPath())) {
+       IsProfileDirectoryMarkedForDeletion(profile.GetPath()) ||

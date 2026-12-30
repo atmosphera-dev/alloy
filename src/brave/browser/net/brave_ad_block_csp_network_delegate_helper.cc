@@ -10,8 +10,9 @@
 #include "base/memory/scoped_refptr.h"
 #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
 #include "brave/browser/net/url_context.h"
-#include "brave/components/brave_shields/content/browser/ad_block_engine_wrapper.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/content/browser/ad_block_request_type_util.h"
+#include "brave/components/brave_shields/core/browser/ad_block_engine_wrapper.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 #include "brave/components/brave_shields/core/browser/ad_block_service_helper.h"
 #include "content/public/browser/browser_thread.h"
 #include "net/base/net_errors.h"
@@ -21,7 +22,7 @@ namespace brave {
 std::optional<std::string> GetCspDirectivesOnTaskRunner(const url::Origin& first_party_origin,
     const GURL& url,blink::mojom::ResourceType type,const std::string& method,
     std::optional<std::string> original,brave_shields::AdBlockEngineWrapper* wrapper) {
-  auto directives=wrapper->GetCspDirectives(url,type,first_party_origin,method);
+  auto directives=wrapper->GetCspDirectives(url,brave_shields::ToAdBlockRequestType(type),first_party_origin,method);
   brave_shields::MergeCspDirectiveInto(original,&directives);return directives;
 }
 template<template<typename> class T>

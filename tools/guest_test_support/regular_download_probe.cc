@@ -817,6 +817,7 @@ int main(int argc, char** argv) {
   CefSettings settings;
   settings.windowless_rendering_enabled = true;
   if (root != "no-folder") CefString(&settings.root_cache_path) = root;
+  if (const char* disk = std::getenv("PROBE_PROFILE_ON_DISK")) CefString(&settings.cache_path) = disk;
   OwnLoop loop;
   if (std::getenv("PROBE_OWN_LOOP")) {
     own_loop = &loop;

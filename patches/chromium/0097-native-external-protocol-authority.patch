@@ -12,7 +12,7 @@
  
  #include <stddef.h>
  
-@@ -173,6 +178,9 @@ void LaunchUrlWithoutSecurityCheckWithDelegate(
+@@ -181,6 +186,9 @@ void LaunchUrlWithoutSecurityCheckWithDelegate(
      content::WebContents* web_contents,
      content::WeakDocumentPtr initiator_document,
      ExternalProtocolHandler::Delegate* delegate) {
@@ -22,9 +22,9 @@
    if (delegate) {
      delegate->LaunchUrlWithoutSecurityCheck(url, web_contents);
      return;
-@@ -187,6 +195,11 @@ void LaunchUrlWithoutSecurityCheckWithDelegate(
+@@ -195,6 +203,11 @@ void LaunchUrlWithoutSecurityCheckWithDelegate(
        initiator_document, blink::mojom::ConsoleMessageLevel::kInfo,
-       "Launched external handler for '" + url.possibly_invalid_spec() + "'.");
+       "Launched external handler for '" + ElideUrlForConsole(url) + "'.");
  
 +  // Console callbacks may synchronously navigate, retire or destroy the caller.
 +  if (!surviving_contents || !ExternalProtocolHandler::IsLaunchContextAdmitted(
@@ -34,7 +34,7 @@
    platform_util::OpenExternal(
  #if BUILDFLAG(IS_CHROMEOS)
        Profile::FromBrowserContext(web_contents->GetBrowserContext()),
-@@ -231,10 +244,18 @@ void OnDefaultSchemeClientWorkerFinished(
+@@ -239,10 +252,18 @@ void OnDefaultSchemeClientWorkerFinished(
      const std::u16string& program_name) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
  
@@ -56,7 +56,7 @@
  
    // The default handler is hidden if it is Chrome itself, as nothing will
    // happen if it is selected (since this is invoked by the external protocol
-@@ -381,9 +402,31 @@ void ExternalProtocolHandler::SetDelegateForTesting(Delegate* delegate) {
+@@ -420,9 +441,31 @@ void ExternalProtocolHandler::SetDelegateForTesting(Delegate* delegate) {
  }
  
  bool ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(
@@ -90,7 +90,7 @@
  }
  
  // static.
-@@ -439,7 +482,7 @@ ExternalProtocolHandler::BlockState ExternalProtocolHandler::GetBlockState(
+@@ -478,7 +521,7 @@ ExternalProtocolHandler::BlockState ExternalProtocolHandler::GetBlockState(
    }
  
    if (profile_prefs) {
@@ -99,7 +99,7 @@
        // Check if there is a matching {Origin+Protocol} pair exemption:
        const base::DictValue& allowed_origin_protocol_pairs =
            profile_prefs->GetDict(
-@@ -476,7 +519,7 @@ void ExternalProtocolHandler::SetBlockState(
+@@ -515,7 +558,7 @@ void ExternalProtocolHandler::SetBlockState(
    CHECK_NE(state, BLOCK, base::NotFatalUntil::M161);
  
    // Set in the stored prefs.

@@ -1,8 +1,8 @@
 diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
-index 6c25074..4e54f84 100644
+index 4c0c850..20987b0 100644
 --- a/content/browser/renderer_host/media/media_stream_manager.cc
 +++ b/content/browser/renderer_host/media/media_stream_manager.cc
-@@ -1986,7 +1986,9 @@ void MediaStreamManager::StopStreamDevice(
+@@ -1911,7 +1911,9 @@ void MediaStreamManager::StopStreamDevice(
                 (device->type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
                  !request->ui_proxy->alloy_camera_endpoint().is_empty()) ||
                 (IsAlloyDisplayVideoType(device->type) &&
@@ -13,7 +13,7 @@ index 6c25074..4e54f84 100644
              // Post the reason for this exact session before stopping the
              // device or releasing its UI request. StopDevice may close video
              // transport, so run it only after Core has handled the reason.
-@@ -3941,12 +3943,17 @@ void MediaStreamManager::HandleAccessRequestResponse(
+@@ -3828,12 +3830,17 @@ void MediaStreamManager::HandleAccessRequestResponse(
            request->ui_proxy && IsAlloyDisplayVideoType(device.type)
                ? request->ui_proxy->alloy_display_endpoint()
                : base::UnguessableToken();
@@ -32,7 +32,7 @@ index 6c25074..4e54f84 100644
            request->request_type() == blink::MEDIA_GENERATE_STREAM) {
          MediaRequestState state;
          if (FindExistingRequestedDevice(*request, device, &device, &state)) {
-@@ -3979,6 +3986,12 @@ void MediaStreamManager::HandleAccessRequestResponse(
+@@ -3866,6 +3873,12 @@ void MediaStreamManager::HandleAccessRequestResponse(
          auto opened_device = device;
          opened_device.id = AlloyDisplayEndpointId(display_endpoint);
          device.set_session_id(video_capture_manager_->Open(opened_device));
@@ -46,10 +46,10 @@ index 6c25074..4e54f84 100644
        } else {
          device.set_session_id(GetDeviceManager(device.type)->Open(device));
 diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
-index a8a2a35..1b4dbcf 100644
+index 3c95730..d2f3b44 100644
 --- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
 +++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
-@@ -147,7 +147,8 @@ class MediaStreamUIProxy::Core {
+@@ -157,7 +157,8 @@ class MediaStreamUIProxy::Core {
        std::unique_ptr<MediaStreamUI> stream_ui,
        base::UnguessableToken alloy_microphone_endpoint,
        base::UnguessableToken alloy_camera_endpoint = {},
@@ -59,7 +59,7 @@ index a8a2a35..1b4dbcf 100644
  
    base::WeakPtr<Core> GetWeakPtr() {
      CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
-@@ -166,6 +167,7 @@ class MediaStreamUIProxy::Core {
+@@ -176,6 +177,7 @@ class MediaStreamUIProxy::Core {
    alloy::capture::CaptureRelease release_alloy_microphone_;
    alloy::capture::CaptureRelease release_alloy_camera_;
    alloy::capture::CaptureRelease release_alloy_display_;
@@ -67,7 +67,7 @@ index a8a2a35..1b4dbcf 100644
  #endif
    friend class FakeMediaStreamUIProxy;
    void ProcessStopRequestFromUI();
-@@ -258,6 +260,8 @@ void MediaStreamUIProxy::Core::RecordAlloyStop(
+@@ -281,6 +283,8 @@ void MediaStreamUIProxy::Core::RecordAlloyStop(
            ? release_alloy_microphone_
            : IsAlloyDisplayVideoType(type)
                  ? release_alloy_display_
@@ -76,7 +76,7 @@ index a8a2a35..1b4dbcf 100644
                  : release_alloy_camera_;
    release.RunAndReset(capture_reason);
    if (ack) {
-@@ -368,6 +372,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+@@ -391,6 +395,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
    blink::mojom::StreamDevicesSet devices;
    Result status = Result::PERMISSION_DENIED;
    base::UnguessableToken display_endpoint;
@@ -84,7 +84,7 @@ index a8a2a35..1b4dbcf 100644
    if (frame && frame->GetLastCommittedOrigin() == request->url_origin) {
      if (granted.has_value()) {
        auto stream = blink::mojom::StreamDevices::New();
-@@ -376,6 +381,14 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+@@ -399,6 +404,14 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
            request->video_type,
            kAlloyDisplayDeviceId, granted->source.label);
        video.display_media_info = AlloyDisplayMediaInformation(granted->source);
@@ -99,7 +99,7 @@ index a8a2a35..1b4dbcf 100644
        devices.stream_devices.push_back(std::move(stream));
        display_endpoint = granted->video;
        status = Result::OK;
-@@ -385,7 +398,8 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+@@ -408,7 +421,8 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
    }
    ProcessAccessRequestResponseWithEndpoint(
        request->render_process_id, request->render_frame_id, request->url_origin,
@@ -109,7 +109,7 @@ index a8a2a35..1b4dbcf 100644
  }
  
  void MediaStreamUIProxy::Core::RequestAlloyMicrophoneAccess(
-@@ -571,7 +585,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
+@@ -623,7 +637,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
      std::unique_ptr<MediaStreamUI> stream_ui,
      base::UnguessableToken alloy_microphone_endpoint,
      base::UnguessableToken alloy_camera_endpoint,
@@ -119,7 +119,18 @@ index a8a2a35..1b4dbcf 100644
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M155);
    CHECK((result != blink::mojom::MediaStreamRequestResult::OK &&
           stream_devices_set.stream_devices.empty()) ||
-@@ -643,7 +658,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
+@@ -651,7 +666,9 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
+                        proxy_, blink::mojom::StreamDevicesSet::New(),
+                        blink::mojom::MediaStreamRequestResult::
+                            FAILED_DUE_TO_SHUTDOWN_NO_RFH_IN_HANDLER,
+-                       /*is_allowed_while_screen_locked=*/false));
++                       /*is_allowed_while_screen_locked=*/false,
++                       base::UnguessableToken(), base::UnguessableToken(),
++                       base::UnguessableToken(), base::UnguessableToken()));
+     return;
+   }
+   bool is_allowed_while_screen_locked = false;
+@@ -708,7 +725,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
        base::BindOnce(&MediaStreamUIProxy::ProcessAccessRequestResponse, proxy_,
                       std::move(filtered_devices_set), result,
                       is_allowed_while_screen_locked, alloy_microphone_endpoint,
@@ -129,7 +140,7 @@ index a8a2a35..1b4dbcf 100644
  }
  
  void MediaStreamUIProxy::Core::ProcessStopRequestFromUI() {
-@@ -853,7 +869,8 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
+@@ -918,7 +936,8 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
      bool is_allowed_while_screen_locked,
      base::UnguessableToken alloy_microphone_endpoint,
      base::UnguessableToken alloy_camera_endpoint,
@@ -139,7 +150,7 @@ index a8a2a35..1b4dbcf 100644
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
  
    if (response_callback_) {
-@@ -869,6 +886,10 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
+@@ -934,6 +953,10 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
          result == blink::mojom::MediaStreamRequestResult::OK
              ? alloy_display_endpoint
              : base::UnguessableToken();
@@ -183,10 +194,10 @@ index 4b933fb..562f488 100644
    MediaStreamUI::SourceCallback source_callback_;
    MediaStreamUI::StateChangeCallback state_change_callback_;
 diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
-index 7635133..74584d6 100644
+index 59b10f5..00b20aa 100644
 --- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
 +++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
-@@ -1867,7 +1867,8 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
+@@ -1958,7 +1958,8 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
    std::unique_ptr<blink::MediaStreamAudioSource> audio_source =
        CreateAudioSource(device, std::move(source_ready));
  #if BUILDFLAG(IS_LINUX)
@@ -196,7 +207,7 @@ index 7635133..74584d6 100644
      audio_source->SetIntentionalStopCallback(
          blink::BindOnce(&UserMediaProcessor::ReportIntentionalMicrophoneStop,
                          WrapWeakPersistent(this), device));
-@@ -2558,7 +2559,8 @@ void UserMediaProcessor::OnLocalSourceStopped(
+@@ -2669,7 +2670,8 @@ void UserMediaProcessor::OnLocalSourceStopped(
  #if BUILDFLAG(IS_LINUX)
    const auto& device = source_impl->device();
    using Reason = mojom::blink::AlloyCaptureStopReason;
@@ -206,7 +217,7 @@ index 7635133..74584d6 100644
      if (!static_cast<MediaStreamAudioSource*>(source_impl)
               ->reported_intentional_stop()) {
        GetMediaStreamDispatcherHost()->StopAlloyCapture(
-@@ -2595,7 +2597,8 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
+@@ -2706,7 +2708,8 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
      const auto& device = source_impl->device();
      String device_id(device.id.data());
  #if BUILDFLAG(IS_LINUX)

@@ -141,7 +141,7 @@ TEST(NativeDataReadinessTest, QueryFilterReadinessFollowsTheInstalledParser) {
     return process_readiness;
   }();
   component_updater::QueryFilterComponentInstallerPolicy policy;
-  const base::Version chrome_version("158.0.8127.108");
+  const base::Version chrome_version("160.0.8195.60");
 
   for (const auto& [contents, expected] :
        {std::pair{R"([{"include":["*://*/*"],"exclude":[],"params":["fbclid"]}])",

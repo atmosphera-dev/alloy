@@ -1,59 +1,8 @@
-diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
---- a/services/network/public/mojom/network_context.mojom
-+++ b/services/network/public/mojom/network_context.mojom
-@@ -373,5 +373,6 @@
-   bool alloy_dns_prefetch_enabled = false;
-   bool alloy_preconnect_enabled = false;
-   AlloyParentalPolicy? alloy_parental_policy;
-+  mojo_base.mojom.UnguessableToken? alloy_block_event_source;
-   // The user agent string.
-   string user_agent;
-diff --git a/services/network/public/mojom/network_service.mojom b/services/network/public/mojom/network_service.mojom
---- a/services/network/public/mojom/network_service.mojom
-+++ b/services/network/public/mojom/network_service.mojom
-@@ -176,5 +176,19 @@
-   OnBeforeGssapiLibraryLoad();
- };
- 
-+struct AlloyGuardBlockEvent {
-+  uint32 traffic_class;
-+  uint32 reason;
-+  string url_or_host;
-+  string entry_point;
-+  uint32 dropped_before;
-+};
-+
-+// Internal browser-only notifications. The response releases the single
-+// in-flight delivery slot after the final embedder callback has returned.
-+interface AlloyGuardBlockEventObserver {
-+  OnBlockEvent(AlloyGuardBlockEvent event) => ();
-+};
-+
- // Implemented by the network service. The browser process sends messages to
- // the network service over this interface.
-@@ -188,4 +202,8 @@
- interface NetworkService {
-   // Sets the parameters and initializes the service.
-   SetParams(NetworkServiceParams params);
-+
-+  SetAlloyBlockEventObserver(
-+      mojo_base.mojom.UnguessableToken source,
-+      pending_remote<AlloyGuardBlockEventObserver>? observer);
- 
-diff --git a/services/network/network_context.h b/services/network/network_context.h
---- a/services/network/network_context.h
-+++ b/services/network/network_context.h
-@@ -551,5 +551,6 @@
-   void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr policy) override;
-   AlloyGuard& alloy_guard() { return *alloy_guard_; }
-   scoped_refptr<AlloyGuard> alloy_guard_ref() { return alloy_guard_; }
-+  std::optional<base::UnguessableToken> alloy_block_event_source() const;
-   void CreateMdnsResponder(
-       mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) override;
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -3057,4 +3057,9 @@
+@@ -3618,6 +3618,11 @@ void NetworkContext::SetAlloyParentalPolicy(
+       {policy->denied_classes, std::move(policy->denied_hosts)});
  }
  
 +std::optional<base::UnguessableToken> NetworkContext::alloy_block_event_source()
@@ -63,39 +12,22 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
 +
  void NetworkContext::CreateMdnsResponder(
      mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) {
-diff --git a/services/network/network_service.h b/services/network/network_service.h
---- a/services/network/network_service.h
-+++ b/services/network/network_service.h
-@@ -25,3 +25,4 @@
- #include "base/timer/elapsed_timer.h"
- #include "base/timer/timer.h"
-+#include "base/unguessable_token.h"
- #include "build/build_config.h"
-@@ -145,3 +146,7 @@
-   void RegisterNetworkContext(NetworkContext* network_context);
-   void DeregisterNetworkContext(NetworkContext* network_context);
-+  void SetAlloyBlockEventObserver(
-+      const base::UnguessableToken& source,
-+      mojo::PendingRemote<mojom::AlloyGuardBlockEventObserver> observer)
-+      override;
- 
-@@ -550,7 +555,12 @@
-   // TODO(mmenke): Once the NetworkService always owns NetworkContexts, merge
-   // this with |owned_network_contexts_|.
-   std::set<raw_ptr<NetworkContext, SetExperimental>> network_contexts_;
- 
-+  struct AlloyBlockEventSubscription;
-+  void ClearAlloyBlockEventObserver(const base::UnguessableToken& source);
-+  std::map<base::UnguessableToken, std::unique_ptr<AlloyBlockEventSubscription>>
-+      alloy_block_event_subscriptions_;
-+
-   // A per-process_id map of origins that are white-listed to allow
-   // them to request raw headers for resources they request.
-   std::map<network::RendererProcessId, base::flat_set<url::Origin>>
+   alloy_guard_->Decide(alloy::kBrowserSocket.unique_id_hash_code,
+diff --git a/services/network/network_context.h b/services/network/network_context.h
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -592,6 +592,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr policy) override;
+   AlloyGuard& alloy_guard() { return *alloy_guard_; }
+   scoped_refptr<AlloyGuard> alloy_guard_ref() { return alloy_guard_; }
++  std::optional<base::UnguessableToken> alloy_block_event_source() const;
+   void CreateMdnsResponder(
+       mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) override;
+   void SetDocumentReportingEndpoints(
 diff --git a/services/network/network_service.cc b/services/network/network_service.cc
 --- a/services/network/network_service.cc
 +++ b/services/network/network_service.cc
-@@ -379,6 +379,13 @@
+@@ -391,6 +391,13 @@ class NetworkService::DelayedDohProbeActivator {
    base::OneShotTimer doh_probes_timer_;
  };
  
@@ -109,7 +41,7 @@ diff --git a/services/network/network_service.cc b/services/network/network_serv
  NetworkService::NetworkService(
      std::unique_ptr<service_manager::BinderRegistry> registry,
      mojo::PendingReceiver<mojom::NetworkService> receiver,
-@@ -591,9 +598,59 @@
+@@ -616,9 +623,59 @@ std::unique_ptr<NetworkService> NetworkService::CreateForTesting(
    return network_service;
  }
  
@@ -169,3 +101,83 @@ diff --git a/services/network/network_service.cc b/services/network/network_serv
    if (quic_disabled_) {
      network_context->DisableQuic();
    }
+diff --git a/services/network/network_service.h b/services/network/network_service.h
+--- a/services/network/network_service.h
++++ b/services/network/network_service.h
+@@ -26,6 +26,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/elapsed_timer.h"
+ #include "base/timer/timer.h"
++#include "base/unguessable_token.h"
+ #include "build/build_config.h"
+ #include "components/vrp_flags/buildflags.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+@@ -150,6 +151,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkService
+   // NetworkService.
+   void RegisterNetworkContext(NetworkContext* network_context);
+   void DeregisterNetworkContext(NetworkContext* network_context);
++  void SetAlloyBlockEventObserver(
++      const base::UnguessableToken& source,
++      mojo::PendingRemote<mojom::AlloyGuardBlockEventObserver> observer)
++      override;
+ 
+   // Invokes net::CreateNetLogEntriesForActiveObjects(observer) on all
+   // URLRequestContext's known to |this|.
+@@ -562,6 +567,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkService
+   // this with |owned_network_contexts_|.
+   std::set<raw_ptr<NetworkContext>> network_contexts_;
+ 
++  struct AlloyBlockEventSubscription;
++  void ClearAlloyBlockEventObserver(const base::UnguessableToken& source);
++  std::map<base::UnguessableToken, std::unique_ptr<AlloyBlockEventSubscription>>
++      alloy_block_event_subscriptions_;
++
+   // A per-process_id map of origins that are white-listed to allow
+   // them to request raw headers for resources they request.
+   std::map<network::RendererProcessId, base::flat_set<url::Origin>>
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -380,6 +380,7 @@ struct NetworkContextParams {
+   bool alloy_dns_prefetch_enabled = false;
+   bool alloy_preconnect_enabled = false;
+   AlloyParentalPolicy? alloy_parental_policy;
++  mojo_base.mojom.UnguessableToken? alloy_block_event_source;
+   // The user agent string.
+   string user_agent;
+ 
+diff --git a/services/network/public/mojom/network_service.mojom b/services/network/public/mojom/network_service.mojom
+--- a/services/network/public/mojom/network_service.mojom
++++ b/services/network/public/mojom/network_service.mojom
+@@ -190,6 +190,20 @@ interface GssapiLibraryLoadObserver {
+   OnBeforeGssapiLibraryLoad();
+ };
+ 
++struct AlloyGuardBlockEvent {
++  uint32 traffic_class;
++  uint32 reason;
++  string url_or_host;
++  string entry_point;
++  uint32 dropped_before;
++};
++
++// Internal browser-only notifications. The response releases the single
++// in-flight delivery slot after the final embedder callback has returned.
++interface AlloyGuardBlockEventObserver {
++  OnBlockEvent(AlloyGuardBlockEvent event) => ();
++};
++
+ // Implemented by the network service. The browser process sends messages to
+ // the network service over this interface.
+ //
+@@ -202,6 +216,10 @@ interface NetworkService {
+   // Sets the parameters and initializes the service.
+   SetParams(NetworkServiceParams params);
+ 
++  SetAlloyBlockEventObserver(
++      mojo_base.mojom.UnguessableToken source,
++      pending_remote<AlloyGuardBlockEventObserver>? observer);
++
+   // Starts observing the NetLog event stream and writing entries to |file| with
+   // a maximum size specified by |max_total_size|. |constants| is a legend used
+   // for decoding constant values in the log; it will be merged with the

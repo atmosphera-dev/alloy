@@ -3,11 +3,9 @@
 #include "components/sync_preferences/pref_service_syncable.h"
 
 #include "base/memory/ref_counted.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/values.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/in_memory_pref_store.h"
-#include "components/signin/public/base/signin_switches.h"
 #include "components/sync_preferences/pref_service_syncable_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -36,10 +34,7 @@ class ObservedPrefStore final : public InMemoryPrefStore {
   ~ObservedPrefStore() override = default;
 };
 
-void CheckIndependentPreferences(bool account_storage) {
-  base::test::ScopedFeatureList features;
-  features.InitWithFeatureState(switches::kEnablePreferencesAccountStorage,
-                               account_storage);
+void CheckIndependentPreferences(bool parent_account_store) {
   auto registry = base::MakeRefCounted<user_prefs::PrefRegistrySyncable>();
   registry->RegisterStringPref("alloy.site", "registered-default");
   auto user = base::MakeRefCounted<ObservedPrefStore>();
@@ -53,7 +48,9 @@ void CheckIndependentPreferences(bool account_storage) {
   }
   sync_preferences::PrefServiceSyncableFactory factory;
   factory.set_user_prefs(user);
-  factory.SetAccountPrefStore(account);
+  if (parent_account_store) {
+    factory.SetAccountPrefStore(account);
+  }
   factory.set_managed_prefs(managed);
   factory.set_extension_prefs(extension);
   factory.set_command_line_prefs(command_line);

@@ -1,8 +1,17 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index 4d5ed33..1450c51 100644
+index 6d35ca6..e0ffac4 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1761,6 +1761,8 @@ action("make_colorids_header") {
+@@ -547,6 +547,8 @@ source_set("libcef_test_support") {
+ source_set("libcef_static") {
+   sources = includes_common +
+             gypi_paths.autogen_cpp_includes + [
++    "libcef/browser/alloy/alloy_brave_tab_helpers.cc",
++    "libcef/browser/alloy/alloy_brave_tab_helpers.h",
+     "libcef/browser/alloy/alloy_browser_host_impl.cc",
+     "libcef/browser/alloy/alloy_browser_host_impl.h",
+     "libcef/browser/alloy/alloy_tab_interface.cc",
+@@ -1761,6 +1763,8 @@ action("make_colorids_header") {
    script = "tools/make_colorids_header.py"
  
    inputs = [
@@ -11,28 +20,278 @@ index 4d5ed33..1450c51 100644
      "//ui/color/color_id.h",
      "//components/color/color_id.h",
      "//chrome/browser/ui/color/chrome_color_id.h",
-diff --git a/libcef/browser/alloy/browser_platform_delegate_alloy.cc b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
-index 70fff36..44f6688 100644
---- a/libcef/browser/alloy/browser_platform_delegate_alloy.cc
-+++ b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
-@@ -8,6 +8,7 @@
- 
- #include "base/check.h"
- #include "base/supports_user_data.h"
-+#include "brave/browser/brave_tab_helpers.h"
- #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
- #include "cef/libcef/browser/alloy/alloy_tab_interface.h"
- #include "components/performance_manager/embedder/performance_manager_registry.h"
-@@ -197,4 +198,9 @@ void CefBrowserPlatformDelegateAlloy::AttachHelpers(
-   // Adopt the WebContents now, so all observers are in place, as the network
-   // requests for its initial navigation will start immediately.
-   AlloyTabInterface::CreateForWebContents(web_contents);
+diff --git a/libcef/browser/alloy/alloy_brave_tab_helpers.cc b/libcef/browser/alloy/alloy_brave_tab_helpers.cc
+new file mode 100644
+index 0000000..da3417d
+--- /dev/null
++++ b/libcef/browser/alloy/alloy_brave_tab_helpers.cc
+@@ -0,0 +1,108 @@
++// Copyright 2026 Alex Indigo. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
 +
-+  // Brave attaches its Shields and privacy helpers from BraveTabFeatures, which
-+  // needs a Chrome browser window. Alloy tabs use Chromium's TabFeatures, so
-+  // attach them here, after the shared features and before any navigation.
-+  brave::AttachTabHelpers(web_contents);
++#include "cef/libcef/browser/alloy/alloy_brave_tab_helpers.h"
++
++#include "brave/browser/brave_shields/brave_shields_tab_helper.h"
++#include "brave/browser/brave_tab_helpers.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++
++#if BUILDFLAG(ENABLE_AI_CHAT)
++#include "brave/browser/ai_chat/ai_chat_tab_helper_factory.h"
++#include "brave/components/ai_chat/content/browser/ai_chat_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_BRAVE_NEWS)
++#include "brave/browser/brave_news/brave_news_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_BRAVE_REWARDS)
++#include "brave/browser/brave_rewards/rewards_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_BRAVE_WALLET)
++#include "brave/browser/brave_wallet/brave_wallet_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_BRAVE_WAYBACK_MACHINE)
++#include "brave/components/brave_wayback_machine/brave_wayback_machine_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_PLAYLIST)
++#include "brave/browser/playlist/playlist_service_factory.h"
++#include "brave/components/playlist/content/browser/playlist_tab_helper.h"
++#include "brave/components/playlist/core/browser/utils.h"
++#include "components/user_prefs/user_prefs.h"
++#endif
++
++#if BUILDFLAG(ENABLE_SPEEDREADER)
++#include "brave/browser/ui/speedreader/speedreader_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_TOR)
++#include "brave/components/tor/onion_location_tab_helper.h"
++#include "brave/components/tor/tor_tab_helper.h"
++#endif
++
++#if BUILDFLAG(ENABLE_WIDEVINE)
++#include "brave/browser/widevine/brave_drm_tab_helper.h"
++#endif
++
++namespace {
++
++#if BUILDFLAG(ENABLE_PLAYLIST)
++std::unique_ptr<playlist::PlaylistTabHelper> MaybeCreatePlaylistTabHelper(
++    tabs::TabInterface& tab) {
++  content::BrowserContext* const context =
++      tab.GetContents()->GetBrowserContext();
++  if (!playlist::IsPlaylistAllowed(user_prefs::UserPrefs::Get(context))) {
++    return nullptr;
++  }
++  auto* const service =
++      playlist::PlaylistServiceFactory::GetForBrowserContext(context);
++  return service ? playlist::PlaylistTabHelper::Create(tab, service) : nullptr;
++}
++#endif  // BUILDFLAG(ENABLE_PLAYLIST)
++
++}  // namespace
++
++// Same helpers and order as BraveTabFeatures::Init(). Left out: helpers that
++// measure or need the browser window, and the performance predictor, whose
++// counters Alloy removes.
++AlloyBraveTabHelpers::AlloyBraveTabHelpers(tabs::TabInterface& tab) {
++#if BUILDFLAG(ENABLE_AI_CHAT)
++  // First, as in BraveTabFeatures: others may look it up through the tab.
++  ai_chat_ = ai_chat::MaybeCreateAIChatTabHelper(tab);
++#endif
++  brave::AttachTabHelpers(tab.GetContents());
++#if BUILDFLAG(ENABLE_SPEEDREADER)
++  speedreader_ = speedreader::SpeedreaderTabHelper::MaybeCreate(tab);
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_WAYBACK_MACHINE)
++  wayback_machine_ = BraveWaybackMachineTabHelper::MaybeCreate(tab);
++#endif
++#if BUILDFLAG(ENABLE_TOR)
++  tor_ = tor::TorTabHelper::MaybeCreate(tab);
++  onion_location_ = std::make_unique<tor::OnionLocationTabHelper>(tab);
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_NEWS)
++  news_ = BraveNewsTabHelper::MaybeCreate(tab);
++#endif
++  shields_ = std::make_unique<brave_shields::BraveShieldsTabHelper>(tab);
++#if BUILDFLAG(ENABLE_PLAYLIST)
++  playlist_ = MaybeCreatePlaylistTabHelper(tab);
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_REWARDS)
++  rewards_ = std::make_unique<brave_rewards::RewardsTabHelper>(tab);
++#endif
++#if BUILDFLAG(ENABLE_WIDEVINE)
++  drm_ = std::make_unique<BraveDrmTabHelper>(tab);
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_WALLET)
++  wallet_ = std::make_unique<brave_wallet::BraveWalletTabHelper>(tab);
++#endif
++}
++
++AlloyBraveTabHelpers::~AlloyBraveTabHelpers() = default;
+diff --git a/libcef/browser/alloy/alloy_brave_tab_helpers.h b/libcef/browser/alloy/alloy_brave_tab_helpers.h
+new file mode 100644
+index 0000000..60dd802
+--- /dev/null
++++ b/libcef/browser/alloy/alloy_brave_tab_helpers.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 Alex Indigo. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CEF_LIBCEF_BROWSER_ALLOY_ALLOY_BRAVE_TAB_HELPERS_H_
++#define CEF_LIBCEF_BROWSER_ALLOY_ALLOY_BRAVE_TAB_HELPERS_H_
++#pragma once
++
++#include <memory>
++
++#include "brave/components/ai_chat/core/common/buildflags/buildflags.h"
++#include "brave/components/brave_news/common/buildflags/buildflags.h"
++#include "brave/components/brave_rewards/core/buildflags/buildflags.h"
++#include "brave/components/brave_wallet/common/buildflags/buildflags.h"
++#include "brave/components/brave_wayback_machine/buildflags/buildflags.h"
++#include "brave/components/playlist/core/common/buildflags/buildflags.h"
++#include "brave/components/speedreader/common/buildflags/buildflags.h"
++#include "brave/components/tor/buildflags/buildflags.h"
++#include "third_party/widevine/cdm/buildflags.h"
++
++class BraveDrmTabHelper;
++class BraveNewsTabHelper;
++class BraveWaybackMachineTabHelper;
++
++namespace ai_chat {
++class AIChatTabHelper;
++}
++
++namespace brave_rewards {
++class RewardsTabHelper;
++}
++
++namespace brave_shields {
++class BraveShieldsTabHelper;
++}
++
++namespace brave_wallet {
++class BraveWalletTabHelper;
++}
++
++namespace playlist {
++class PlaylistTabHelper;
++}
++
++namespace speedreader {
++class SpeedreaderTabHelper;
++}
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace tor {
++class OnionLocationTabHelper;
++class TorTabHelper;
++}  // namespace tor
++
++// Owns Brave's page helpers for an Alloy-style tab. Brave creates them in
++// BraveTabFeatures, which needs a Chrome browser window; an Alloy-style tab has
++// Chromium's TabFeatures only. Must be destroyed while the tab, its
++// TabFeatures and its WebContents are still alive.
++class AlloyBraveTabHelpers {
++ public:
++  explicit AlloyBraveTabHelpers(tabs::TabInterface& tab);
++  AlloyBraveTabHelpers(const AlloyBraveTabHelpers&) = delete;
++  AlloyBraveTabHelpers& operator=(const AlloyBraveTabHelpers&) = delete;
++  ~AlloyBraveTabHelpers();
++
++ private:
++#if BUILDFLAG(ENABLE_AI_CHAT)
++  std::unique_ptr<ai_chat::AIChatTabHelper> ai_chat_;
++#endif
++#if BUILDFLAG(ENABLE_SPEEDREADER)
++  std::unique_ptr<speedreader::SpeedreaderTabHelper> speedreader_;
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_WAYBACK_MACHINE)
++  std::unique_ptr<BraveWaybackMachineTabHelper> wayback_machine_;
++#endif
++#if BUILDFLAG(ENABLE_TOR)
++  std::unique_ptr<tor::TorTabHelper> tor_;
++  std::unique_ptr<tor::OnionLocationTabHelper> onion_location_;
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_NEWS)
++  std::unique_ptr<BraveNewsTabHelper> news_;
++#endif
++  std::unique_ptr<brave_shields::BraveShieldsTabHelper> shields_;
++#if BUILDFLAG(ENABLE_PLAYLIST)
++  std::unique_ptr<playlist::PlaylistTabHelper> playlist_;
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_REWARDS)
++  std::unique_ptr<brave_rewards::RewardsTabHelper> rewards_;
++#endif
++#if BUILDFLAG(ENABLE_WIDEVINE)
++  std::unique_ptr<BraveDrmTabHelper> drm_;
++#endif
++#if BUILDFLAG(ENABLE_BRAVE_WALLET)
++  std::unique_ptr<brave_wallet::BraveWalletTabHelper> wallet_;
++#endif
++};
++
++#endif  // CEF_LIBCEF_BROWSER_ALLOY_ALLOY_BRAVE_TAB_HELPERS_H_
+diff --git a/libcef/browser/alloy/alloy_tab_interface.cc b/libcef/browser/alloy/alloy_tab_interface.cc
+index 30b72d0..18c36e9 100644
+--- a/libcef/browser/alloy/alloy_tab_interface.cc
++++ b/libcef/browser/alloy/alloy_tab_interface.cc
+@@ -5,6 +5,7 @@
+ #include "cef/libcef/browser/alloy/alloy_tab_interface.h"
+ 
+ #include "base/notreached.h"
++#include "cef/libcef/browser/alloy/alloy_brave_tab_helpers.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ #include "chrome/browser/history/history_tab_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -31,6 +32,9 @@ AlloyTabInterface::AlloyTabInterface(content::WebContents* contents)
+     // HistoryTabHelper::DidFinishNavigation.
+     history_tab_helper->SetForceEligibleTabForTesting(true);
+   }
++
++  // After the shared features and before any navigation, as in a Chrome tab.
++  brave_tab_helpers_ = std::make_unique<AlloyBraveTabHelpers>(*this);
  }
+ 
+ AlloyTabInterface::~AlloyTabInterface() = default;
+@@ -38,6 +42,7 @@ AlloyTabInterface::~AlloyTabInterface() = default;
+ void AlloyTabInterface::WebContentsDestroyed() {
+   will_detach_callbacks_.Notify(this, DetachReason::kDelete);
+   weak_ptr_factory_.InvalidateWeakPtrs();
++  brave_tab_helpers_.reset();
+   tab_features_.reset();
+   GetContents()->RemoveUserData(tabs::TabLookupFromWebContents::UserDataKey());
+   ClearSessionId();
+diff --git a/libcef/browser/alloy/alloy_tab_interface.h b/libcef/browser/alloy/alloy_tab_interface.h
+index 54bd060..6cc1099 100644
+--- a/libcef/browser/alloy/alloy_tab_interface.h
++++ b/libcef/browser/alloy/alloy_tab_interface.h
+@@ -11,6 +11,8 @@
+ #include "content/public/browser/web_contents_observer.h"
+ #include "ui/base/unowned_user_data/unowned_user_data_host.h"
+ 
++class AlloyBraveTabHelpers;
++
+ // WebContents-owned adapter for Chromium's shared tab features. Alloy has one
+ // permanently selected tab per browser, without a Chrome browser window, tab
+ // strip, or contents discarding. Callbacks for those unsupported transitions
+@@ -113,6 +115,7 @@ class AlloyTabInterface
+       modal_ui_changed_callbacks_;
+   bool showing_modal_ui_ = false;
+   std::unique_ptr<tabs::TabFeatures> tab_features_;
++  std::unique_ptr<AlloyBraveTabHelpers> brave_tab_helpers_;
+   base::WeakPtrFactory<AlloyTabInterface> weak_ptr_factory_{this};
+ 
+   WEB_CONTENTS_USER_DATA_KEY_DECL();
 diff --git a/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc b/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc
 index a398ae3..152fc4e 100644
 --- a/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc
@@ -527,10 +786,10 @@ index 8e9f41a..020129b 100644
    // Retrieve the views::WebView that was created by the above initializations.
    web_view_ = cef_browser_view_->web_view();
 diff --git a/libcef/browser/chrome/views/chrome_browser_widget.cc b/libcef/browser/chrome/views/chrome_browser_widget.cc
-index 52676a4..d945998 100644
+index 6599825..b4be7c1 100644
 --- a/libcef/browser/chrome/views/chrome_browser_widget.cc
 +++ b/libcef/browser/chrome/views/chrome_browser_widget.cc
-@@ -31,7 +31,8 @@ ChromeBrowserWidget::~ChromeBrowserWidget() {
+@@ -33,7 +33,8 @@ ChromeBrowserWidget::~ChromeBrowserWidget() {
    DCHECK(associated_profiles_.empty());
  }
  
@@ -576,10 +835,10 @@ index dda6b5a..a5424d9 100644
    // |cef_delegate| may be nullptr.
    explicit CefToolbarViewView(CefViewDelegate* cef_delegate,
 diff --git a/libcef/browser/permission_prompt.cc b/libcef/browser/permission_prompt.cc
-index d829857..1f798f1 100644
+index f06ec29..66995f9 100644
 --- a/libcef/browser/permission_prompt.cc
 +++ b/libcef/browser/permission_prompt.cc
-@@ -255,6 +255,9 @@ cef_permission_request_types_t GetCefRequestType(
+@@ -253,6 +253,9 @@ cef_permission_request_types_t GetCefRequestType(
        return CEF_PERMISSION_TYPE_LOCAL_NETWORK;
      case permissions::RequestType::kLoopbackNetwork:
        return CEF_PERMISSION_TYPE_LOOPBACK_NETWORK;
@@ -590,12 +849,12 @@ index d829857..1f798f1 100644
  
    DCHECK(false);
 diff --git a/libcef/browser/setting_helper.cc b/libcef/browser/setting_helper.cc
-index 2be4704..32386f5 100644
+index bdd341b..37b806a 100644
 --- a/libcef/browser/setting_helper.cc
 +++ b/libcef/browser/setting_helper.cc
-@@ -245,6 +245,9 @@ cef_content_setting_types_t ToCefType(ContentSettingsType type) {
-     TO_CEF_TYPE(INLINE_CUE_MENU);
-     TO_CEF_TYPE(SUSPICIOUS_SITE_WARNING_DATA);
+@@ -241,6 +241,9 @@ cef_content_setting_types_t ToCefType(ContentSettingsType type) {
+     TO_CEF_TYPE(WEBAUTHN_AMBIENT_SIGNIN_DATA);
+     TO_CEF_TYPE(PUBLIC_KEY_CREDENTIALS_REMOTE_CLIENT_DATA_JSON);
      case ContentSettingsType::DEFAULT:
 +    default:
 +      // Embedder-specific types (including Brave settings) are not exposed by
@@ -654,7 +913,7 @@ index e5ec877..e7a0b38 100644
    ChromeContentClientCef();
    ~ChromeContentClientCef() override;
 diff --git a/libcef/common/chrome/chrome_main_delegate_cef.cc b/libcef/common/chrome/chrome_main_delegate_cef.cc
-index cc1e4b1..66835f7 100644
+index 605904c..eef597e 100644
 --- a/libcef/common/chrome/chrome_main_delegate_cef.cc
 +++ b/libcef/common/chrome/chrome_main_delegate_cef.cc
 @@ -148,7 +148,7 @@ void InitLogging(const base::CommandLine* command_line) {
@@ -676,7 +935,7 @@ index cc1e4b1..66835f7 100644
      }
  
      bool no_sandbox = settings_->no_sandbox ? true : false;
-@@ -427,7 +430,7 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+@@ -418,7 +421,7 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
  
    // Chromium's early startup checks must see settings and client modifications,
    // including do-not-de-elevate on Windows.
@@ -685,7 +944,7 @@ index cc1e4b1..66835f7 100644
    if (result.has_value()) {
      return result;
    }
-@@ -487,7 +490,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
+@@ -478,7 +481,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
      }
    }
  
@@ -694,7 +953,7 @@ index cc1e4b1..66835f7 100644
  
    // Initialize crash reporting state for this process/module.
    // chrome::DIR_CRASH_DUMPS must be configured before calling this function.
-@@ -502,7 +505,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
+@@ -493,7 +496,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
  
  void ChromeMainDelegateCef::SandboxInitialized(
      const std::string& process_type) {
@@ -703,7 +962,7 @@ index cc1e4b1..66835f7 100644
  
  #if BUILDFLAG(IS_WIN)
    // Call after InitLogging() potentially changes values in
-@@ -521,14 +524,14 @@ std::optional<int> ChromeMainDelegateCef::PreBrowserMain() {
+@@ -512,14 +515,14 @@ std::optional<int> ChromeMainDelegateCef::PreBrowserMain() {
  
  std::optional<int> ChromeMainDelegateCef::PostEarlyInitialization(
      InvokedIn invoked_in) {
@@ -720,7 +979,7 @@ index cc1e4b1..66835f7 100644
    if (!result) {
      const auto* invoked_in_browser =
          std::get_if<InvokedInBrowserProcess>(&invoked_in);
-@@ -555,13 +558,13 @@ ChromeMainDelegateCef::RunProcess(
+@@ -546,13 +549,13 @@ ChromeMainDelegateCef::RunProcess(
      return runner_->RunMainProcess(std::move(main_function_params));
    }
  
@@ -758,10 +1017,10 @@ index f067895..b44cc7c 100644
                                public CefTaskRunnerManager {
   public:
 diff --git a/libcef/renderer/chrome/chrome_content_renderer_client_cef.cc b/libcef/renderer/chrome/chrome_content_renderer_client_cef.cc
-index 1cb197c..00dcddf 100644
+index 6048959..2681b67 100644
 --- a/libcef/renderer/chrome/chrome_content_renderer_client_cef.cc
 +++ b/libcef/renderer/chrome/chrome_content_renderer_client_cef.cc
-@@ -28,13 +28,13 @@ ChromeContentRendererClientCef::GetCurrentTaskRunner() {
+@@ -28,7 +28,7 @@ ChromeContentRendererClientCef::GetCurrentTaskRunner() {
  }
  
  void ChromeContentRendererClientCef::RenderThreadStarted() {
@@ -769,6 +1028,8 @@ index 1cb197c..00dcddf 100644
 +  BraveContentRendererClient::RenderThreadStarted();
  
    render_task_runner_ = base::SingleThreadTaskRunner::GetCurrentDefault();
+ 
+@@ -36,7 +36,7 @@ void ChromeContentRendererClientCef::RenderThreadStarted() {
  }
  
  void ChromeContentRendererClientCef::RenderThreadConnected() {
@@ -777,7 +1038,7 @@ index 1cb197c..00dcddf 100644
  
    render_manager_->RenderThreadConnected();
  }
-@@ -61,14 +61,14 @@ void ChromeContentRendererClientCef::RenderFrameCreated(
+@@ -63,14 +63,14 @@ void ChromeContentRendererClientCef::RenderFrameCreated(
          (*config).print_preview_enabled);
    }
  
@@ -794,7 +1055,7 @@ index 1cb197c..00dcddf 100644
                                                outermost_origin);
  
    bool browser_created;
-@@ -108,7 +108,7 @@ void ChromeContentRendererClientCef::DevToolsAgentDetached() {
+@@ -110,7 +110,7 @@ void ChromeContentRendererClientCef::DevToolsAgentDetached() {
  
  void ChromeContentRendererClientCef::ExposeInterfacesToBrowser(
      mojo::BinderMap* binders) {

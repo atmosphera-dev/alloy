@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/functional/callback_forward.h"
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/threading/sequence_bound.h"
@@ -56,8 +57,9 @@ class RecordCookieStore final : public base::RefCountedThreadSafe<RecordCookieSt
 
   // A jar that hears nothing of a site takes it for one without cookies, and all other
   // sites wait for its first load. So the cookies of a damaged site are held back, and
-  // only once every request to it is refused is the jar told that it has none.
-  void LeaveOut(const std::string& domain);
+  // only once every request to it is refused is the jar told that it has none. `done`
+  // runs after that, on the sequence of the caller.
+  void LeaveOut(const std::string& domain, base::OnceClosure done);
   // The record of this site is gone. A new one is a site like any other.
   void Readmit(const std::string& domain);
 

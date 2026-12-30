@@ -53,22 +53,22 @@ class LinuxSdkTest(unittest.TestCase):
     def test_version_uses_generated_cef_macros_and_checks_pinned_hash(self):
         path = self.stage / 'include'
         self.write(path / 'cef_version.h',
-                   '#define CEF_VERSION "158.0.0-HEAD.1+g8900448+chromium-158.1.100.0"\n'
-                   '#define CEF_COMMIT_HASH "89004482e7003e635a6178275ac8c294c1512103"\n'
-                   '#define CHROME_VERSION_MAJOR 158\n#define CHROME_VERSION_MINOR 1\n'
-                   '#define CHROME_VERSION_BUILD 100\n#define CHROME_VERSION_PATCH 0\n')
+                   '#define CEF_VERSION "160.0.0-HEAD.1+g2ac1e63+chromium-160.1.102.0"\n'
+                   '#define CEF_COMMIT_HASH "2ac1e63c992fa2987abb5eb247cd9a2c794cd526"\n'
+                   '#define CHROME_VERSION_MAJOR 160\n#define CHROME_VERSION_MINOR 1\n'
+                   '#define CHROME_VERSION_BUILD 102\n#define CHROME_VERSION_PATCH 0\n')
         api = path / 'cef_api_versions.h'
         self.write(api, '#if defined(OS_LINUX)\n'
-                   '#define CEF_API_HASH_999999 "63c2e713a1f05b8e53a301d89c63b4744da9eaad"\n'
+                   '#define CEF_API_HASH_999999 "f38d3d987cdf119e9a46145f495b31474947842d"\n'
                    '#endif\n')
         pins = json.loads((Path(sdk.__file__).resolve().parents[1] / 'pins.json').read_text())
         version = sdk.sdk_version(path, pins)
         self.assertEqual(version['alloy'], '0.3.5')
-        self.assertEqual(version['chromium'], '158.0.8127.108')
+        self.assertEqual(version['chromium'], '160.0.8195.60')
         self.assertEqual(version['cef_commit'], pins['cef']['revision'])
-        self.assertEqual(version['cef_version'], '158.0.0-HEAD.1+g8900448+chromium-158.1.100.0')
+        self.assertEqual(version['cef_version'], '160.0.0-HEAD.1+g2ac1e63+chromium-160.1.102.0')
         self.assertEqual(version['linux_x64_experimental_api_hash'],
-                         '63c2e713a1f05b8e53a301d89c63b4744da9eaad')
+                         'f38d3d987cdf119e9a46145f495b31474947842d')
         self.write(api, api.read_text().replace(sdk.SDK_API_HASH, '0' * 40))
         with self.assertRaisesRegex(RuntimeError, 'experimental API hash'):
             sdk.sdk_version(path, pins)

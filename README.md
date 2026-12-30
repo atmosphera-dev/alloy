@@ -8,7 +8,8 @@ traffic and lets your application decide what sites can store, which filters
 to use and when to run a browser in a separate process group.
 
 **Alloy 0.3.5** is an experimental release. It targets **Linux x64 only** and
-uses Chromium `158.0.8127.108`. Its API hash differs from earlier releases, so rebuild
+uses Chromium `158.0.8127.108`; this source tree is ahead of it and uses
+Chromium `160.0.8195.60`. Its API hash differs from earlier releases, so rebuild
 an app that used one of those. Use this release to
 validate the [`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still
 change.
@@ -48,6 +49,7 @@ Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 - 0.3.2: `65c1049cda24b88d4d23a5763ec883729ae583ed`
 - 0.3.3 and 0.3.4: `e31d245eaade6daef23de77a89fdf2db5bed5641`
 - 0.3.5: `63c2e713a1f05b8e53a301d89c63b4744da9eaad`
+- This source tree, not released yet: `f38d3d987cdf119e9a46145f495b31474947842d`
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

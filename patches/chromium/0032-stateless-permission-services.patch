@@ -1,6 +1,6 @@
 --- a/chrome/browser/permissions/chrome_permissions_client.cc
 +++ b/chrome/browser/permissions/chrome_permissions_client.cc
-@@ -296,8 +296,49 @@
+@@ -309,8 +309,49 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
  HostContentSettingsMap* ChromePermissionsClient::GetSettingsMapForDocument(
      content::BrowserContext* browser_context,
      content::RenderFrameHost* frame) {
@@ -54,7 +54,7 @@
  void ChromePermissionsClient::SetPermissionSettingForDocument(
 --- a/chrome/browser/permissions/chrome_permissions_client.h
 +++ b/chrome/browser/permissions/chrome_permissions_client.h
-@@ -31,6 +31,14 @@
+@@ -32,6 +32,14 @@ class ChromePermissionsClient : public permissions::PermissionsClient {
    static ChromePermissionsClient* GetInstance();
  
    // PermissionsClient:
@@ -71,7 +71,7 @@
    HostContentSettingsMap* GetSettingsMapForDocument(
 --- a/chrome/browser/permissions/permission_actions_history_factory.cc
 +++ b/chrome/browser/permissions/permission_actions_history_factory.cc
-@@ -4,15 +4,42 @@
+@@ -4,9 +4,12 @@
  
  #include "chrome/browser/permissions/permission_actions_history_factory.h"
  
@@ -84,11 +84,10 @@
  
  // static
  permissions::PermissionActionsHistory*
- PermissionActionsHistoryFactory::GetForProfile(Profile* profile) {
-   return static_cast<permissions::PermissionActionsHistory*>(
+@@ -15,6 +18,30 @@ PermissionActionsHistoryFactory::GetForProfile(Profile* profile) {
        GetInstance()->GetServiceForBrowserContext(profile, true));
-+}
-+
+ }
+ 
 +// static
 +permissions::PermissionActionsHistory*
 +PermissionActionsHistoryFactory::GetForFrame(content::RenderFrameHost* frame) {
@@ -111,10 +110,12 @@
 +                    GetForProfile(profile)->GetDocumentNotificationCallback());
 +              },
 +              profile)));
- }
- 
++}
++
  // static
-@@ -46,5 +73,6 @@
+ PermissionActionsHistoryFactory*
+ PermissionActionsHistoryFactory::GetInstance() {
+@@ -46,5 +73,6 @@ PermissionActionsHistoryFactory::BuildServiceInstanceForBrowserContext(
    HostContentSettingsMap* const host_content_settings_map =
        HostContentSettingsMapFactory::GetForProfile(profile);
    return std::make_unique<permissions::PermissionActionsHistory>(
@@ -134,7 +135,7 @@
  
  class Profile;
  
-@@ -22,6 +25,8 @@
+@@ -22,6 +25,8 @@ class PermissionActionsHistoryFactory : public ProfileKeyedServiceFactory {
        const PermissionActionsHistoryFactory&) = delete;
    static permissions::PermissionActionsHistory* GetForProfile(Profile* profile);
    static PermissionActionsHistoryFactory* GetInstance();
@@ -145,7 +146,7 @@
    friend base::NoDestructor<PermissionActionsHistoryFactory>;
 --- a/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
 +++ b/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
-@@ -4,15 +4,44 @@
+@@ -4,9 +4,12 @@
  
  #include "chrome/browser/permissions/permission_decision_auto_blocker_factory.h"
  
@@ -158,11 +159,10 @@
  
  // static
  permissions::PermissionDecisionAutoBlocker*
- PermissionDecisionAutoBlockerFactory::GetForProfile(Profile* profile) {
-   return static_cast<permissions::PermissionDecisionAutoBlocker*>(
+@@ -15,6 +18,32 @@ PermissionDecisionAutoBlockerFactory::GetForProfile(Profile* profile) {
        GetInstance()->GetServiceForBrowserContext(profile, true));
-+}
-+
+ }
+ 
 +// static
 +permissions::PermissionDecisionAutoBlocker*
 +PermissionDecisionAutoBlockerFactory::GetForFrame(
@@ -187,10 +187,12 @@
 +                    GetForProfile(profile)->GetDocumentNotificationCallback());
 +              },
 +              profile)));
- }
- 
++}
++
  // static
-@@ -45,5 +74,6 @@
+ PermissionDecisionAutoBlockerFactory*
+ PermissionDecisionAutoBlockerFactory::GetInstance() {
+@@ -45,5 +74,6 @@ PermissionDecisionAutoBlockerFactory::BuildServiceInstanceForBrowserContext(
      content::BrowserContext* context) const {
    Profile* profile = Profile::FromBrowserContext(context);
    return std::make_unique<permissions::PermissionDecisionAutoBlocker>(
@@ -210,7 +212,7 @@
  
  class Profile;
  
-@@ -19,6 +22,8 @@
+@@ -19,6 +22,8 @@ class PermissionDecisionAutoBlockerFactory : public ProfileKeyedServiceFactory {
    static permissions::PermissionDecisionAutoBlocker* GetForProfile(
        Profile* profile);
    static PermissionDecisionAutoBlockerFactory* GetInstance();
@@ -221,7 +223,7 @@
        const PermissionDecisionAutoBlockerFactory&) = delete;
 --- a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
 +++ b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
-@@ -599,11 +599,21 @@
+@@ -593,11 +593,21 @@ std::u16string ChromePageInfoDelegate::GetSubjectName(const GURL& url) {
  
  permissions::PermissionDecisionAutoBlocker*
  ChromePageInfoDelegate::GetPermissionDecisionAutoblocker() {
@@ -245,7 +247,7 @@
  
 --- a/chrome/browser/ui/page_info/chrome_page_info_ui_delegate.cc
 +++ b/chrome/browser/ui/page_info/chrome_page_info_ui_delegate.cc
-@@ -11,6 +11,7 @@
+@@ -13,6 +13,7 @@
  #include "chrome/browser/page_info/about_this_site_tab_helper.h"
  #include "chrome/browser/page_info/merchant_trust_service_factory.h"
  #include "chrome/browser/page_info/page_info_features.h"
@@ -253,7 +255,7 @@
  #include "chrome/browser/permissions/permission_manager_factory.h"
  #include "chrome/browser/permissions/system/system_permission_settings.h"
  #include "chrome/browser/profiles/profile.h"
-@@ -332,6 +333,19 @@
+@@ -337,6 +338,19 @@ content::PermissionResult ChromePageInfoUiDelegate::GetPermissionResult(
  
  std::optional<content::PermissionResult>
  ChromePageInfoUiDelegate::GetEmbargoResult(ContentSettingsType type) {
@@ -275,7 +277,7 @@
        ->GetEmbargoResult(site_url_, type);
 --- a/components/page_info/page_info.cc
 +++ b/components/page_info/page_info.cc
-@@ -713,8 +713,9 @@
+@@ -750,8 +750,9 @@ void PageInfo::OnSitePermissionChanged(
    // was changed away from BLOCK (or reset to default), clear embargo status if
    // it exists.
    if (!setting || !info->delegate().IsBlocked(*setting)) {
@@ -287,7 +289,7 @@
    }
  
    // Also clear heuristic grant data if user removes the granted state.
-@@ -723,8 +724,9 @@
+@@ -760,8 +761,9 @@ void PageInfo::OnSitePermissionChanged(
        setting &&
        (info->delegate().IsBlocked(*setting) ||
         info->delegate().IsUndecided(*setting))) {
@@ -299,7 +301,7 @@
    }
  
    using Constraints = content_settings::ContentSettingConstraints;
-@@ -1350,8 +1352,8 @@
+@@ -1373,8 +1375,8 @@ void PageInfo::PopulatePermissionInfo(PermissionInfo& permission_info,
    if (permissions::PermissionDecisionAutoBlocker::IsEnabledForContentSetting(
            permission_info.type) &&
        permission_info.source == content_settings::SettingSource::kUser) {
@@ -312,7 +314,7 @@
      }
 --- a/components/permissions/content_setting_permission_context_base.cc
 +++ b/components/permissions/content_setting_permission_context_base.cc
-@@ -40,10 +40,11 @@
+@@ -40,10 +40,11 @@ ContentSettingPermissionContextBase::GetContentSettingStatusInternal(
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
@@ -330,7 +332,7 @@
  PermissionSetting
 --- a/components/permissions/contexts/local_network_access_compat_permission_context.cc
 +++ b/components/permissions/contexts/local_network_access_compat_permission_context.cc
-@@ -32,6 +32,11 @@
+@@ -32,6 +32,11 @@ LocalNetworkAccessCompatPermissionContext::GetContentSettingStatusInternal(
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
@@ -344,7 +346,7 @@
            ->GetSettingsMapForDocument(browser_context(), render_frame_host)
 --- a/components/permissions/origin_keyed_permission_action_service.cc
 +++ b/components/permissions/origin_keyed_permission_action_service.cc
-@@ -18,29 +18,18 @@
+@@ -18,29 +18,18 @@ std::optional<permissions::PermissionActionTime>
  OriginKeyedPermissionActionService::GetLastActionEntry(
      const GURL& origin,
      ContentSettingsType type) {
@@ -389,7 +391,7 @@
  #include "base/time/time.h"
  #include "components/content_settings/core/common/content_settings_types.h"
  #include "components/keyed_service/core/keyed_service.h"
-@@ -20,9 +21,8 @@
+@@ -20,9 +21,8 @@ enum class RequestType;
  
  typedef std::pair<PermissionAction, base::TimeTicks> PermissionActionTime;
  
@@ -401,7 +403,7 @@
  class OriginKeyedPermissionActionService : public KeyedService {
   public:
    OriginKeyedPermissionActionService();
-@@ -45,9 +45,6 @@
+@@ -45,9 +45,6 @@ class OriginKeyedPermissionActionService : public KeyedService {
                                        ContentSettingsType type,
                                        PermissionAction action,
                                        base::TimeTicks time);
@@ -421,7 +423,7 @@
  #include "base/json/values_util.h"
  #include "base/metrics/histogram_functions.h"
  #include "base/values.h"
-@@ -62,7 +63,6 @@
+@@ -62,7 +63,6 @@ constexpr base::TimeDelta kAutoGrantHeuristicallyExpiration = base::Days(28);
  // Keys for storing data in website settings.
  constexpr char kTemporaryGrantCountKey[] = "temporary_grant_count";
  constexpr char kTemporaryGrantTimeStampKey[] = "temporary_grant_time_days";
@@ -429,7 +431,7 @@
  
  base::DictValue GetOriginActionHistoryData(HostContentSettingsMap* settings,
                                             const GURL& origin_url) {
-@@ -103,10 +103,31 @@
+@@ -103,11 +103,32 @@ int GetTemporaryGrantCount(const GURL& url,
  
  PermissionActionsHistory::PermissionActionsHistory(
      PrefService* pref_service,
@@ -444,7 +446,7 @@
 +      document_changed_(std::move(document_changed)) {}
  
  PermissionActionsHistory::~PermissionActionsHistory() = default;
-+
+ 
 +PermissionActionsHistory::Changed
 +PermissionActionsHistory::GetDocumentNotificationCallback() {
 +  if (shutting_down_) {
@@ -460,10 +462,11 @@
 +  weak_factory_.InvalidateWeakPtrs();
 +  document_changed_.Reset();
 +}
- 
++
  std::vector<PermissionActionsHistory::Entry>
  PermissionActionsHistory::GetHistory(const base::Time& begin,
-@@ -132,7 +153,13 @@
+                                      EntryFilter entry_filter) {
+@@ -132,7 +153,13 @@ void PermissionActionsHistory::ClearHistory(const base::Time& delete_begin,
  bool PermissionActionsHistory::RecordTemporaryGrant(
      const GURL& url,
      ContentSettingsType permission) {
@@ -478,7 +481,7 @@
    base::DictValue* permission_dict = EnsurePermissionDict(dict, permission);
  
    std::optional<int> value = permission_dict->FindInt(kTemporaryGrantCountKey);
-@@ -142,9 +169,12 @@
+@@ -142,9 +169,12 @@ bool PermissionActionsHistory::RecordTemporaryGrant(
    permission_dict->Set(kTemporaryGrantTimeStampKey,
                         base::TimeToValue(base::Time::Now()));
  
@@ -492,7 +495,7 @@
  
    bool auto_granted = current_count >= kHeuristicGrantThreshold;
    if (auto_granted) {
-@@ -156,27 +186,48 @@
+@@ -156,27 +186,48 @@ bool PermissionActionsHistory::RecordTemporaryGrant(
  void PermissionActionsHistory::ResetHeuristicData(
      const GURL& url,
      ContentSettingsType permission) {
@@ -545,7 +548,7 @@
      }
    }
  }
-@@ -185,8 +236,14 @@
+@@ -185,8 +236,14 @@ bool PermissionActionsHistory::CheckHeuristicallyAutoGranted(
      const GURL& request_origin,
      ContentSettingsType permission,
      bool needs_update) {
@@ -561,7 +564,7 @@
    base::DictValue* permission_dict = EnsurePermissionDict(dict, permission);
  
    std::optional<base::Time> last_grant_time =
-@@ -205,10 +262,14 @@
+@@ -205,10 +262,14 @@ bool PermissionActionsHistory::CheckHeuristicallyAutoGranted(
                             kHeuristicGrantThreshold - 1);
        permission_dict->Set(kTemporaryGrantTimeStampKey,
                             base::TimeToValue(base::Time::Now()));
@@ -577,7 +580,7 @@
      } else {
        ResetHeuristicData(request_origin, permission);
      }
-@@ -219,10 +280,13 @@
+@@ -219,10 +280,13 @@ bool PermissionActionsHistory::CheckHeuristicallyAutoGranted(
      if (needs_update) {
        permission_dict->Set(kTemporaryGrantTimeStampKey,
                             base::TimeToValue(base::Time::Now()));
@@ -592,7 +595,7 @@
      }
      return true;
    }
-@@ -242,6 +306,10 @@
+@@ -242,6 +306,10 @@ void PermissionActionsHistory::RemoveObserver(Observer* obs) {
  int PermissionActionsHistory::GetTemporaryGrantCountForTesting(
      const GURL& request_origin,
      ContentSettingsType permission) {
@@ -603,7 +606,7 @@
    return GetTemporaryGrantCount(request_origin, permission, settings_map_);
  }
  
-@@ -255,8 +323,19 @@
+@@ -255,8 +323,19 @@ PermissionActionsHistory::GetHistoryInternal(const base::Time& begin,
  void PermissionActionsHistory::NotifyAutoGrantedHeuristically(
      const GURL& origin,
      ContentSettingsType content_setting) {
@@ -623,7 +626,7 @@
    }
  }
  
-@@ -292,32 +371,7 @@
+@@ -292,32 +371,7 @@ void PermissionActionsHistory::FillInActionCounts(
  
  void PermissionActionsHistory::RecordOneTimeGrant(
      const GURL& origin,
@@ -657,7 +660,7 @@
  
  void PermissionActionsHistory::RecordOTPCountForAction(
      ContentSettingsType permission,
-@@ -353,23 +407,6 @@
+@@ -353,23 +407,6 @@ void PermissionActionsHistory::RecordOTPCountForAction(
  int PermissionActionsHistory::GetOneTimeGrantCount(
      const GURL& origin,
      ContentSettingsType permission) {
@@ -693,7 +696,7 @@
  #include "base/notreached.h"
  #include "base/observer_list.h"
  #include "base/time/time.h"
-@@ -54,11 +56,18 @@
+@@ -54,12 +56,19 @@ class PermissionActionsHistory : public KeyedService {
          ContentSettingsType content_setting) = 0;
    };
  
@@ -707,13 +710,14 @@
  
    PermissionActionsHistory(const PermissionActionsHistory&) = delete;
    PermissionActionsHistory& operator=(const PermissionActionsHistory&) = delete;
-+
+ 
 +  Changed GetDocumentNotificationCallback();
 +  void Shutdown() override;
- 
++
    ~PermissionActionsHistory() override;
  
-@@ -146,8 +155,12 @@
+   // Get the history of recorded actions that happened after a particular time.
+@@ -146,8 +155,12 @@ class PermissionActionsHistory : public KeyedService {
    raw_ptr<PrefService> pref_service_;
  
    raw_ptr<HostContentSettingsMap> settings_map_;
@@ -728,7 +732,7 @@
  }  // namespace permissions
 --- a/components/permissions/permission_context_base.cc
 +++ b/components/permissions/permission_context_base.cc
-@@ -327,12 +327,32 @@
+@@ -335,12 +335,32 @@ GURL PermissionContextBase_ChromiumImpl::GetEffectiveEmbedderOrigin(
  content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatus(
      const PermissionRequestData& request_data,
      content::RenderFrameHost* render_frame_host) const {
@@ -767,7 +771,7 @@
      return content::PermissionResult(
          PermissionStatus::GRANTED,
          content::PermissionStatusSource::HEURISTIC_GRANT,
-@@ -341,11 +361,7 @@
+@@ -349,11 +369,7 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatu
              ->delegate()
              .ToPermissionSetting(CONTENT_SETTING_ALLOW));
    }
@@ -780,7 +784,7 @@
  }
  
  content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatus(
-@@ -353,6 +369,12 @@
+@@ -361,6 +377,12 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatu
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
@@ -793,7 +797,7 @@
    // If the permission has been disabled through Finch, block all requests.
    if (IsPermissionKillSwitchOn()) {
      return content::PermissionResult(
-@@ -477,10 +499,13 @@
+@@ -486,10 +508,13 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatu
    }
  
    if (UsesAutomaticEmbargo()) {
@@ -810,7 +814,7 @@
      if (result) {
        result->retrieved_permission_setting = retrieved_permission_data;
        return std::move(result).value();
-@@ -600,10 +625,14 @@
+@@ -609,10 +634,14 @@ PermissionSetting PermissionContextBase_ChromiumImpl::GetPermissionStatusInterna
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
@@ -829,7 +833,7 @@
  }
  
  void PermissionContextBase_ChromiumImpl::DecidePermission(
-@@ -620,8 +649,14 @@
+@@ -629,8 +658,14 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
           request_data->requesting_origin == request_data->embedding_origin ||
           content_settings_type_ == ContentSettingsType::STORAGE_ACCESS);
  
@@ -846,7 +850,7 @@
    DCHECK(rfh);
  
    content::WebContents* web_contents =
-@@ -662,21 +697,28 @@
+@@ -671,21 +706,28 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
  void PermissionContextBase_ChromiumImpl::PermissionDecided(
      const permissions::PermissionPromptDecision& decision,
      const PermissionRequestData& request_data) {
@@ -890,7 +894,7 @@
  
    auto request = pending_requests_.find(request_data.id.ToString());
    CHECK(request != pending_requests_.end());
-@@ -768,7 +810,8 @@
+@@ -777,7 +819,8 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::ComputeNewPermissi
      const PermissionRequestData& request_data,
      const permissions::PermissionPromptDecision& decision) {
    // Note that rfh may be null, see crbug.com/426909787.
@@ -900,7 +904,7 @@
  
    PermissionSetting previous_value = GetPermissionStatusInternal(
        rfh, request_data.requesting_origin, request_data.embedding_origin);
-@@ -787,6 +830,15 @@
+@@ -796,6 +839,15 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
      bool persist,
      const content::PermissionResult* permission_result,
      const permissions::PermissionPromptDecision& decision) {
@@ -916,16 +920,23 @@
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
    content::PermissionResult new_permission_result =
        permission_result ? *permission_result
-@@ -801,7 +853,8 @@
+@@ -810,12 +862,14 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
    }
  
-   // Note that rfh may be null, see crbug.com/426909787.
--  auto* rfh = request_data.alloy_document.AsRenderFrameHostIfValid();
-+  auto* rfh = PermissionsClient::Get()->GetPermissionRequestDocument(
-+      browser_context_, request_data);
- 
-   if (decision.is_final && rfh) {
+   if (decision.is_final &&
+-      request_data.alloy_document.AsRenderFrameHostIfValid()) {
++      PermissionsClient::Get()->GetPermissionRequestDocument(browser_context_,
++                                                             request_data)) {
      UpdateTabContext(request_data, new_permission_result.status ==
+                                        blink::mojom::PermissionStatus::GRANTED);
+     // Fetch `rfh` after `UpdateSetting()` and `UpdateTabContext()` because UI
+     // updates can synchronously destroy or swap the requesting RenderFrameHost.
+-    auto* rfh = request_data.alloy_document.AsRenderFrameHostIfValid();
++    auto* rfh = PermissionsClient::Get()->GetPermissionRequestDocument(
++        browser_context_, request_data);
+     if (rfh && decision.overall_decision == PermissionDecision::kAllow) {
+       PermissionUmaUtil::RecordPermissionsUsageSourceAndPolicyConfiguration(
+           content_settings_type_, rfh);
 --- a/components/permissions/permission_decision_auto_blocker.cc
 +++ b/components/permissions/permission_decision_auto_blocker.cc
 @@ -10,6 +10,7 @@
@@ -936,7 +947,7 @@
  #include "base/metrics/field_trial_params.h"
  #include "base/strings/string_number_conversions.h"
  #include "base/values.h"
-@@ -314,6 +315,9 @@
+@@ -315,6 +316,9 @@ std::optional<content::PermissionResult>
  PermissionDecisionAutoBlocker::GetEmbargoResult(
      const GURL& request_origin,
      ContentSettingsType permission) {
@@ -946,7 +957,7 @@
    return GetEmbargoResult(settings_map_, request_origin, permission,
                            clock_->Now());
  }
-@@ -321,6 +325,10 @@
+@@ -322,6 +326,10 @@ PermissionDecisionAutoBlocker::GetEmbargoResult(
  base::Time PermissionDecisionAutoBlocker::GetEmbargoStartTime(
      const GURL& request_origin,
      ContentSettingsType permission) {
@@ -957,7 +968,7 @@
    DCHECK(settings_map_);
    base::DictValue dict =
        GetOriginAutoBlockerData(settings_map_, request_origin);
-@@ -341,11 +349,19 @@
+@@ -342,11 +350,19 @@ base::Time PermissionDecisionAutoBlocker::GetEmbargoStartTime(
  
  std::set<GURL> PermissionDecisionAutoBlocker::GetEmbargoedOrigins(
      ContentSettingsType content_type) {
@@ -977,7 +988,7 @@
    DCHECK(settings_map_);
  
    std::vector<ContentSettingsType> filtered_content_types;
-@@ -375,12 +391,20 @@
+@@ -376,12 +392,20 @@ std::set<GURL> PermissionDecisionAutoBlocker::GetEmbargoedOrigins(
  int PermissionDecisionAutoBlocker::GetDismissCount(
      const GURL& url,
      ContentSettingsType permission) {
@@ -998,7 +1009,7 @@
    return GetActionCount(url, permission, kPromptIgnoreCountKey, settings_map_);
  }
  
-@@ -388,15 +412,27 @@
+@@ -389,15 +413,27 @@ bool PermissionDecisionAutoBlocker::RecordDismissAndEmbargo(
      const GURL& url,
      ContentSettingsType permission,
      bool dismissed_prompt_was_quiet) {
@@ -1028,7 +1039,7 @@
  
    // TODO(dominickn): ideally we would have a method
    // ContentSettingPermissionContextBase::ShouldEmbargoAfterRepeatedDismissals()
-@@ -427,23 +463,36 @@
+@@ -428,23 +464,36 @@ bool PermissionDecisionAutoBlocker::RecordIgnoreAndEmbargo(
      const GURL& url,
      ContentSettingsType permission,
      bool ignored_prompt_was_quiet) {
@@ -1069,7 +1080,7 @@
      int current_loud_ignore_count = current_ignore_count - quiet_ignore_count;
      if (current_loud_ignore_count >= kClapperIgnoresBeforeBlock) {
        PlaceUnderEmbargo(url, permission, kPermissionIgnoreEmbargoKey);
-@@ -471,6 +520,10 @@
+@@ -472,6 +521,10 @@ bool PermissionDecisionAutoBlocker::RecordIgnoreAndEmbargo(
  bool PermissionDecisionAutoBlocker::RecordDisplayAndEmbargo(
      const GURL& url,
      ContentSettingsType permission) {
@@ -1080,7 +1091,7 @@
    DCHECK_EQ(permission,
              ContentSettingsType::FEDERATED_IDENTITY_AUTO_REAUTHN_PERMISSION);
    PlaceUnderEmbargo(url, permission, kPermissionDisplayEmbargoKey);
-@@ -480,29 +533,50 @@
+@@ -481,19 +534,28 @@ bool PermissionDecisionAutoBlocker::RecordDisplayAndEmbargo(
  void PermissionDecisionAutoBlocker::RemoveEmbargoAndResetCounts(
      const GURL& url,
      ContentSettingsType permission) {
@@ -1094,6 +1105,8 @@
      return;
    }
  
+   const bool was_embargoed = IsEmbargoed(url, permission);
+ 
 -  base::DictValue dict = GetOriginAutoBlockerData(settings_map_, url);
 +  base::DictValue dict = GetOriginAutoBlockerData(settings_owner.get(), url);
  
@@ -1106,7 +1119,10 @@
 +  if (!alive) {
 +    return;
 +  }
- }
+ 
+   if (was_embargoed) {
+     NotifyEmbargoRemoved(url, permission);
+@@ -502,20 +564,29 @@ void PermissionDecisionAutoBlocker::RemoveEmbargoAndResetCounts(
  
  void PermissionDecisionAutoBlocker::RemoveEmbargoAndResetCounts(
      base::RepeatingCallback<bool(const GURL& url)> filter) {
@@ -1121,21 +1137,44 @@
             ContentSettingsType::PERMISSION_AUTOBLOCKER_DATA)) {
      GURL origin(site.primary_pattern.ToString());
  
-     if (origin.is_valid() && filter.Run(origin)) {
--      settings_map_->SetWebsiteSettingDefaultScope(
-+      if (!alive) {
-+        return;
-+      }
-+      settings_owner.get()->SetWebsiteSettingDefaultScope(
-           origin, GURL(), ContentSettingsType::PERMISSION_AUTOBLOCKER_DATA,
-           base::Value());
+     if (!origin.is_valid() || !filter.Run(origin)) {
+       continue;
+     }
++    if (!alive) {
++      return;
++    }
+ 
+     // Collect the permissions currently under embargo so observers can be
+     // notified once the data is cleared.
+     std::vector<ContentSettingsType> embargoed_permissions;
+     if (!observers_.empty()) {
+       const base::DictValue dict =
+-          GetOriginAutoBlockerData(settings_map_, origin);
++          GetOriginAutoBlockerData(settings_owner.get(), origin);
+       for (int32_t i = 0;
+            i <= static_cast<int32_t>(ContentSettingsType::kMaxValue); ++i) {
+         const auto permission = static_cast<ContentSettingsType>(i);
+@@ -527,12 +598,18 @@ void PermissionDecisionAutoBlocker::RemoveEmbargoAndResetCounts(
+       }
+     }
+ 
+-    settings_map_->SetWebsiteSettingDefaultScope(
++    settings_owner.get()->SetWebsiteSettingDefaultScope(
+         origin, GURL(), ContentSettingsType::PERMISSION_AUTOBLOCKER_DATA,
+         base::Value());
++    if (!alive) {
++      return;
++    }
+ 
+     for (ContentSettingsType permission : embargoed_permissions) {
+       NotifyEmbargoRemoved(origin, permission);
 +      if (!alive) {
 +        return;
 +      }
      }
    }
  }
-@@ -522,32 +596,71 @@
+@@ -556,40 +633,83 @@ PermissionDecisionAutoBlocker::GetPromptDismissCountKeyForTesting() {
  }
  
  PermissionDecisionAutoBlocker::PermissionDecisionAutoBlocker(
@@ -1150,7 +1189,7 @@
 +      clock_(base::DefaultClock::GetInstance()) {}
  
  PermissionDecisionAutoBlocker::~PermissionDecisionAutoBlocker() = default;
-+
+ 
 +PermissionDecisionAutoBlocker::Changed
 +PermissionDecisionAutoBlocker::GetDocumentNotificationCallback() {
 +  if (shutting_down_) {
@@ -1166,7 +1205,7 @@
 +  weak_factory_.InvalidateWeakPtrs();
 +  document_changed_.Reset();
 +}
- 
++
  void PermissionDecisionAutoBlocker::PlaceUnderEmbargo(
      const GURL& request_origin,
      ContentSettingsType permission,
@@ -1194,20 +1233,32 @@
  
  void PermissionDecisionAutoBlocker::NotifyEmbargoStarted(
      const GURL& origin,
-     ContentSettingsType content_setting) {
+     ContentSettingsType content_type) {
 +  // A local observer may retire the owner, including this service. Capture
 +  // everything needed before entering external code and do not forward a
 +  // retired document's event into the profile's notification-only hub.
 +  auto alive = weak_factory_.GetWeakPtr();
 +  auto changed = document_changed_;
    for (Observer& obs : observers_) {
-     obs.OnEmbargoStarted(origin, content_setting);
+     obs.OnEmbargoStarted(origin, content_type);
 +    if (!alive) {
 +      return;
 +    }
 +  }
 +  if (changed) {
-+    changed.Run(origin, content_setting);
++    changed.Run(origin, content_type);
+   }
+ }
+ 
+ void PermissionDecisionAutoBlocker::NotifyEmbargoRemoved(
+     const GURL& origin,
+     ContentSettingsType content_type) {
++  auto alive = weak_factory_.GetWeakPtr();
+   for (Observer& obs : observers_) {
+     obs.OnEmbargoRemoved(origin, content_type);
++    if (!alive) {
++      return;
++    }
    }
  }
  
@@ -1221,7 +1272,7 @@
  #include "base/observer_list_types.h"
  #include "base/time/default_clock.h"
  #include "components/content_settings/core/browser/host_content_settings_map.h"
-@@ -77,7 +78,14 @@
+@@ -83,7 +84,14 @@ class PermissionDecisionAutoBlocker : public PermissionDecisionAutoBlockerBase,
  
    PermissionDecisionAutoBlocker() = delete;
  
@@ -1237,7 +1288,7 @@
  
    ~PermissionDecisionAutoBlocker() override;
  
-@@ -178,10 +186,14 @@
+@@ -187,10 +195,14 @@ class PermissionDecisionAutoBlocker : public PermissionDecisionAutoBlockerBase,
    static const char kPermissionDisplayEmbargoKey[];
  
    raw_ptr<HostContentSettingsMap> settings_map_;
@@ -1254,7 +1305,7 @@
  }  // namespace permissions
 --- a/components/permissions/permission_request.h
 +++ b/components/permissions/permission_request.h
-@@ -85,6 +85,9 @@
+@@ -85,6 +85,9 @@ class PermissionRequest {
  
    virtual ~PermissionRequest();
  
@@ -1266,7 +1317,7 @@
    RequestType request_type() const;
 --- a/components/permissions/permission_request_manager.cc
 +++ b/components/permissions/permission_request_manager.cc
-@@ -1438,6 +1438,12 @@
+@@ -1567,6 +1567,12 @@ void PermissionRequestManager::CurrentRequestsDecided(
    }
  
    for (auto& request : requests_) {
@@ -1279,7 +1330,7 @@
      // TODO(timloh): We only support dismiss and ignore embargo for
      // permissions which use PermissionRequestImpl as the other subclasses
      // don't support GetContentSettingsType.
-@@ -1459,7 +1465,13 @@
+@@ -1588,7 +1594,13 @@ void PermissionRequestManager::CurrentRequestsDecided(
      PermissionUmaUtil::RecordEmbargoStatus(RecordActionAndGetEmbargoStatus(
          browser_context, request.get(), permission_action));
      PermissionActionsHistory* actions_history =
@@ -1294,7 +1345,7 @@
      if (request->IsEligibleForHeuristicAutoGrant()) {
        if (permission_action == PermissionAction::GRANTED_ONCE) {
          actions_history->RecordTemporaryGrant(
-@@ -1954,8 +1966,13 @@
+@@ -2078,8 +2090,13 @@ PermissionRequestManager::RecordActionAndGetEmbargoStatus(
    }
  
    PermissionDecisionAutoBlocker* const autoblocker =
@@ -1310,14 +1361,14 @@
  
    if (permission_action == PermissionAction::DISMISSED &&
        !request->IsEmbeddedPermissionElementInitiated()) {
-@@ -1988,9 +2005,11 @@
+@@ -2112,9 +2129,11 @@ void PermissionRequestManager::SetCurrentRequestsInitialStatuses() {
      return;
    }
  
 -  auto* map = PermissionsClient::Get()->GetSettingsMap(
--      web_contents()->GetBrowserContext());
+-      content::GetUserBrowserContext(*web_contents()));
 +  auto* client = PermissionsClient::Get();
-+  auto* context = web_contents()->GetBrowserContext();
++  auto* context = content::GetUserBrowserContext(*web_contents());
    for (const auto& request : requests_) {
 +    auto* map = client->GetSettingsMapForDocument(
 +        context, client->GetPermissionRequestDocument(context, *request));
@@ -1326,7 +1377,7 @@
      // content settings.
 --- a/components/permissions/permission_uma_util.cc
 +++ b/components/permissions/permission_uma_util.cc
-@@ -1088,11 +1088,13 @@
+@@ -1085,11 +1085,13 @@ void PermissionUmaUtil::PermissionPromptResolved(
    }
    std::string action_string = GetPermissionActionString(permission_action);
  
@@ -1344,7 +1395,7 @@
      ContentSettingsType permission = request->GetContentSettingsType();
      // TODO(timloh): We only record these metrics for permissions which have a
      // ContentSettingsType, as otherwise they don't support GetGestureType.
-@@ -1106,23 +1108,24 @@
+@@ -1103,23 +1105,24 @@ void PermissionUmaUtil::PermissionPromptResolved(
      RecordPermissionAction(
          permission, permission_action, PermissionSourceUI::PROMPT, gesture_type,
          time_to_action, ui_disposition, ui_reason, variants, requesting_origin,
@@ -1380,7 +1431,7 @@
    }
  
    base::UmaHistogramEnumeration(
-@@ -1454,16 +1457,20 @@
+@@ -1449,16 +1452,20 @@ void PermissionUmaUtil::RecordPermissionAction(
      std::optional<GeolocationPromptType> geolocation_prompt_type,
      std::optional<ukm::SourceId> source_id) {
    DCHECK(PermissionUtil::IsPermission(permission));
@@ -1423,12 +1474,10 @@
  #include "content/public/browser/web_contents.h"
  
  #if !BUILDFLAG(IS_ANDROID)
-@@ -71,6 +73,38 @@
-       ->SetPermissionSettingDefaultScope(request.requesting_origin,
-                                          request.embedding_origin, type,
+@@ -73,6 +75,38 @@ void PermissionsClient::SetPermissionSettingForDocument(
                                           setting, constraints);
-+}
-+
+ }
+ 
 +content::RenderFrameHost* PermissionsClient::GetPermissionRequestDocument(
 +    content::BrowserContext* context,
 +    const PermissionRequestData& request) {
@@ -1459,12 +1508,14 @@
 +    content::BrowserContext* context,
 +    content::RenderFrameHost*) {
 +  return GetPermissionDecisionAutoBlocker(context);
- }
- 
++}
++
  double PermissionsClient::GetSiteEngagementScore(
+     content::BrowserContext* browser_context,
+     const GURL& origin) {
 --- a/components/permissions/permissions_client.h
 +++ b/components/permissions/permissions_client.h
-@@ -46,6 +46,7 @@
+@@ -46,6 +46,7 @@ class CookieSettings;
  
  namespace permissions {
  class ObjectPermissionContextBase;
@@ -1472,11 +1523,10 @@
  struct PermissionRequestData;
  class PermissionActionsHistory;
  class PermissionDecisionAutoBlocker;
-@@ -92,6 +93,22 @@
-       ContentSettingsType type,
+@@ -93,6 +94,22 @@ class PermissionsClient {
        const PermissionSetting& setting,
        const content_settings::ContentSettingConstraints& constraints);
-+
+ 
 +  virtual bool RequiresDocumentPermissionContext(content::BrowserContext*) {
 +    return false;
 +  }
@@ -1492,6 +1542,7 @@
 +  virtual PermissionDecisionAutoBlocker*
 +  GetPermissionDecisionAutoBlockerForDocument(content::BrowserContext*,
 +                                              content::RenderFrameHost*);
- 
++
    // Retrieves the CookieSettings for this context.
    virtual scoped_refptr<content_settings::CookieSettings> GetCookieSettings(
+       content::BrowserContext* browser_context) = 0;

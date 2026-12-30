@@ -9,7 +9,7 @@
  
  #include <stddef.h>
  
-@@ -128,6 +130,24 @@ void LogFileChooserCancelledByWindowResize(content::WebContents* web_contents,
+@@ -129,6 +131,24 @@ void LogFileChooserCancelledByWindowResize(content::WebContents* web_contents,
  }
  #endif  // !BUILDFLAG(IS_ANDROID)
  
@@ -34,7 +34,7 @@
  void DeleteFiles(std::vector<base::FilePath> paths) {
    for (auto& file_path : paths)
      base::DeleteFile(file_path);
-@@ -844,6 +864,27 @@ void FileSelectHelper::RunFileChooserOnUIThread(
+@@ -856,6 +876,27 @@ void FileSelectHelper::RunFileChooserOnUIThread(
        &FileSelectHelper::OnCancelledByWindowSize, base::Unretained(this)));
  #endif  // !BUILDFLAG(IS_ANDROID)
  
@@ -74,34 +74,38 @@
  
  #include "base/files/file_util.h"
  #include "base/logging.h"
-@@ -27,15 +30,22 @@ namespace content {
+@@ -27,6 +30,11 @@ namespace content {
  
  namespace {
  
--// Removes any file that is a symlink or is inside a directory symlink.
 +using UploadProofs = std::map<base::FilePath, AlloyGuestUploadProof>;
 +
 +// Ordinary folder uploads still reject symlinks. Guest uploads instead require
 +// proof of a native selected, sealed RAM snapshot, never arbitrary OS paths.
- // For |kUploadFolder| mode only. |base_dir| is the folder being uploaded.
++//
+ // Removes any file that is a symlink or is reached through a directory symlink
+ // below `shared_dir`, the directory the user shared. For |kUploadFolder| only.
+ // `shared_dir` itself may be a symlink (e.g. a symlinked home directory), but
+@@ -34,11 +42,15 @@ namespace {
+ // See https://crbug.com/497482008 and https://crbug.com/564459472.
  std::vector<blink::mojom::FileChooserFileInfoPtr> RemoveSymlinks(
      std::vector<blink::mojom::FileChooserFileInfoPtr> files,
--    base::FilePath base_dir) {
--  CHECK(!base_dir.empty(), base::NotFatalUntil::M158);
-+    base::FilePath base_dir, UploadProofs proofs, bool guest_snapshots) {
-+  CHECK(guest_snapshots || !base_dir.empty(), base::NotFatalUntil::M158);
+-    base::FilePath shared_dir) {
+-  CHECK(!shared_dir.empty(), base::NotFatalUntil::M158);
++    base::FilePath shared_dir, UploadProofs proofs, bool guest_snapshots) {
++  CHECK(guest_snapshots || !shared_dir.empty(), base::NotFatalUntil::M158);
    auto to_remove = std::ranges::remove_if(
        files,
--      [&base_dir](const base::FilePath& file_path) {
-+      [&base_dir, &proofs, guest_snapshots](const base::FilePath& file_path) {
+-      [&shared_dir](const base::FilePath& file_path) {
++      [&shared_dir, &proofs, guest_snapshots](const base::FilePath& file_path) {
 +        if (guest_snapshots) {
 +          auto found = proofs.find(file_path);
 +          return found == proofs.end() || !found->second.verify.Run();
 +        }
          if (base::IsLink(file_path))
            return true;
-         // Walk up the ancestors of `file_path`, up to and including
-@@ -102,16 +112,38 @@ void FileChooserImpl::FileSelectListenerImpl::FileSelected(
+         for (base::FilePath path = file_path.DirName();
+@@ -98,18 +110,41 @@ void FileChooserImpl::FileSelectListenerImpl::FileSelected(
    if (!owner_)
      return;
  
@@ -121,12 +125,15 @@
 +    }
 +  }
 +  auto worker_proofs = proofs;
+   // Without a `shared_dir_`, `base_dir` came from the browser's file picker.
    base::ThreadPool::PostTaskAndReplyWithResult(
        FROM_HERE,
        {base::MayBlock(), base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
--      base::BindOnce(&RemoveSymlinks, std::move(files), base_dir),
+       base::BindOnce(&RemoveSymlinks, std::move(files),
+-                     shared_dir_.empty() ? base_dir : shared_dir_),
 -      base::BindOnce(&FileChooserImpl::FileSelected, owner_, base_dir, mode));
-+      base::BindOnce(&RemoveSymlinks, std::move(files), base_dir, std::move(worker_proofs), guest_snapshots),
++                     shared_dir_.empty() ? base_dir : shared_dir_,
++                     std::move(worker_proofs), guest_snapshots),
 +      base::BindOnce([](base::WeakPtr<FileChooserImpl> owner, base::FilePath directory,
 +          blink::mojom::FileChooserParams::Mode mode, UploadProofs proofs, bool guest,
 +          std::vector<blink::mojom::FileChooserFileInfoPtr> files) {
@@ -143,7 +150,7 @@
  }
  
  void FileChooserImpl::FileSelectListenerImpl::FileSelectionCanceled() {
-@@ -161,7 +193,8 @@ FileChooserImpl::CreateForTesting(RenderFrameHostImpl* render_frame_host) {
+@@ -159,7 +194,8 @@ FileChooserImpl::CreateForTesting(RenderFrameHostImpl* render_frame_host) {
  }
  
  FileChooserImpl::FileChooserImpl(RenderFrameHostImpl* render_frame_host)
@@ -153,7 +160,7 @@
  
  FileChooserImpl::~FileChooserImpl() = default;
  
-@@ -286,7 +319,9 @@ void FileChooserImpl::FileSelectionCanceled() {
+@@ -296,7 +332,9 @@ void FileChooserImpl::FileSelectionCanceled() {
  }
  
  RenderFrameHostImpl* FileChooserImpl::render_frame_host() {
@@ -166,7 +173,7 @@
  
 --- a/content/browser/web_contents/file_chooser_impl.h
 +++ b/content/browser/web_contents/file_chooser_impl.h
-@@ -11,6 +11,7 @@
+@@ -12,6 +12,7 @@
  #include "content/common/content_export.h"
  #include "content/public/browser/file_select_listener.h"
  #include "content/public/browser/global_routing_id.h"
@@ -174,7 +181,7 @@
  #include "mojo/public/cpp/bindings/remote.h"
  #include "third_party/blink/public/mojom/choosers/file_chooser.mojom.h"
  
-@@ -94,6 +95,7 @@ class CONTENT_EXPORT FileChooserImpl : public blink::mojom::FileChooser {
+@@ -99,6 +100,7 @@ class CONTENT_EXPORT FileChooserImpl : public blink::mojom::FileChooser {
    RenderFrameHostImpl* render_frame_host();
  
    const GlobalRenderFrameHostId render_frame_host_id_;

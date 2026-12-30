@@ -1,8 +1,6 @@
 --- a/components/viz/service/display/software_renderer.cc
 +++ b/components/viz/service/display/software_renderer.cc
-@@ -14,7 +14,10 @@
- #include "base/memory/raw_ptr.h"
- #include "base/notreached.h"
+@@ -17,6 +17,9 @@
  #include "base/process/memory.h"
  #include "base/trace_event/trace_event.h"
  #include "build/build_config.h"
@@ -11,11 +9,12 @@
 +#endif
  #include "cc/base/math_util.h"
  #include "cc/paint/image_provider.h"
-@@ -587,7 +590,23 @@
+ #include "cc/paint/render_surface_filters.h"
+@@ -671,7 +674,23 @@ void SoftwareRenderer::DrawRenderPassQuad(
        // draw pixels.
        return;
      }
--    shader = source_bitmap->makeShader(current_sampling_, content_mat);
+-    shader = source_bitmap->makeShader(sampling, content_mat);
 +#if BUILDFLAG(IS_LINUX)
 +    SkPixmap raster_destination;
 +    if (alloy_guest_is_runtime() &&
@@ -28,15 +27,15 @@
 +      auto source = SkImages::RasterFromPixmap(source_bitmap->pixmap(),
 +                                               nullptr, nullptr);
 +      if (source)
-+        shader = source->makeShader(current_sampling_, content_mat);
++        shader = source->makeShader(sampling, content_mat);
 +    }
 +#endif
 +    if (!shader)
-+      shader = source_bitmap->makeShader(current_sampling_, content_mat);
++      shader = source_bitmap->makeShader(sampling, content_mat);
    } else {
-     shader = filter_image->makeShader(current_sampling_, content_mat);
+     shader = filter_image->makeShader(sampling, content_mat);
    }
-@@ -618,8 +637,9 @@
+@@ -702,8 +721,9 @@ void SoftwareRenderer::DrawRenderPassQuad(
      paint.setMaskFilter(current_paint_.refMaskFilter());
      current_canvas_->drawRect(dest_visible_rect, paint);
    }

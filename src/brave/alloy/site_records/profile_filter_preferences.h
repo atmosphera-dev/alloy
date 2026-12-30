@@ -10,7 +10,7 @@
 #include "base/supports_user_data.h"
 #include "base/callback_list.h"
 #include "brave/components/brave_shields/core/browser/ad_block_custom_resource_provider.h"
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_service_manager.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_service_manager.h"
 #include "brave/alloy/site_records/profile_filter_storage.h"
 #include "components/prefs/in_memory_pref_store.h"
 

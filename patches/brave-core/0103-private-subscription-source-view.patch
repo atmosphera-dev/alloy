@@ -1,10 +1,10 @@
 --- a/browser/ui/BUILD.gn
 +++ b/browser/ui/BUILD.gn
-@@ -115,6 +115,7 @@ source_set("ui") {
+@@ -95,6 +95,7 @@ source_set("ui") {
    deps = [
      ":brave_tab_prefs",
      ":ui_features",
 +    "//brave/alloy/site_records:profile_subscription_source",
      "//brave/brave_domains",
+     "//brave/browser:brave_browser_features",
      "//brave/browser/brave_adaptive_captcha",
- 

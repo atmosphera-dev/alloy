@@ -110,15 +110,15 @@
    HostContentSettingsMapFactory& operator=(
 --- a/chrome/browser/permissions/chrome_permissions_client.cc
 +++ b/chrome/browser/permissions/chrome_permissions_client.cc
-@@ -14,6 +14,7 @@
+@@ -15,6 +15,7 @@
  #include "base/no_destructor.h"
  #include "base/strings/string_util.h"
  #include "base/time/time.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
+ #include "brave/components/brave_wallet/common/buildflags/buildflags.h"
  #include "build/build_config.h"
  #include "chrome/browser/actor/actor_keyed_service.h"
- #include "chrome/browser/app_mode/app_mode_utils.h"
-@@ -68,6 +69,7 @@
+@@ -73,6 +74,7 @@
  #include "components/permissions/features.h"
  #include "components/permissions/permission_hats_trigger_helper.h"
  #include "components/permissions/permission_request.h"
@@ -126,19 +126,20 @@
  #include "components/permissions/permission_uma_util.h"
  #include "components/permissions/permission_util.h"
  #include "components/permissions/permissions_client.h"
-@@ -80,9 +82,11 @@
- #include "components/tabs/public/tab_interface.h"
+@@ -84,10 +86,12 @@
+ #include "components/subresource_filter/content/browser/subresource_filter_profile_context.h"
  #include "components/unified_consent/pref_names.h"
  #include "components/version_info/version_info.h"
 +#include "content/public/browser/browser_context.h"
  #include "content/public/browser/navigation_controller.h"
  #include "content/public/browser/navigation_entry.h"
  #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/user_browser_context.h"
 +#include "content/public/browser/weak_document_ptr.h"
  #include "content/public/browser/web_contents.h"
  #include "content/public/common/url_constants.h"
  #include "extensions/buildflags/buildflags.h"
-@@ -291,6 +295,40 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
+@@ -302,6 +306,40 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
        Profile::FromBrowserContext(browser_context));
  }
  
@@ -248,20 +249,25 @@
  
    PermissionSetting previous_value = GetPermissionStatusInternal(
        rfh, request_data.requesting_origin, request_data.embedding_origin);
-@@ -811,10 +810,9 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
+@@ -810,14 +809,13 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
+                       PermissionDecision::kAllowThisTime);
    }
  
-   // Note that rfh may be null, see crbug.com/426909787.
--  auto* rfh = content::RenderFrameHost::FromID(
--      request_data.id.global_render_frame_host_id());
-+  auto* rfh = request_data.alloy_document.AsRenderFrameHostIfValid();
- 
 -  if (decision.is_final) {
-+  if (decision.is_final && rfh) {
++  if (decision.is_final &&
++      request_data.alloy_document.AsRenderFrameHostIfValid()) {
      UpdateTabContext(request_data, new_permission_result.status ==
                                         blink::mojom::PermissionStatus::GRANTED);
+     // Fetch `rfh` after `UpdateSetting()` and `UpdateTabContext()` because UI
+     // updates can synchronously destroy or swap the requesting RenderFrameHost.
+-    // Note that `rfh` may also be null initially; see crbug.com/426909787.
+-    auto* rfh = content::RenderFrameHost::FromID(
+-        request_data.id.global_render_frame_host_id());
++    auto* rfh = request_data.alloy_document.AsRenderFrameHostIfValid();
      if (rfh && decision.overall_decision == PermissionDecision::kAllow) {
-@@ -890,11 +888,9 @@ void PermissionContextBase_ChromiumImpl::UpdateSetting(
+       PermissionUmaUtil::RecordPermissionsUsageSourceAndPolicyConfiguration(
+           content_settings_type_, rfh);
+@@ -893,11 +891,9 @@ void PermissionContextBase_ChromiumImpl::UpdateSetting(
        constraints.set_lifetime(kOneTimePermissionMaximumLifetime);
      }
    }
@@ -321,15 +327,15 @@
  PermissionRequestData& PermissionRequestData::operator=(
 --- a/components/permissions/permission_request_data.h
 +++ b/components/permissions/permission_request_data.h
-@@ -13,6 +13,7 @@
- #include "components/permissions/permission_request_id.h"
+@@ -14,6 +14,7 @@
+ #include "components/permissions/permission_uma_constants.h"
  #include "components/permissions/request_type.h"
  #include "components/permissions/resolvers/permission_prompt_options.h"
 +#include "content/public/browser/weak_document_ptr.h"
  #include "third_party/blink/public/mojom/permissions/permission.mojom.h"
  #include "third_party/blink/public/mojom/permissions/permission_status.mojom.h"
  #include "ui/gfx/geometry/rect.h"
-@@ -80,7 +81,8 @@ struct PermissionRequestData {
+@@ -69,7 +70,8 @@ struct PermissionRequestData {
            embedded_permission_request_descriptor,
        std::vector<std::string> requested_audio_capture_device_ids,
        std::vector<std::string> requested_video_capture_device_ids,
@@ -339,7 +345,7 @@
  
   public:
    PermissionRequestData Clone() const;
-@@ -152,6 +154,8 @@ struct PermissionRequestData {
+@@ -141,6 +143,8 @@ struct PermissionRequestData {
  
    //  Uniquely identifier of particular permission request.
    PermissionRequestID id;
@@ -422,7 +428,7 @@
    virtual scoped_refptr<content_settings::CookieSettings> GetCookieSettings(
 --- a/content/browser/browser_interface_binders.cc
 +++ b/content/browser/browser_interface_binders.cc
-@@ -1705,8 +1705,8 @@ void PopulateBinderMapWithContext(
+@@ -1771,8 +1771,8 @@ void PopulateBinderMapWithContext(
    // RenderProcessHost binders taking an origin
    map->Add<payments::mojom::PaymentManager>(BindWorkerReceiverForOrigin(
        &RenderProcessHostImpl::CreatePaymentManagerForOrigin, host));
@@ -584,7 +590,7 @@
                       std::unique_ptr<ObserverSubscription>>
 --- a/content/browser/permissions/permission_service_impl.cc
 +++ b/content/browser/permissions/permission_service_impl.cc
-@@ -721,6 +721,14 @@ PermissionResult PermissionServiceImpl::GetPermissionResultForCurrentContext(
+@@ -683,6 +683,14 @@ PermissionResult PermissionServiceImpl::GetPermissionResultForCurrentContext(
      return PermissionResult(PermissionStatus::DENIED);
    }
  
@@ -599,7 +605,7 @@
    if (context_->render_frame_host()) {
      return browser_context->GetPermissionController()
          ->GetPermissionResultForCurrentDocument(permission,
-@@ -746,6 +754,13 @@ PermissionResult PermissionServiceImpl::GetCombinedPermissionAndDeviceResult(
+@@ -708,6 +716,13 @@ PermissionResult PermissionServiceImpl::GetCombinedPermissionAndDeviceResult(
    }
  
    RenderFrameHost* render_frame_host = context_->render_frame_host();
@@ -615,15 +621,15 @@
    }
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -14,6 +14,7 @@
- #include "base/functional/bind.h"
+@@ -18,6 +18,7 @@
  #include "base/functional/callback_helpers.h"
  #include "base/memory/safety_checks.h"
+ #include "base/strings/strcat.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
  #include "build/build_config.h"
  #include "content/browser/alloy_network_generation.h"
  #include "content/browser/blob_storage/chrome_blob_storage_context.h"
-@@ -26,10 +27,12 @@
+@@ -31,10 +32,12 @@
  #include "content/browser/file_system_access/file_system_access_manager_impl.h"
  #include "content/browser/loader/content_security_notifier.h"
  #include "content/browser/loader/url_loader_factory_utils.h"
@@ -636,8 +642,8 @@
  #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
  #include "content/browser/service_worker/service_worker_client.h"
  #include "content/browser/service_worker/service_worker_context_core.h"
-@@ -970,6 +973,25 @@ void DedicatedWorkerHost::CreateNestedDedicatedWorker(
-       creator_coep_reporter, network_restrictions_id_);
+@@ -1160,6 +1163,25 @@ void DedicatedWorkerHost::CreateNestedDedicatedWorker(
+       network_restrictions_id_);
  }
  
 +void DedicatedWorkerHost::CreatePermissionService(
@@ -662,7 +668,7 @@
  void DedicatedWorkerHost::CreateIdleManager(
      mojo::PendingReceiver<blink::mojom::IdleManager> receiver) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
-@@ -1253,6 +1275,20 @@ blink::StorageKey DedicatedWorkerHost::GetBucketStorageKey() {
+@@ -1449,6 +1471,20 @@ blink::StorageKey DedicatedWorkerHost::GetBucketStorageKey() {
  
  blink::mojom::PermissionStatus DedicatedWorkerHost::GetPermissionStatus(
      blink::PermissionType permission_type) {
@@ -685,7 +691,7 @@
        ->GetPermissionController()
 --- a/content/browser/worker_host/dedicated_worker_host.h
 +++ b/content/browser/worker_host/dedicated_worker_host.h
-@@ -46,6 +46,7 @@
+@@ -51,6 +51,7 @@
  #include "third_party/blink/public/mojom/idle/idle_manager.mojom-forward.h"
  #include "third_party/blink/public/mojom/loader/code_cache.mojom.h"
  #include "third_party/blink/public/mojom/loader/content_security_notifier.mojom.h"
@@ -693,7 +699,7 @@
  #include "third_party/blink/public/mojom/serial/serial.mojom-forward.h"
  #include "third_party/blink/public/mojom/usb/web_usb_service.mojom-forward.h"
  #include "third_party/blink/public/mojom/wake_lock/wake_lock.mojom-forward.h"
-@@ -164,6 +165,9 @@ class CONTENT_EXPORT DedicatedWorkerHost final
+@@ -174,6 +175,9 @@ class CONTENT_EXPORT DedicatedWorkerHost final
  
    void CreateContentSecurityNotifier(
        mojo::PendingReceiver<blink::mojom::ContentSecurityNotifier> receiver);

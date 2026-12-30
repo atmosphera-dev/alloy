@@ -4,7 +4,7 @@
 """Run a browser command on a private session bus and fail if it asks the
 desktop's portals about the network: one of them is told every requested URL.
 
-Example: portal_probe.py --seconds 20 -- ./cefclient --use-system-proxy-resolver URL
+Example: portal_probe.py --seconds 20 -- ./cefclient --enable-features=SystemProxyResolver URL
 The command must load a page; it is stopped after the given time.
 """
 import argparse

@@ -10,7 +10,7 @@
 #include "base/values.h"
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/browser/ui/webui/settings/brave_adblock_handler.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 #include "brave/components/brave_shields/core/common/pref_names.h"
 #include "brave/test/base/testing_brave_browser_process.h"
 #include "chrome/browser/browser_process.h"

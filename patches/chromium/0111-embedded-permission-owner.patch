@@ -262,7 +262,7 @@
        content::RenderFrameHost* frame,
 --- a/chrome/browser/permissions/chrome_permissions_client.cc
 +++ b/chrome/browser/permissions/chrome_permissions_client.cc
-@@ -296,17 +296,15 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
+@@ -307,17 +307,15 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
  }
  
  HostContentSettingsMap* ChromePermissionsClient::GetSettingsMapForDocument(
@@ -287,7 +287,7 @@
  }
  
  bool ChromePermissionsClient::RequiresDocumentPermissionContext(
-@@ -322,30 +320,30 @@ permissions::PermissionActionsHistory*
+@@ -333,30 +331,30 @@ permissions::PermissionActionsHistory*
  ChromePermissionsClient::GetPermissionActionsHistoryForDocument(
      content::BrowserContext* context,
      content::RenderFrameHost* frame) {
@@ -334,7 +334,7 @@
  }
  
  void ChromePermissionsClient::SetPermissionSettingForDocument(
-@@ -354,22 +352,22 @@ void ChromePermissionsClient::SetPermissionSettingForDocument(
+@@ -365,22 +363,22 @@ void ChromePermissionsClient::SetPermissionSettingForDocument(
      ContentSettingsType type,
      const PermissionSetting& setting,
      const content_settings::ContentSettingConstraints& constraints) {
@@ -467,7 +467,7 @@
  
 --- a/components/content_settings/core/browser/content_settings_pref_provider.cc
 +++ b/components/content_settings/core/browser/content_settings_pref_provider.cc
-@@ -150,9 +150,11 @@ void PrefProvider::RegisterProfilePrefs(
+@@ -160,9 +160,11 @@ void PrefProvider::RegisterProfilePrefs(
  PrefProvider::PrefProvider(PrefService* prefs,
                             bool off_the_record,
                             bool store_last_modified,
@@ -480,7 +480,7 @@
        store_last_modified_(store_last_modified),
        clock_(base::DefaultClock::GetInstance()) {
    TRACE_EVENT_BEGIN("startup", "PrefProvider::PrefProvider");
-@@ -179,13 +181,14 @@ PrefProvider::PrefProvider(PrefService* prefs,
+@@ -189,13 +191,14 @@ PrefProvider::PrefProvider(PrefService* prefs,
        continue;
      }
      content_settings_prefs_.insert(std::make_pair(
@@ -502,7 +502,7 @@
    }
  
  #if !BUILDFLAG(IS_IOS)
-@@ -221,13 +224,14 @@ void PrefProvider::EnableDocumentPermissionState() {
+@@ -231,13 +234,14 @@ void PrefProvider::EnableDocumentPermissionState() {
                      ContentSettingsType::PERMISSION_ACTIONS_HISTORY}) {
      const auto* info = WebsiteSettingsRegistry::GetInstance()->Get(type);
      content_settings_prefs_.emplace(
@@ -546,7 +546,7 @@
    bool store_last_modified_;
 --- a/components/content_settings/core/browser/host_content_settings_map.cc
 +++ b/components/content_settings/core/browser/host_content_settings_map.cc
-@@ -294,7 +294,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+@@ -288,7 +288,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
                                                 bool is_off_the_record,
                                                 bool store_last_modified,
                                                 bool restore_session,
@@ -556,7 +556,7 @@
      : RefcountedKeyedService(base::SingleThreadTaskRunner::GetCurrentDefault()),
  #ifndef NDEBUG
        used_from_thread_id_(base::PlatformThread::CurrentId()),
-@@ -314,7 +315,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+@@ -308,7 +309,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
    policy_provider->AddObserver(this);
  
    auto pref_provider_ptr = std::make_unique<content_settings::PrefProvider>(
@@ -652,17 +652,6 @@
      const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
-@@ -550,8 +553,8 @@ bool PermissionContextBase_ChromiumImpl::IsPermissionAvailableToOrigins(
-     // possible as this corresponds to the requirements of the secure contexts
-     // spec and matches what is implemented in blink. Right now we just check
-     // the top level and requesting origins.
--    if (!PermissionsClient::Get()->BraveCanBypassEmbeddingOriginCheck(content_settings_type_, 
--            requesting_origin, embedding_origin) &&
-+    if (!PermissionsClient::Get()->BraveCanBypassEmbeddingOriginCheck(
-+            content_settings_type_, requesting_origin, embedding_origin) &&
-         !network::IsUrlPotentiallyTrustworthy(embedding_origin)) {
-       return false;
-     }
 @@ -605,8 +608,9 @@ PermissionContextBase_ChromiumImpl::UpdatePermissionStatusWithDeviceStatus(
    return result;
  }
@@ -685,18 +674,7 @@
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
-@@ -653,15 +658,16 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
-   // origin displayed in the prompt should never differ from the top-level
-   // origin. Storage access API requests are excluded as they are expected to
-   // request permissions from the frame origin needing access.
--  DCHECK(PermissionsClient::Get()->BraveCanBypassEmbeddingOriginCheck(content_settings_type_, 
--             request_data->requesting_origin, request_data->embedding_origin) ||
-+  DCHECK(PermissionsClient::Get()->BraveCanBypassEmbeddingOriginCheck(
-+             content_settings_type_, request_data->requesting_origin,
-+             request_data->embedding_origin) ||
-          request_data->requesting_origin == request_data->embedding_origin ||
-          content_settings_type_ == ContentSettingsType::STORAGE_ACCESS);
- 
+@@ -661,7 +666,7 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
    auto* client = PermissionsClient::Get();
    auto* rfh =
        client->GetPermissionRequestDocument(browser_context_, *request_data);
@@ -705,7 +683,7 @@
      std::move(callback).Run(
          content::PermissionResult(PermissionStatus::DENIED));
      return;
-@@ -681,10 +687,11 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
+@@ -681,10 +686,11 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
    }
  
    auto decided_cb = base::BindRepeating(
@@ -721,7 +699,7 @@
    PermissionRequestID permission_request_id = request_data->id;
  
    std::unique_ptr<PermissionRequest> request =
-@@ -708,10 +715,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
+@@ -708,10 +714,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
      const PermissionRequestData& request_data) {
    if (retired_requests_.contains(request_data.id.ToString())) return;
    const bool has_authority =
@@ -734,7 +712,7 @@
    if (has_authority) {
      UserMadePermissionDecision(request_data.id, request_data.requesting_origin,
                                 request_data.embedding_origin,
-@@ -741,7 +746,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
+@@ -741,7 +745,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
                        persist, /*permission_result=*/nullptr, decision);
  }
  
@@ -744,7 +722,7 @@
    return browser_context_;
  }
  
-@@ -816,7 +822,8 @@ void PermissionContextBase_ChromiumImpl::MaybeUpdateCachedHasDevicePermission(
+@@ -816,7 +821,8 @@ void PermissionContextBase_ChromiumImpl::MaybeUpdateCachedHasDevicePermission(
    }
  }
  
@@ -754,7 +732,7 @@
      const PermissionRequestData& request_data,
      const permissions::PermissionPromptDecision& decision) {
    // Note that rfh may be null, see crbug.com/426909787.
-@@ -840,9 +847,7 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
+@@ -840,9 +846,7 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
      bool persist,
      const content::PermissionResult* permission_result,
      const permissions::PermissionPromptDecision& decision) {
@@ -765,9 +743,9 @@
                                                                request_data)) {
      std::move(callback).Run(
          content::PermissionResult(PermissionStatus::DENIED));
-@@ -881,7 +886,8 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
-     content::WebContents* web_contents =
-         content::WebContents::FromRenderFrameHost(rfh);
+@@ -885,7 +889,8 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
+             content::RenderFrameHost::FromID(
+                 request_data.id.global_render_frame_host_id()));
      request->second.first->set_request_finished_callback(base::BindOnce(
 -        &PermissionContextBase_ChromiumImpl::CleanUpRequestEmbeddedPermissionElement,
 +        &PermissionContextBase_ChromiumImpl::
@@ -775,7 +753,7 @@
          weak_factory_.GetWeakPtr(), web_contents, request_data.id,
          std::move(callback), decision.overall_decision, new_permission_result));
    } else {
-@@ -889,19 +895,21 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
+@@ -893,19 +898,21 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
    }
  }
  
@@ -807,17 +785,7 @@
    // unavailable. We compare the device status with the cached status and notify
 --- a/components/permissions/permission_request_manager.cc
 +++ b/components/permissions/permission_request_manager.cc
-@@ -993,7 +993,8 @@ bool PermissionRequestManager::RecreateView() {
-   // has an initiated permission prompt. If a flow model is not created even
-   // though a permission prompt has been requested, it will cause a crash.
-   if (PermissionUtil::ShouldCurrentRequestUsePermissionElementSecondaryUI(
--          this, web_contents()) && BRAVE_PERMISSION_REQUEST_MANAGER_RECREATE_VIEW) {
-+          this, web_contents()) &&
-+      BRAVE_PERMISSION_REQUEST_MANAGER_RECREATE_VIEW) {
-     if (!embedded_prompt_flow_model_) {
-       embedded_prompt_flow_model_ =
-           std::make_unique<EmbeddedPermissionPromptFlowModel>(web_contents(),
-@@ -1507,9 +1508,7 @@ void PermissionRequestManager::CurrentRequestsDecided(
+@@ -1567,9 +1567,7 @@ void PermissionRequestManager::CurrentRequestsDecided(
    }
  
    for (auto& request : requests_) {
@@ -869,7 +837,7 @@
  
  #include <memory>
  #include <optional>
-@@ -990,16 +990,17 @@ void DedicatedWorkerHost::CreatePermissionService(
+@@ -1180,16 +1180,17 @@ void DedicatedWorkerHost::CreatePermissionService(
      const url::Origin& origin,
      mojo::PendingReceiver<blink::mojom::PermissionService> receiver) {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -890,7 +858,7 @@
    PermissionServiceContext::GetOrCreateForWorkerDocument(owner,
                                                           GetProcessHost())
        ->CreateServiceForWorker(origin, std::move(receiver));
-@@ -1133,8 +1134,10 @@ void DedicatedWorkerHost::GetFileSystemAccessManager(
+@@ -1323,8 +1324,10 @@ void DedicatedWorkerHost::GetFileSystemAccessManager(
        GetWorkerStorageKey().origin().GetURL(), GetAncestorRenderFrameHostId(),
        /*is_worker=*/true);
    binding_context.document = ancestor_document_;
@@ -903,7 +871,7 @@
  }
  
  #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
-@@ -1289,11 +1292,12 @@ blink::StorageKey DedicatedWorkerHost::GetBucketStorageKey() {
+@@ -1485,11 +1488,12 @@ blink::StorageKey DedicatedWorkerHost::GetBucketStorageKey() {
  
  blink::mojom::PermissionStatus DedicatedWorkerHost::GetPermissionStatus(
      blink::PermissionType permission_type) {
@@ -919,7 +887,7 @@
        return blink::mojom::PermissionStatus::DENIED;
      }
      return owner->GetBrowserContext()
-@@ -1333,7 +1337,8 @@ void DedicatedWorkerHost::BindCacheStorageInternal(
+@@ -1532,7 +1536,8 @@ void DedicatedWorkerHost::BindCacheStorageInternal(
    if (dip_reporter_) {
      dip_reporter_->Clone(dip_reporter.InitWithNewPipeAndPassReceiver());
    }
@@ -929,7 +897,7 @@
        cross_origin_embedder_policy(), std::move(coep_reporter),
        worker_client_security_state_->document_isolation_policy,
        std::move(dip_reporter), bucket_locator, std::move(receiver));
-@@ -1344,7 +1349,8 @@ void DedicatedWorkerHost::GetSandboxedFileSystemForBucket(
+@@ -1543,7 +1548,8 @@ void DedicatedWorkerHost::GetSandboxedFileSystemForBucket(
      const std::vector<std::string>& directory_path_components,
      blink::mojom::BucketHost::GetDirectoryCallback callback) {
    GetAlloyWorkerBucketDirectory(*GetProcessHost(), *this,

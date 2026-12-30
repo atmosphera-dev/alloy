@@ -1,6 +1,6 @@
 --- a/chrome/browser/net/profile_network_context_service.cc
 +++ b/chrome/browser/net/profile_network_context_service.cc
-@@ -263,8 +263,12 @@ void UpdateAntiAbuseSettings(Profile* profile) {
+@@ -261,8 +261,12 @@ void UpdateAntiAbuseSettings(Profile* profile) {
    const bool block_trust_tokens = content_setting == CONTENT_SETTING_BLOCK;
    profile->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -15,7 +15,7 @@
        });
  }
  
-@@ -281,7 +285,12 @@ bool IsContentSettingsTypeEnabled(ContentSettingsType type) {
+@@ -279,7 +283,12 @@ bool IsContentSettingsTypeEnabled(ContentSettingsType type) {
  void FlushClientCertCache(Profile* profile) {
    profile->ForEachLoadedStoragePartition(
        [](content::StoragePartition* storage_partition) {
@@ -66,7 +66,7 @@
        });
  }
  
-@@ -751,8 +769,12 @@ void ProfileNetworkContextService::UpdateReferrersEnabled() {
+@@ -750,8 +768,12 @@ void ProfileNetworkContextService::UpdateReferrersEnabled() {
    const bool enable_referrers = enable_referrers_.GetValue();
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -81,8 +81,8 @@
        });
  }
  
-@@ -779,9 +801,13 @@ void ProfileNetworkContextService::UpdateCTPolicy() {
-   std::vector<network::mojom::NetworkContext*> contexts;
+@@ -777,9 +799,13 @@ void ProfileNetworkContextService::UpdateCTPolicy() {
+   // sent to cert verifier service.
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
 -        storage_partition->GetNetworkContext()->SetCTPolicy(GetCTPolicy());
@@ -98,7 +98,7 @@
        });
  }
  
-@@ -971,9 +997,13 @@ void ProfileNetworkContextService::UpdateAdditionalCertificates() {
+@@ -969,9 +995,13 @@ void ProfileNetworkContextService::UpdateAdditionalCertificates() {
  #endif
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -115,7 +115,7 @@
        });
  }
  
-@@ -984,56 +1014,65 @@ void ProfileNetworkContextService::
+@@ -982,56 +1012,65 @@ void ProfileNetworkContextService::
              cert_infos) {
    profile_->ForEachLoadedStoragePartition([&](content::StoragePartition*
                                                    storage_partition) {
@@ -230,7 +230,7 @@
    });
  }
  #endif  // BUILDFLAG(CHROME_ROOT_STORE_CERT_MANAGEMENT_UI)
-@@ -1099,9 +1138,13 @@ void ProfileNetworkContextService::UpdateSplitAuthCacheByNetworkIsolationKey() {
+@@ -1097,9 +1136,13 @@ void ProfileNetworkContextService::UpdateSplitAuthCacheByNetworkIsolationKey() {
  
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -247,7 +247,7 @@
        });
  }
  
-@@ -1112,8 +1155,12 @@ void ProfileNetworkContextService::
+@@ -1110,8 +1153,12 @@ void ProfileNetworkContextService::
  
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -262,7 +262,7 @@
        });
  }
  
-@@ -1206,8 +1253,12 @@ void ProfileNetworkContextService::FlushCachedClientCertIfNeeded(
+@@ -1204,8 +1251,12 @@ void ProfileNetworkContextService::FlushCachedClientCertIfNeeded(
    }
    profile_->ForEachLoadedStoragePartition(
        [&](content::StoragePartition* storage_partition) {
@@ -279,7 +279,7 @@
  
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3665,6 +3665,8 @@ source_set("browser") {
+@@ -3663,6 +3663,8 @@ source_set("browser") {
    }
    deps += [ "//brave/alloy/site_records:capabilities" ]
  
@@ -319,7 +319,7 @@
  #include "content/browser/connection_allowlist_utils.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/global_request_id.h"
-@@ -392,9 +393,15 @@ NavigationEarlyHintsManager::NavigationEarlyHintsManager(
+@@ -400,9 +401,15 @@ NavigationEarlyHintsManager::NavigationEarlyHintsManager(
      : browser_context_(browser_context),
        storage_partition_(storage_partition),
        frame_tree_node_id_(frame_tree_node_id),
@@ -335,7 +335,7 @@
    shared_loader_factory_ =
        base::MakeRefCounted<network::WeakWrapperSharedURLLoaderFactory>(
            loader_factory_.get());
-@@ -507,7 +514,9 @@ NavigationEarlyHintsManager::GetNetworkContext() {
+@@ -515,7 +522,9 @@ NavigationEarlyHintsManager::GetNetworkContext() {
      return network_context_for_testing_;
    }
  
@@ -382,7 +382,7 @@
  #include "content/browser/blob_storage/chrome_blob_storage_context.h"
  #include "content/browser/client_hints/client_hints.h"
  #include "content/browser/data_url_loader_factory.h"
-@@ -2382,6 +2383,8 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
+@@ -2385,6 +2386,8 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
      bool* bypass_redirect_checks,
      bool allow_same_site_none_cookies_override,
      scoped_refptr<base::SingleThreadTaskRunner> network_response_task_runner) {
@@ -391,7 +391,7 @@
    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>
        header_client;
  
-@@ -2432,17 +2435,20 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
+@@ -2440,17 +2443,20 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
              std::move(header_client), std::move(factory_builder),
              storage_partition, std::move(devtools_cookie_overrides),
              std::move(cookie_overrides),
@@ -416,7 +416,7 @@
      }
      return std::move(factory_builder)
          .Finish(storage_partition->GetURLLoaderFactoryForBrowserProcess());
-@@ -2642,7 +2648,8 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
+@@ -2650,7 +2656,8 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
      StoragePartitionImpl* partition,
      std::optional<net::CookieSettingOverrides> devtools_cookie_overrides,
      std::optional<net::CookieSettingOverrides> cookie_overrides,
@@ -426,7 +426,7 @@
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
  
    if (url_loader_factory::GetTestingInterceptor()) {
-@@ -2669,7 +2676,9 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
+@@ -2677,7 +2684,9 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
    }
    return std::move(factory_builder)
        .Finish<mojo::PendingRemote<network::mojom::URLLoaderFactory>>(
@@ -449,9 +449,28 @@
  
    // NavigationURLLoader implementation:
    // Starts the loader by finalizing loader factories initialization and
+--- a/content/browser/renderer_host/crash_report_utils.cc
++++ b/content/browser/renderer_host/crash_report_utils.cc
+@@ -22,6 +22,7 @@
+ #include "base/process/memory.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
++#include "content/browser/alloy_network_generation.h"
+ #include "content/browser/bad_message.h"
+ #include "content/browser/renderer_host/document_associated_data.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+@@ -366,7 +367,7 @@ void MaybeGenerate(RenderFrameHostImpl& rfh,
+   }
+ 
+   // Send the crash report to the Reporting API.
+-  process->GetStoragePartition()->GetNetworkContext()->QueueReport(
++  GetAlloyNetworkContextForDocument(&rfh)->QueueReport(
+       /*type=*/"crash", rfh.crash_reporting_group(), rfh.GetLastCommittedURL(),
+       rfh.GetReportingSource(),
+       rfh.GetIsolationInfoForSubresources().network_anonymization_key(),
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -46,10 +46,12 @@
+@@ -47,10 +47,12 @@
  #include "base/trace_event/trace_event.h"
  #include "base/types/optional_util.h"
  #include "base/types/pass_key.h"
@@ -464,7 +483,7 @@
  #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
  #include "content/browser/bad_message.h"
  #include "content/browser/blob_storage/chrome_blob_storage_context.h"
-@@ -1726,6 +1728,30 @@ NavigationRequest::CreateForSynchronousRendererCommit(
+@@ -1710,6 +1712,30 @@ NavigationRequest::CreateForSynchronousRendererCommit(
  // NavigationRequest.
  int64_t NavigationRequest::unique_id_counter_ = 0;
  
@@ -495,7 +514,7 @@
  NavigationRequest::NavigationRequest(
      FrameTreeNode* frame_tree_node,
      blink::mojom::CommonNavigationParamsPtr common_params,
-@@ -2262,7 +2288,10 @@ NavigationRequest::NavigationRequest(
+@@ -2258,7 +2284,10 @@ NavigationRequest::NavigationRequest(
        // Initiator frame's `network_restriction_id` is not passed because the
        // preconnection has already been checked against the connection-allowlist
        // by the `IsAllowedByConnectionAllowlist()` call above.
@@ -507,7 +526,7 @@
            1, common_params_->url, network::mojom::CredentialsMode::kInclude,
            GetIsolationInfo().network_anonymization_key(),
            network::GetNoOpNetworkRestrictionsId(),
-@@ -3621,6 +3650,7 @@ void NavigationRequest::ResetForCrossDocumentRestart() {
+@@ -3674,6 +3703,7 @@ void NavigationRequest::ResetForCrossDocumentRestart() {
    // Convert the navigation type to the appropriate cross-document one.
    common_params_->navigation_type =
        ConvertToCrossDocumentType(common_params_->navigation_type);
@@ -515,7 +534,7 @@
  
    // Reset navigation handle timings.
    navigation_handle_timing_ = NavigationHandleTiming();
-@@ -6055,14 +6085,18 @@ NavigationRequest::CreateNavigationEarlyHintsManagerParams(
+@@ -6144,14 +6174,18 @@ NavigationRequest::CreateNavigationEarlyHintsManagerParams(
    auto loader_factory = url_loader_factory::CreatePendingRemote(
        ContentBrowserClient::URLLoaderFactoryType::kEarlyHints,
        url_loader_factory::TerminalParams::ForNetworkContext(
@@ -536,7 +555,7 @@
  }
  
  void NavigationRequest::OnRequestFailedInternal(
-@@ -8382,8 +8416,7 @@ bool NavigationRequest::IsAllowedByConnectionAllowlist(bool is_redirect,
+@@ -8511,8 +8545,7 @@ bool NavigationRequest::IsAllowedByConnectionAllowlist(bool is_redirect,
    // URLs of other pages in the session history. See crbug.com/572312779.
    RenderFrameHostImpl* initiator_rfh = GetInitiatorDocumentRenderFrameHost();
    if (initiator_rfh && should_report && !IsHistory()) {
@@ -556,7 +575,7 @@
  #include "content/browser/embedder_isolation_info.h"
  #include "content/browser/fenced_frame/fenced_frame_url_mapping.h"
  #include "content/browser/loader/keep_alive_url_loader_service.h"
-@@ -1877,6 +1878,8 @@ class CONTENT_EXPORT NavigationRequest
+@@ -1898,6 +1899,8 @@ class CONTENT_EXPORT NavigationRequest
        NavigationThrottleEvent event,
        NavigationThrottle::ThrottleCheckResult result);
  
@@ -565,7 +584,7 @@
    const base::UnguessableToken& network_restrictions_id() const {
      return network_restrictions_id_;
    }
-@@ -3925,6 +3928,7 @@ class CONTENT_EXPORT NavigationRequest
+@@ -3948,6 +3951,7 @@ class CONTENT_EXPORT NavigationRequest
    // with this navigation. This is also passed to the network service and
    // stored in the DocumentAssociatedData at commit. Only used for
    // cross-document navigations.
@@ -607,7 +626,7 @@
        pending_trusted_socket_manager.InitWithNewPipeAndPassReceiver(),
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -74,6 +74,7 @@
+@@ -73,6 +73,7 @@
  #include "components/webauthn/core/browser/remote_validation.h"
  #include "content/browser/about_url_loader_factory.h"
  #include "content/browser/accessibility/render_accessibility_host.h"
@@ -615,7 +634,7 @@
  #include "content/browser/back_forward_cache/back_forward_cache_disable.h"
  #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
  #include "content/browser/bad_message.h"
-@@ -2093,6 +2094,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
+@@ -2049,6 +2050,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    static SubresourceLoaderFactoriesConfig ForLastCommittedNavigation(
        RenderFrameHostImpl& frame) {
      SubresourceLoaderFactoriesConfig result;
@@ -624,16 +643,16 @@
      result.origin_ = frame.GetLastCommittedOrigin();
      result.isolation_info_ = frame.GetIsolationInfoForSubresources();
      result.client_security_state_ = frame.BuildClientSecurityState();
-@@ -2148,6 +2151,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
-   static SubresourceLoaderFactoriesConfig ForPendingNavigation(
+@@ -2110,6 +2113,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
        NavigationRequest& navigation_request) {
      SubresourceLoaderFactoriesConfig result;
+     result.committing_navigation_request_ = &navigation_request;
 +    result.alloy_network_generation_ =
 +        navigation_request.GetAlloyNetworkGeneration();
      result.origin_ = navigation_request.GetOriginToCommit().value();
      result.client_security_state_ =
          navigation_request.BuildClientSecurityStateForCommittedDocument();
-@@ -2254,6 +2259,11 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
+@@ -2241,6 +2246,11 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    SubresourceLoaderFactoriesConfig& operator=(
        const SubresourceLoaderFactoriesConfig&) = delete;
  
@@ -645,7 +664,7 @@
    const url::Origin& origin() const { return origin_; }
    const net::IsolationInfo& isolation_info() const { return isolation_info_; }
  
-@@ -2307,6 +2317,7 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
+@@ -2298,6 +2308,7 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    // Private constructor - please go through the static For... methods.
    SubresourceLoaderFactoriesConfig() = default;
  
@@ -653,7 +672,7 @@
    url::Origin origin_;
    net::IsolationInfo isolation_info_;
    network::mojom::ClientSecurityStatePtr client_security_state_;
-@@ -2969,6 +2980,8 @@ RenderFrameHostImpl::~RenderFrameHostImpl() {
+@@ -2941,6 +2952,8 @@ RenderFrameHostImpl::~RenderFrameHostImpl() {
    }
  
    const base::UnguessableToken reporting_source = GetReportingSource();
@@ -662,7 +681,7 @@
  
    // Resetting `document_associated_data_` destroys live `DocumentService` and
    // `DocumentUserData` instances. It is important for them to be
-@@ -2978,7 +2991,8 @@ RenderFrameHostImpl::~RenderFrameHostImpl() {
+@@ -2950,7 +2963,8 @@ RenderFrameHostImpl::~RenderFrameHostImpl() {
    // when their destructors run.
    document_associated_data_.reset();
  
@@ -672,27 +691,23 @@
      // Reporting API: Send any queued reports and mark the reporting source as
      // expired so that the reporting configuration in the network service can be
      // removed.
-@@ -3841,7 +3855,8 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactory(
-           subresource_loader_factories_config,
+@@ -3817,6 +3831,7 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactory(
            "RFHI::CreateNetworkServiceDefaultFactory"),
        subresource_loader_factories_config.ukm_source_id(),
--      std::move(default_factory_receiver));
-+      std::move(default_factory_receiver),
-+      subresource_loader_factories_config.alloy_network_context());
+       std::move(default_factory_receiver),
++      subresource_loader_factories_config.alloy_network_context(),
+       subresource_loader_factories_config.committing_navigation_request());
  }
  
- std::unique_ptr<blink::PendingURLLoaderFactoryBundle>
-@@ -3956,7 +3971,8 @@ RenderFrameHostImpl::CreateURLLoaderFactoriesForIsolatedWorlds(
-     CreateNetworkServiceDefaultFactoryAndObserve(
+@@ -3933,6 +3948,7 @@ RenderFrameHostImpl::CreateURLLoaderFactoriesForIsolatedWorlds(
          std::move(factory_params),
          ukm::kInvalidSourceIdObj, /* isolated from page */
--        factory_remote.InitWithNewPipeAndPassReceiver());
-+        factory_remote.InitWithNewPipeAndPassReceiver(),
-+        config.alloy_network_context());
+         factory_remote.InitWithNewPipeAndPassReceiver(),
++        config.alloy_network_context(),
+         config.committing_navigation_request());
      result[isolated_world_origin] = std::move(factory_remote);
    }
-   return result;
-@@ -4751,10 +4767,8 @@ void RenderFrameHostImpl::RenderProcessGone(
+@@ -4883,10 +4899,8 @@ void RenderFrameHostImpl::RenderProcessGone(
    // deletion queue their reports before the reporting source is marked expired.
    // `has_committed_any_navigation_` is reset below so `~RenderFrameHostImpl()`
    // will not call this a second time.
@@ -705,73 +720,62 @@
  
    SetLastCommittedUrl(GURL());
    SetInheritedBaseUrl(GURL());
-@@ -8709,7 +8723,8 @@ void RenderFrameHostImpl::UpdateSubresourceLoaderFactories() {
-             subresource_loader_factories_config,
+@@ -8835,6 +8849,7 @@ void RenderFrameHostImpl::UpdateSubresourceLoaderFactories() {
              "RFHI::UpdateSubresourceLoaderFactories"),
          subresource_loader_factories_config.ukm_source_id(),
--        default_factory_remote.InitWithNewPipeAndPassReceiver());
-+        default_factory_remote.InitWithNewPipeAndPassReceiver(),
-+        subresource_loader_factories_config.alloy_network_context());
+         default_factory_remote.InitWithNewPipeAndPassReceiver(),
++        subresource_loader_factories_config.alloy_network_context(),
+         subresource_loader_factories_config.committing_navigation_request());
    }
  
-   std::unique_ptr<blink::PendingURLLoaderFactoryBundle>
-@@ -10802,7 +10817,8 @@ RenderFrameHostImpl::CreateCrossOriginPrefetchLoaderFactoryBundle() {
-   bypass_redirect_checks = CreateNetworkServiceDefaultFactoryAndObserve(
+@@ -10956,6 +10971,7 @@ RenderFrameHostImpl::CreateCrossOriginPrefetchLoaderFactoryBundle() {
        std::move(factory_params),
        subresource_loader_factories_config.ukm_source_id(),
--      pending_default_factory.InitWithNewPipeAndPassReceiver());
-+      pending_default_factory.InitWithNewPipeAndPassReceiver(),
-+      subresource_loader_factories_config.alloy_network_context());
+       pending_default_factory.InitWithNewPipeAndPassReceiver(),
++      subresource_loader_factories_config.alloy_network_context(),
+       subresource_loader_factories_config.committing_navigation_request());
  
    return std::make_unique<blink::PendingURLLoaderFactoryBundle>(
-       std::move(pending_default_factory),
-@@ -13287,7 +13303,8 @@ void RenderFrameHostImpl::CommitNavigation(
-                   subresource_loader_factories_config,
+@@ -13418,6 +13434,7 @@ void RenderFrameHostImpl::CommitNavigation(
                    "RFHI::CommitNavigation"),
                subresource_loader_factories_config.ukm_source_id(),
--              pending_default_factory.InitWithNewPipeAndPassReceiver());
-+              pending_default_factory.InitWithNewPipeAndPassReceiver(),
-+              subresource_loader_factories_config.alloy_network_context());
+               pending_default_factory.InitWithNewPipeAndPassReceiver(),
++              subresource_loader_factories_config.alloy_network_context(),
+               subresource_loader_factories_config
+                   .committing_navigation_request());
        subresource_loader_factories->set_bypass_redirect_checks(
-           bypass_redirect_checks);
-     }
-@@ -13625,7 +13642,10 @@ void RenderFrameHostImpl::FailedNavigation(
-               *navigation_request),
-           "RFHI::FailedNavigation"),
+@@ -13789,6 +13806,9 @@ void RenderFrameHostImpl::FailedNavigation(
+           subresource_loader_factories_config, "RFHI::FailedNavigation"),
        ukm::kInvalidSourceIdObj,
--      default_factory_remote.InitWithNewPipeAndPassReceiver());
-+      default_factory_remote.InitWithNewPipeAndPassReceiver(),
+       default_factory_remote.InitWithNewPipeAndPassReceiver(),
 +      navigation_request->GetAlloyNetworkGeneration()
 +          ? navigation_request->GetAlloyNetworkGeneration()->GetNetworkContext()
-+          : nullptr);
++          : nullptr,
+       subresource_loader_factories_config.committing_navigation_request());
    subresource_loader_factories =
        std::make_unique<blink::PendingURLLoaderFactoryBundle>(
-           std::move(default_factory_remote),
-@@ -14568,9 +14588,11 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryAndObserve(
-     network::mojom::URLLoaderFactoryParamsPtr params,
+@@ -14869,10 +14889,11 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryAndObserve(
      ukm::SourceIdObj ukm_source_id,
      mojo::PendingReceiver<network::mojom::URLLoaderFactory>
--        default_factory_receiver) {
-+        default_factory_receiver,
-+    network::mojom::NetworkContext* generation_context) {
+         default_factory_receiver,
++    network::mojom::NetworkContext* generation_context,
+     NavigationRequest* committing_navigation_request) {
    bool bypass_redirect_checks = CreateNetworkServiceDefaultFactoryInternal(
--      std::move(params), ukm_source_id, std::move(default_factory_receiver));
-+      std::move(params), ukm_source_id, std::move(default_factory_receiver),
-+      generation_context);
+       std::move(params), ukm_source_id, std::move(default_factory_receiver),
+-      committing_navigation_request);
++      generation_context, committing_navigation_request);
  
    // Add a disconnect handler when Network Service is running
    // out-of-process.
-@@ -14608,7 +14630,8 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryInternal(
-     network::mojom::URLLoaderFactoryParamsPtr params,
+@@ -14911,6 +14932,7 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryInternal(
      ukm::SourceIdObj ukm_source_id,
      mojo::PendingReceiver<network::mojom::URLLoaderFactory>
--        default_factory_receiver) {
-+        default_factory_receiver,
-+    network::mojom::NetworkContext* generation_context) {
+         default_factory_receiver,
++    network::mojom::NetworkContext* generation_context,
+     NavigationRequest* committing_navigation_request) {
    CHECK(params->request_initiator_origin_lock.has_value());
    const url::Origin request_initiator =
-       params->request_initiator_origin_lock.value();
-@@ -14619,7 +14642,9 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryInternal(
+@@ -14967,7 +14989,9 @@ bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryInternal(
        std::move(default_factory_receiver),
        ContentBrowserClient::URLLoaderFactoryType::kDocumentSubResource,
        url_loader_factory::TerminalParams::ForNetworkContext(
@@ -782,7 +786,7 @@
            std::move(params), url_loader_factory::HeaderClientOption::kAllow,
            url_loader_factory::FactoryOverrideOption::kAllow,
            url_loader_factory::DisableSecureDnsOption::kAllow),
-@@ -15489,8 +15514,7 @@ void RenderFrameHostImpl::BindRestrictedDeviceBoundSessionManager(
+@@ -15831,8 +15855,7 @@ void RenderFrameHostImpl::BindRestrictedDeviceBoundSessionManager(
          bad_message::RFH_DEVICE_BOUND_SESSION_JS_API_NOT_AVAILABLE);
      return;
    }
@@ -792,7 +796,7 @@
        ->GetRestrictedDeviceBoundSessionManager(
            std::move(receiver), GetLastCommittedOrigin(),
            GetIsolationInfoForSubresources());
-@@ -16878,6 +16902,14 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
+@@ -17242,6 +17265,14 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
      if (ShouldResetDocumentAssociatedDataAtCommit()) {
        CHECK_NE(lifecycle_state(), LifecycleStateImpl::kSpeculative);
        const base::UnguessableToken old_reporting_source = GetReportingSource();
@@ -807,7 +811,7 @@
  
        if (is_main_frame() && frame_tree()->is_primary()) {
          // Call NotifyPrimaryPageWillBeDeactivated before resetting the page
-@@ -16902,8 +16934,10 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
+@@ -17268,8 +17299,10 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
        // of this after destroying the old DocumentAssociatedData so that
        // DocumentUserData destructors (such as ~DeclarativePerformanceObserver)
        // queue any final reports before the source is marked as expired.
@@ -820,7 +824,7 @@
      } else {
        // Cross-RenderFrameHost navigations that commit into a speculative
        // RenderFrameHost do not create a new DocumentAssociatedData. Ensure that
-@@ -16919,6 +16953,8 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
+@@ -17285,6 +17318,8 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
          navigation_request->devtools_navigation_token());
      document_associated_data_->SetNetworkRestrictionsId(
          navigation_request->network_restrictions_id());
@@ -829,25 +833,16 @@
      // Stores fetch keepalive FactoryContext created before committing into
      // document-associated data, such that it can be referenced later when
      // DevTools tries to intercepts requests.
-@@ -17378,7 +17414,7 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
-         endpoints.find(kCrashReportingGroupName) != endpoints.end()) {
-       crash_reporting_group_ = kCrashReportingGroupName;
+@@ -17762,7 +17797,7 @@ void RenderFrameHostImpl::TakeNewDocumentPropertiesFromNavigation(
+         endpoints.contains(crash_report::kGroupName)) {
+       crash_reporting_group_ = crash_report::kGroupName;
      }
 -    GetStoragePartition()->GetNetworkContext()->SetDocumentReportingEndpoints(
 +    GetAlloyNetworkContextForDocument(this)->SetDocumentReportingEndpoints(
          GetReportingSource(), origin, isolation_info_, endpoints);
    }
  
-@@ -17620,7 +17656,7 @@ void RenderFrameHostImpl::MaybeGenerateCrashReport(
-   }
- 
-   // Send the crash report to the Reporting API.
--  GetProcess()->GetStoragePartition()->GetNetworkContext()->QueueReport(
-+  GetAlloyNetworkContextForDocument(this)->QueueReport(
-       /*type=*/"crash", crash_reporting_group_, last_committed_url_,
-       GetReportingSource(), isolation_info_.network_anonymization_key(),
-       std::move(body));
-@@ -20176,7 +20212,7 @@ void RenderFrameHostImpl::CreateMdnsResponder(
+@@ -20333,7 +20368,7 @@ void RenderFrameHostImpl::CreateMdnsResponder(
      return;
    }
  
@@ -858,26 +853,22 @@
  #endif  // BUILDFLAG(ENABLE_MDNS)
 --- a/content/browser/renderer_host/render_frame_host_impl.h
 +++ b/content/browser/renderer_host/render_frame_host_impl.h
-@@ -3672,7 +3672,8 @@ class CONTENT_EXPORT RenderFrameHostImpl
-       network::mojom::URLLoaderFactoryParamsPtr params,
+@@ -3688,6 +3688,7 @@ class CONTENT_EXPORT RenderFrameHostImpl
        ukm::SourceIdObj ukm_source_id,
        mojo::PendingReceiver<network::mojom::URLLoaderFactory>
--          default_factory_receiver);
-+          default_factory_receiver,
-+      network::mojom::NetworkContext* generation_context);
+           default_factory_receiver,
++      network::mojom::NetworkContext* generation_context,
+       NavigationRequest* committing_navigation_request = nullptr);
  
    // Asks an appropriate `NetworkService` to create a new URLLoaderFactory with
-   // the given `params` and binds the factory to the `default_factory_receiver`.
-@@ -3689,7 +3690,8 @@ class CONTENT_EXPORT RenderFrameHostImpl
-       network::mojom::URLLoaderFactoryParamsPtr params,
+@@ -3707,6 +3708,7 @@ class CONTENT_EXPORT RenderFrameHostImpl
        ukm::SourceIdObj ukm_source_id,
        mojo::PendingReceiver<network::mojom::URLLoaderFactory>
--          default_factory_receiver);
-+          default_factory_receiver,
-+      network::mojom::NetworkContext* generation_context);
+           default_factory_receiver,
++      network::mojom::NetworkContext* generation_context,
+       NavigationRequest* committing_navigation_request = nullptr);
  
    // Returns true if the ExecuteJavaScript() API can be used on this host.
-   // The checks do not apply to ExecuteJavaScriptInIsolatedWorld, nor to
 --- a/content/browser/service_worker/service_worker_client.cc
 +++ b/content/browser/service_worker/service_worker_client.cc
 @@ -16,6 +16,7 @@
@@ -888,7 +879,7 @@
  #include "content/browser/loader/navigation_url_loader_impl.h"
  #include "content/browser/preloading/prefetch/prefetch_features.h"
  #include "content/browser/renderer_host/frame_tree_node.h"
-@@ -1463,7 +1464,12 @@ ServiceWorkerClient::CreateNetworkURLLoaderFactory(
+@@ -1496,7 +1497,12 @@ ServiceWorkerClient::CreateNetworkURLLoaderFactory(
            // TODO(crbug.com/390003764): Consider whether/how to apply devtools
            // cookies setting overrides for a service worker.
            /*devtools_cookie_overrides=*/std::nullopt,
@@ -951,7 +942,7 @@
  #include "mojo/public/cpp/bindings/pending_receiver.h"
  #include "mojo/public/cpp/bindings/remote.h"
  #include "mojo/public/cpp/bindings/self_owned_receiver.h"
-@@ -1259,6 +1260,12 @@ StoragePartitionImpl::~StoragePartitionImpl() {
+@@ -1260,6 +1261,12 @@ StoragePartitionImpl::~StoragePartitionImpl() {
    CHECK(on_browser_context_will_be_destroyed_called_,
          base::NotFatalUntil::M159);
  #endif
@@ -964,7 +955,7 @@
    browser_context_ = nullptr;
  
    if (GetFileSystemContext()) {
-@@ -1337,8 +1344,15 @@ void StoragePartitionImpl::RestrictNetworkForIdsInNetworkContext(
+@@ -1338,8 +1345,15 @@ void StoragePartitionImpl::RestrictNetworkForIdsInNetworkContext(
      id_and_patterns->allowlists = pair.second;
      dest_vector.push_back(std::move(id_and_patterns));
    }
@@ -982,19 +973,20 @@
  
    // Save IDs and allowlisted URLs in `StoragePartitionImpl`. When there is a
    // crash of `NetworkService`, the network restriction IDs of
-@@ -1360,7 +1374,10 @@ void StoragePartitionImpl::ClearNetworkRestrictionsAfterDelay(
+@@ -1369,7 +1383,11 @@ void StoragePartitionImpl::ClearNetworkRestrictionsAfterDelayCallback(
+   }
  
- void StoragePartitionImpl::ClearNetworkRestrictionsAfterDelayCallback(
-     const std::vector<base::UnguessableToken>& network_restrictions_ids) {
--  GetNetworkContext()->ClearNetworkRestrictions(network_restrictions_ids);
-+  ForEachNetworkContext([&](network::mojom::NetworkContext* context,
-+                            cert_verifier::mojom::CertVerifierServiceUpdater*) {
-+    context->ClearNetworkRestrictions(network_restrictions_ids);
-+  });
+   if (!ids_to_clear.empty()) {
+-    GetNetworkContext()->ClearNetworkRestrictions(ids_to_clear);
++    ForEachNetworkContext(
++        [&](network::mojom::NetworkContext* context,
++            cert_verifier::mojom::CertVerifierServiceUpdater*) {
++          context->ClearNetworkRestrictions(ids_to_clear);
++        });
+   }
  
-   for (const auto& network_restrictions_id : network_restrictions_ids) {
-     network_restrictions_ids_.erase(network_restrictions_id);
-@@ -3329,7 +3346,10 @@ void StoragePartitionImpl::Flush() {
+   clear_network_restrictions_callback_for_testing_.Run();  // IN-TEST
+@@ -3343,7 +3361,10 @@ void StoragePartitionImpl::Flush() {
  
  void StoragePartitionImpl::ResetURLLoaderFactories() {
    CHECK(initialized_);
@@ -1006,7 +998,7 @@
    shared_url_loader_factory_for_browser_process_->factory()->Reset();
    shared_url_loader_factory_for_browser_process_->factory_for_io_thread()
        ->Reset();
-@@ -3549,7 +3569,9 @@ void StoragePartitionImpl::GetQuotaSettings(
+@@ -3562,7 +3583,9 @@ void StoragePartitionImpl::GetQuotaSettings(
        storage::GetDefaultDeviceInfoHelper(), std::move(callback));
  }
  
@@ -1017,7 +1009,7 @@
    network::mojom::NetworkContextParamsPtr context_params =
        network::mojom::NetworkContextParams::New();
    cert_verifier::mojom::CertVerifierCreationParamsPtr
-@@ -3559,7 +3581,7 @@ void StoragePartitionImpl::InitNetworkContext() {
+@@ -3572,7 +3595,7 @@ void StoragePartitionImpl::InitNetworkContext() {
        browser_context_, is_in_memory(), relative_partition_path_,
        context_params.get(), cert_verifier_creation_params.get())) {
      // Don't re-initialize the network context during shutdown.
@@ -1026,7 +1018,7 @@
    }
    // Should be initialized with existing per-profile CORS access lists.
    DCHECK(context_params->cors_origin_access_list.empty())
-@@ -3576,10 +3598,10 @@ void StoragePartitionImpl::InitNetworkContext() {
+@@ -3589,10 +3612,10 @@ void StoragePartitionImpl::InitNetworkContext() {
           "NetworkContextParams, as they will be replaced with a new pipe to "
           "the CertVerifierService.";
  
@@ -1041,7 +1033,7 @@
  
    // This mechanisms should be used only for legacy internal headers. You can
    // find a recommended alternative approach on URLRequest::cors_exempt_headers
-@@ -3629,6 +3651,89 @@ void StoragePartitionImpl::InitNetworkContext() {
+@@ -3642,6 +3665,89 @@ void StoragePartitionImpl::InitNetworkContext() {
    }
  #endif
  
@@ -1133,7 +1125,7 @@
        network_context_owner_->network_context.BindNewPipeAndPassReceiver(),
 --- a/content/browser/storage_partition_impl.h
 +++ b/content/browser/storage_partition_impl.h
-@@ -15,6 +15,7 @@
+@@ -16,6 +16,7 @@
  #include "base/containers/flat_map.h"
  #include "base/dcheck_is_on.h"
  #include "base/files/file_path.h"
@@ -1141,7 +1133,7 @@
  #include "base/gtest_prod_util.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/scoped_refptr.h"
-@@ -24,6 +25,7 @@
+@@ -25,6 +26,7 @@
  #include "base/unguessable_token.h"
  #include "components/performance_manager/scenario_api/performance_scenario_observer.h"
  #include "components/services/storage/public/mojom/storage_service.mojom-forward.h"
@@ -1149,7 +1141,7 @@
  #include "content/browser/background_sync/background_sync_context_impl.h"
  #include "content/browser/content_index/content_index_context_impl.h"
  #include "content/browser/declarative_performance_observer/declarative_performance_observer_store.h"
-@@ -374,6 +376,11 @@ class CONTENT_EXPORT StoragePartitionImpl
+@@ -377,6 +379,11 @@ class CONTENT_EXPORT StoragePartitionImpl
  
    // Can return nullptr while `this` is being destroyed.
    BrowserContext* browser_context() const;
@@ -1161,7 +1153,7 @@
  
    std::optional<base::FilePath> GetStoragePartitionPath() const;
  
-@@ -754,6 +761,9 @@ class CONTENT_EXPORT StoragePartitionImpl
+@@ -764,6 +771,9 @@ class CONTENT_EXPORT StoragePartitionImpl
    // Called to initialize `network_context_` when `GetNetworkContext()` is
    // first called or there is an error.
    void InitNetworkContext();
@@ -1171,7 +1163,7 @@
  
    bool is_in_memory() const { return config_.in_memory(); }
  
-@@ -855,6 +865,9 @@ class CONTENT_EXPORT StoragePartitionImpl
+@@ -877,6 +887,9 @@ class CONTENT_EXPORT StoragePartitionImpl
    // Owns the NetworkContext used to make requests for the StoragePartition.
    // Forward declared so we don't need to include network_context.mojom.h here.
    std::unique_ptr<NetworkContextOwner> network_context_owner_;
@@ -1212,9 +1204,9 @@
 +                     std::move(throttling_profile_id), network_restrictions_id_,
 +                     target_address_space, target_network);
  
-   if (GetContentClient()->browser()->WillInterceptWebSocket(frame)) {
-     GetContentClient()->browser()->CreateWebSocketWithFrameId(
-@@ -170,6 +175,7 @@ void WebSocketConnectorImpl::Connect(
+   if (GetContentClient()->browser()->WillInterceptWebSocket(
+           frame, process->GetBrowserContext())) {
+@@ -171,6 +176,7 @@ void WebSocketConnectorImpl::Connect(
  }
  
  void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
@@ -1222,7 +1214,7 @@
      const std::vector<std::string>& requested_protocols,
      net::StorageAccessApiStatus storage_access_api_status,
      const net::IsolationInfo& isolation_info,
-@@ -219,18 +225,22 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
+@@ -220,18 +226,22 @@ void WebSocketConnectorImpl::ConnectCalledByContentBrowserClient(
                : storage_partition->CreateURLLoaderNetworkObserverForFrame(
                      frame_id);
  
@@ -1285,10 +1277,10 @@
  #include "content/browser/devtools/devtools_instrumentation.h"
  #include "content/browser/renderer_host/render_frame_host_impl.h"
  #include "content/browser/webtransport/web_transport_throttle_context.h"
-@@ -177,6 +178,10 @@ WebTransportConnectorImpl::WebTransportConnectorImpl(
-       client_security_state_(std::move(client_security_state)),
+@@ -179,6 +180,10 @@ WebTransportConnectorImpl::WebTransportConnectorImpl(
        throttle_context_(GetThrottleContext(process_id_, frame_)),
-       network_restrictions_id_(network_restrictions_id) {
+       network_restrictions_id_(network_restrictions_id),
+       devtools_token_(std::move(devtools_token)) {
 +  if (auto* document = weak_document_.AsRenderFrameHostIfValid()) {
 +    alloy_network_generation_ = GetAlloyNetworkGenerationForDocument(
 +        RenderFrameHostImpl::From(document));
@@ -1296,7 +1288,7 @@
    CHECK(!network_restrictions_id.is_empty(), base::NotFatalUntil::M165);
  }
  
-@@ -343,15 +348,19 @@ void WebTransportConnectorImpl::OnWillCreateWebTransportCompleted(
+@@ -345,15 +350,19 @@ void WebTransportConnectorImpl::OnWillCreateWebTransportCompleted(
      return;
    }
  
@@ -1306,9 +1298,9 @@
 -      application_protocols, congestion_control,
 -      anticipated_concurrent_incoming_unidirectional_streams,
 -      anticipated_concurrent_incoming_bidirectional_streams,
--      std::move(additional_headers), std::move(handshake_client),
--      std::move(url_loader_network_observer), std::move(client_security_state),
--      network_restrictions_id_);
+-      std::move(additional_headers), devtools_token_,
+-      std::move(handshake_client), std::move(url_loader_network_observer),
+-      std::move(client_security_state), network_restrictions_id_);
 +  (alloy_network_generation_
 +       ? alloy_network_generation_->GetNetworkContext()
 +       : process->GetStoragePartition()->GetNetworkContext())
@@ -1319,23 +1311,23 @@
 +          application_protocols, congestion_control,
 +          anticipated_concurrent_incoming_unidirectional_streams,
 +          anticipated_concurrent_incoming_bidirectional_streams,
-+          std::move(additional_headers), std::move(handshake_client),
-+          std::move(url_loader_network_observer),
++          std::move(additional_headers), devtools_token_,
++          std::move(handshake_client), std::move(url_loader_network_observer),
 +          std::move(client_security_state), network_restrictions_id_);
  }
  
  }  // namespace content
 --- a/content/browser/webtransport/web_transport_connector_impl.h
 +++ b/content/browser/webtransport/web_transport_connector_impl.h
-@@ -8,6 +8,7 @@
- #include <optional>
+@@ -9,6 +9,7 @@
  
  #include "base/memory/weak_ptr.h"
+ #include "base/unguessable_token.h"
 +#include "content/browser/alloy_network_generation.h"
  #include "content/browser/webtransport/web_transport_throttle_context.h"
  #include "content/public/browser/weak_document_ptr.h"
  #include "mojo/public/cpp/bindings/pending_remote.h"
-@@ -94,6 +95,7 @@ class WebTransportConnectorImpl final
+@@ -101,6 +102,7 @@ class WebTransportConnectorImpl final
            handshake_client,
        std::optional<network::mojom::WebTransportErrorPtr> error);
  
@@ -1345,15 +1337,15 @@
    const WeakDocumentPtr weak_document_;
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -15,6 +15,7 @@
- #include "base/functional/callback_helpers.h"
+@@ -19,6 +19,7 @@
  #include "base/memory/safety_checks.h"
+ #include "base/strings/strcat.h"
  #include "build/build_config.h"
 +#include "content/browser/alloy_network_generation.h"
  #include "content/browser/blob_storage/chrome_blob_storage_context.h"
  #include "content/browser/broadcast_channel/broadcast_channel_provider.h"
  #include "content/browser/broadcast_channel/broadcast_channel_service.h"
-@@ -769,7 +770,7 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
+@@ -909,7 +910,7 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
    return url_loader_factory::CreatePendingRemote(
        ContentBrowserClient::URLLoaderFactoryType::kWorkerSubResource,
        url_loader_factory::TerminalParams::ForNetworkContext(
@@ -1364,15 +1356,15 @@
            url_loader_factory::FactoryOverrideOption::kAllow),
 --- a/content/browser/worker_host/worker_script_fetcher.cc
 +++ b/content/browser/worker_host/worker_script_fetcher.cc
-@@ -10,6 +10,7 @@
- #include "base/feature_list.h"
+@@ -12,6 +12,7 @@
  #include "base/functional/bind.h"
+ #include "base/location.h"
  #include "base/task/single_thread_task_runner.h"
 +#include "content/browser/alloy_network_generation.h"
  #include "content/browser/connection_allowlist_utils.h"
  #include "content/browser/data_url_loader_factory.h"
  #include "content/browser/devtools/devtools_agent_host_impl.h"
-@@ -584,7 +585,7 @@ void WorkerScriptFetcher::CreateScriptLoader(
+@@ -590,7 +591,7 @@ void WorkerScriptFetcher::CreateScriptLoader(
              .InitWithNewPipeAndPassReceiver(),
          ContentBrowserClient::URLLoaderFactoryType::kWorkerMainResource,
          url_loader_factory::TerminalParams::ForNetworkContext(

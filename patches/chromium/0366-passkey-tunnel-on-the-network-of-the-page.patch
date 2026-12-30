@@ -1,0 +1,50 @@
+diff --git a/chrome/browser/digital_credentials/digital_identity_provider_desktop.cc b/chrome/browser/digital_credentials/digital_identity_provider_desktop.cc
+--- a/chrome/browser/digital_credentials/digital_identity_provider_desktop.cc
++++ b/chrome/browser/digital_credentials/digital_identity_provider_desktop.cc
+@@ -22,6 +22,7 @@
+ #include "components/constrained_window/constrained_window_views.h"
+ #include "components/qr_code_generator/bitmap_generator.h"
+ #include "components/url_formatter/elide_url.h"
++#include "content/public/browser/alloy_document_state.h"
+ #include "content/public/browser/cross_device_request_info.h"
+ #include "content/public/browser/digital_credentials_cross_device.h"
+ #include "content/public/browser/digital_identity_provider.h"
+@@ -151,9 +152,11 @@ void DigitalIdentityProviderDesktop::Transact(
+         [](base::WeakPtr<content::WebContents> web_contents)
+             -> network::mojom::NetworkContext* {
+           CHECK(web_contents);
+-          return web_contents->GetPrimaryMainFrame()
+-              ->GetStoragePartition()
+-              ->GetNetworkContext();
++          // The page's own network, as for passkeys.
++          return content::AlloyNetworkContextForStateOwner(
++              content::AlloyDocumentStateOwner(
++                  web_contents->GetPrimaryMainFrame()),
++              web_contents->GetBrowserContext());
+         },
+         web_contents_);
+   } else {
+diff --git a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+--- a/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
++++ b/chrome/browser/webauthn/chrome_authenticator_request_delegate.cc
+@@ -77,6 +77,7 @@
+ #include "components/user_prefs/user_prefs.h"
+ #include "components/webauthn/content/browser/immediate_request_rate_limiter.h"
+ #include "components/webauthn/core/browser/passkey_model.h"
++#include "content/public/browser/alloy_document_state.h"
+ #include "content/public/browser/authenticator_request_client_delegate.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/global_routing_id.h"
+@@ -262,7 +263,11 @@ device::NetworkContextFactory CreateNetworkContextFactory(
+           content::RenderFrameHost* render_frame_host =
+               content::RenderFrameHost::FromID(render_frame_host_id);
+           CHECK(render_frame_host);
+-          return render_frame_host->GetStoragePartition()->GetNetworkContext();
++          // The page's own network: a stateless page does not share its
++          // connections with others, and a page of a removed site has none.
++          return content::AlloyNetworkContextForStateOwner(
++              content::AlloyDocumentStateOwner(render_frame_host),
++              render_frame_host->GetBrowserContext());
+         },
+         render_frame_host_id);
+   }

@@ -1,6 +1,6 @@
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3708,6 +3708,7 @@
+@@ -3706,6 +3706,7 @@ source_set("browser") {
    deps += [ "//brave/alloy/site_records:embedded_state" ]
    deps += [ "//brave/alloy/site_records:native_profile_configuration" ]
    sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
@@ -18,7 +18,7 @@
  
  #include <stdint.h>
  
-@@ -3789,6 +3790,9 @@
+@@ -3803,6 +3804,9 @@ void StoragePartitionImpl::InitNetworkContext() {
    if (!context_params) {
      return;
    }
@@ -30,7 +30,7 @@
        network_context_owner_->network_context.BindNewPipeAndPassReceiver(),
 --- a/net/BUILD.gn
 +++ b/net/BUILD.gn
-@@ -463,6 +463,8 @@
+@@ -519,6 +519,8 @@ component("net") {
      "cert/x509_util.h",
      "cert_net/cert_net_fetcher_url_request.cc",
      "cert_net/cert_net_fetcher_url_request.h",
@@ -39,7 +39,7 @@
      "cookies/canonical_cookie.cc",
      "cookies/canonical_cookie.h",
      "cookies/cookie_access_delegate.cc",
-@@ -2175,6 +2177,7 @@
+@@ -2242,6 +2244,7 @@ proto_library("isolation_info_proto") {
  
  component("extras") {
    sources = [
@@ -49,7 +49,7 @@
      "extras/sqlite/sqlite_persistent_cookie_store.h",
 --- a/net/extras/sqlite/sqlite_persistent_cookie_store.cc
 +++ b/net/extras/sqlite/sqlite_persistent_cookie_store.cc
-@@ -350,14 +350,16 @@
+@@ -352,14 +352,16 @@ class SQLitePersistentCookieStore::Backend
            scoped_refptr<base::SequencedTaskRunner> background_task_runner,
            bool restore_old_session_cookies,
            std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
@@ -68,15 +68,26 @@
          restore_old_session_cookies_(restore_old_session_cookies),
          crypto_(std::move(crypto_delegate)) {}
  
-@@ -895,6 +897,7 @@
+@@ -850,7 +852,9 @@ bool SQLitePersistentCookieStore::Backend::DoInitializeDatabase() {
+     return false;
+   }
+ 
+-  // Build a map of domain keys (always eTLD+1) to domains.
++  // Build a map of domain keys (always eTLD+1) to domains. A site record can get
++  // here again after a read that failed half way; list no domain twice.
++  keys_to_load_.clear();
+   while (smt.Step()) {
+     std::string domain = smt.ColumnString(0);
+     std::string key = CookieMonster::GetKey(domain);
+@@ -898,6 +902,7 @@ void SQLitePersistentCookieStore::Backend::ChainLoadCookies(
  bool SQLitePersistentCookieStore::Backend::LoadCookiesForDomains(
-     const std::set<std::string>& domains) {
+     const std::vector<std::string>& domains) {
    DCHECK(background_task_runner()->RunsTasksInCurrentSequence());
 +  ForgetAlloyRefusal();
  
    sql::Statement smt, delete_statement;
    if (restore_old_session_cookies_) {
-@@ -939,6 +942,13 @@
+@@ -942,6 +947,13 @@ bool SQLitePersistentCookieStore::Backend::LoadCookiesForDomains(
                                      non_canonical_cookies_to_delete);
      smt.Reset(true);
    }
@@ -90,7 +101,7 @@
  
    DeleteTopFrameSiteKeys(std::move(top_frame_site_keys_to_delete));
    DeleteNonCanonicalCookies(std::move(non_canonical_cookies_to_delete));
-@@ -1252,8 +1262,11 @@
+@@ -1255,8 +1267,11 @@ void SQLitePersistentCookieStore::Backend::BatchOperation(
      PendingOperationsForKey& ops_for_key = iter_and_result.first->second;
      if (!iter_and_result.second) {
        // Insert failed -> already have ops.
@@ -104,7 +115,7 @@
          ops_for_key.clear();
        } else if (po->op() ==
                   PendingOperation::OperationType::kUpdateLastAccessTime) {
-@@ -1307,14 +1320,18 @@
+@@ -1310,14 +1325,18 @@ void SQLitePersistentCookieStore::Backend::DoCommit() {
    if (!db() || ops.empty())
      return;
  
@@ -127,17 +138,17 @@
    if (!add_statement.is_valid())
      return;
  
-@@ -1532,6 +1549,9 @@
-   TRACE_EVENT("loading",
-               "SQLitePersistentCookieStore::Backend::FinishedLoadingCookies",
-               perfetto::Flow::FromPointer(this));
+@@ -1563,6 +1582,9 @@ void SQLitePersistentCookieStore::Backend::FinishedLoadingCookies(
+   if (!success) {
+     keys_to_load_.clear();
+   }
 +  if (in_alloy_record() && (!success || alloy_failed())) {
 +    return;
 +  }
    PostClientTask(FROM_HERE,
                   base::BindOnce(&Backend::NotifyLoadCompleteInForeground, this,
                                  std::move(loaded_callback), success));
-@@ -1543,13 +1563,15 @@
+@@ -1574,13 +1596,15 @@ SQLitePersistentCookieStore::SQLitePersistentCookieStore(
      const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
      bool restore_old_session_cookies,
      std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
@@ -165,7 +176,7 @@
  #include "net/extras/sqlite/cookie_crypto_delegate.h"
  #include "net/log/net_log_with_source.h"
  
-@@ -55,7 +56,10 @@
+@@ -55,7 +56,10 @@ class COMPONENT_EXPORT(NET_EXTRAS) SQLitePersistentCookieStore
        const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
        bool restore_old_session_cookies,
        std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
@@ -187,7 +198,7 @@
  
  #if BUILDFLAG(IS_WIN)
  #include <windows.h>
-@@ -31,14 +32,17 @@
+@@ -31,14 +32,17 @@ SQLitePersistentStoreBackendBase::SQLitePersistentStoreBackendBase(
      const int compatible_version_number,
      scoped_refptr<base::SequencedTaskRunner> background_task_runner,
      scoped_refptr<base::SequencedTaskRunner> client_task_runner,
@@ -207,7 +218,7 @@
  
  SQLitePersistentStoreBackendBase::~SQLitePersistentStoreBackendBase() {
    // If `db_` hasn't been reset by the time this destructor is called,
-@@ -81,7 +85,7 @@
+@@ -81,7 +85,7 @@ bool SQLitePersistentStoreBackendBase::InitializeDatabase() {
                "SQLitePersistentCookieStoreBackendBase::InitializeDatabase",
                perfetto::Flow::FromPointer(this));
    DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
@@ -216,7 +227,7 @@
      return false;
    }
  
-@@ -94,16 +98,19 @@
+@@ -94,16 +98,19 @@ bool SQLitePersistentStoreBackendBase::InitializeDatabase() {
    base::ElapsedTimer timer;
  
    const base::FilePath dir = path_.DirName();
@@ -240,7 +251,7 @@
        histogram_tag_);
  
    // base::Unretained is safe because |this| owns (and therefore outlives) the
-@@ -131,7 +138,7 @@
+@@ -131,7 +138,7 @@ bool SQLitePersistentStoreBackendBase::InitializeDatabase() {
        base::StrCat({histogram_tag_.value, ".TimeInitializeDB"}),
        timer.Elapsed(), base::Milliseconds(1), base::Minutes(1), 50);
  
@@ -249,7 +260,7 @@
  
    if (!initialized_) {
      DLOG(ERROR) << "Unable to initialize " << histogram_tag_.value << " DB.";
-@@ -148,6 +155,10 @@
+@@ -148,6 +155,10 @@ bool SQLitePersistentStoreBackendBase::DoInitializeDatabase() {
  }
  
  void SQLitePersistentStoreBackendBase::Reset() {
@@ -260,7 +271,7 @@
    if (db_ && db_->is_open())
      db_->Raze();
    meta_table_.Reset();
-@@ -204,6 +215,9 @@
+@@ -204,6 +215,9 @@ bool SQLitePersistentStoreBackendBase::MigrateDatabaseSchema() {
  
    // Metatable is corrupted. Try to recover.
    if (cur_version.value() < current_version_number_) {
@@ -270,7 +281,7 @@
      meta_table_.Reset();
      db_ = std::make_unique<sql::Database>(histogram_tag_);
      bool recovered = sql::Database::Delete(path_) && db()->Open(path_) &&
-@@ -240,6 +254,10 @@
+@@ -240,6 +254,10 @@ void SQLitePersistentStoreBackendBase::DoCloseInBackground() {
    meta_table_.Reset();
    db_.reset();
    closed_ = true;
@@ -281,7 +292,7 @@
  }
  
  void SQLitePersistentStoreBackendBase::DatabaseErrorCallback(
-@@ -247,6 +265,25 @@
+@@ -247,6 +265,25 @@ void SQLitePersistentStoreBackendBase::DatabaseErrorCallback(
      sql::Statement* stmt) {
    DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
  
@@ -307,7 +318,7 @@
    if (!sql::IsErrorCatastrophic(error))
      return;
  
-@@ -290,4 +327,17 @@
+@@ -290,4 +327,17 @@ void SQLitePersistentStoreBackendBase::KillDatabase() {
    }
  }
  
@@ -335,7 +346,7 @@
  #include "sql/database.h"
  #include "sql/meta_table.h"
  
-@@ -84,7 +85,8 @@
+@@ -84,7 +85,8 @@ class COMPONENT_EXPORT(NET_EXTRAS) SQLitePersistentStoreBackendBase
        const int compatible_version_number,
        scoped_refptr<base::SequencedTaskRunner> background_task_runner,
        scoped_refptr<base::SequencedTaskRunner> client_task_runner,
@@ -345,7 +356,7 @@
  
    virtual ~SQLitePersistentStoreBackendBase();
  
-@@ -138,6 +140,15 @@
+@@ -138,6 +140,15 @@ class COMPONENT_EXPORT(NET_EXTRAS) SQLitePersistentStoreBackendBase
    void PostClientTask(const base::Location& origin, base::OnceClosure task);
  
    sql::Database* db() { return db_.get(); }
@@ -361,7 +372,7 @@
    const base::FilePath& path() const { return path_; }
  
    sql::MetaTable* meta_table() { return &meta_table_; }
-@@ -170,6 +181,9 @@
+@@ -170,6 +181,9 @@ class COMPONENT_EXPORT(NET_EXTRAS) SQLitePersistentStoreBackendBase
    // Kills the database in the case of a catastropic error.
    void KillDatabase();
  
@@ -371,7 +382,7 @@
    // The file path where the database is stored.
    const base::FilePath path_;
  
-@@ -202,6 +216,13 @@
+@@ -202,6 +216,13 @@ class COMPONENT_EXPORT(NET_EXTRAS) SQLitePersistentStoreBackendBase
    // access.
    const bool enable_exclusive_access_;
  
@@ -387,7 +398,7 @@
        GUARDED_BY(before_commit_callback_lock_);
 --- a/services/network/BUILD.gn
 +++ b/services/network/BUILD.gn
-@@ -197,6 +197,8 @@
+@@ -197,6 +197,8 @@ component("network_service") {
      "restricted_udp_socket.h",
      "sec_header_helpers.cc",
      "sec_header_helpers.h",
@@ -403,10 +414,10 @@
  #include "net/url_request/url_request_context.h"
  #include "services/network/cookie_access_delegate_impl.h"
 +#include "services/network/alloy_cookie_client.h"
+ #include "services/network/public/cpp/features.h"
  #include "services/network/session_cleanup_cookie_store.h"
  #include "url/gurl.h"
- 
-@@ -74,6 +75,13 @@
+@@ -75,6 +76,13 @@ CookieManager::CookieManager(
                                                   &cookie_settings_));
  }
  
@@ -420,7 +431,7 @@
  CookieManager::~CookieManager() {
    // The cookie manager will go away which means potentially clearing cookies if
    // policy calls for it. This can be important for background mode for which
-@@ -178,6 +186,11 @@
+@@ -179,6 +187,11 @@ void CookieManager::SetContentSettings(
      SetContentSettingsCallback callback) {
    OnSettingsWillChange();
    cookie_settings_.set_content_settings(content_settings_type, settings);
@@ -434,7 +445,7 @@
    }
 --- a/services/network/cookie_manager.h
 +++ b/services/network/cookie_manager.h
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ class URLRequestContext;
  class GURL;
  
  namespace network {
@@ -442,7 +453,7 @@
  class SessionCleanupCookieStore;
  
  using SettingsChangeCallback = base::RepeatingClosure;
-@@ -49,6 +50,10 @@
+@@ -49,6 +50,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CookieManager
    CookieManager(const CookieManager&) = delete;
    CookieManager& operator=(const CookieManager&) = delete;
  
@@ -453,7 +464,7 @@
    ~CookieManager() override;
  
    // Register a callback to be invoked just before settings change.
-@@ -148,6 +153,7 @@
+@@ -148,6 +153,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CookieManager
  
    const raw_ptr<net::CookieStore> cookie_store_;
    scoped_refptr<SessionCleanupCookieStore> session_cleanup_cookie_store_;
@@ -463,7 +474,7 @@
    // Note: RestrictedCookieManager and CookieAccessDelegate store pointers to
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -171,6 +171,7 @@
+@@ -180,6 +180,7 @@
  #include "services/network/resolve_host_request.h"
  #include "services/network/resource_scheduler/resource_scheduler_client.h"
  #include "services/network/restricted_cookie_manager.h"
@@ -471,7 +482,7 @@
  #include "services/network/session_cleanup_cookie_store.h"
  #include "services/network/shared_dictionary/shared_dictionary_constants.h"
  #include "services/network/shared_dictionary/shared_dictionary_manager.h"
-@@ -864,6 +865,9 @@
+@@ -938,6 +939,9 @@ NetworkContext::NetworkContext(
    cookie_manager_ = std::make_unique<CookieManager>(
        url_request_context_, std::move(session_cleanup_cookie_store),
        std::move(params_->cookie_manager_params));
@@ -481,7 +492,7 @@
  
    cookie_manager_->AddSettingsWillChangeCallback(
        base::BindRepeating(&NetworkContext::OnCookieManagerSettingsChanged,
-@@ -1520,9 +1524,15 @@
+@@ -1668,9 +1672,15 @@ void NetworkContext::RetireAlloyRecordData(const std::string& record_domain,
    filter->domains.push_back(record_domain);
    auto success = std::make_shared<bool>(true);
    auto finished = base::BarrierClosure(11, base::BindOnce(
@@ -500,7 +511,7 @@
    auto cookies = mojom::CookieDeletionFilter::New();
    cookies->including_domains = std::vector<std::string>{record_domain};
    cookie_manager_->DeleteCookies(std::move(cookies), base::IgnoreArgs<uint32_t>(finished));
-@@ -3558,9 +3568,18 @@
+@@ -4071,9 +4081,18 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
  
    // If the pref service was registered and initialized use it.
    // If not, use nullptr to indicate prefs aren't available.
@@ -522,7 +533,7 @@
                      pref_service.get())
 --- a/services/network/network_context.h
 +++ b/services/network/network_context.h
-@@ -151,6 +151,7 @@
+@@ -159,6 +159,7 @@ class ProxyLookupRequest;
  class ResourceSchedulerClient;
  class SCTAuditingHandler;
  class SQLiteTrustTokenPersister;
@@ -530,7 +541,7 @@
  class SessionCleanupCookieStore;
  class SharedDictionaryManager;
  class SharedResourceChecker;
-@@ -1033,6 +1034,8 @@
+@@ -1166,6 +1167,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
    // |url_request_context| when the NetworkContextImpl doesn't own its own
    // URLRequestContext.
    URLRequestContextOwner url_request_context_owner_;
@@ -541,7 +552,7 @@
    mojo::UniqueReceiverSet<mojom::AlloyNetworkRetirement> network_retirements_;
 --- a/services/network/public/mojom/BUILD.gn
 +++ b/services/network/public/mojom/BUILD.gn
-@@ -1955,6 +1955,7 @@
+@@ -1889,6 +1889,7 @@ mojom("mojom") {
      "mdns_responder.mojom",
      "net_log.mojom",
      "network_annotation_monitor.mojom",
@@ -551,7 +562,7 @@
      "network_quality_estimator_manager.mojom",
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -24,6 +24,7 @@
+@@ -24,6 +24,7 @@ import "services/network/public/mojom/clear_data_filter.mojom";
  import "services/network/public/mojom/client_security_state.mojom";
  import "services/network/public/mojom/connection_allowlist.mojom";
  import "services/network/public/mojom/connection_change_observer_client.mojom";
@@ -559,7 +570,7 @@
  import "services/network/public/mojom/cookie_access_observer.mojom";
  import "services/network/public/mojom/cookie_encryption_provider.mojom";
  import "services/network/public/mojom/cookie_manager.mojom";
-@@ -636,6 +637,10 @@
+@@ -641,6 +642,10 @@ struct NetworkContextParams {
    // called to obtain a valid set of keys for cookie encryption.
    pending_remote<CookieEncryptionProvider>? cookie_encryption_provider;
  

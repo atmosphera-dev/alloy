@@ -1,6 +1,6 @@
 --- a/ui/accessibility/ax_tree.cc
 +++ b/ui/accessibility/ax_tree.cc
-@@ -1205,7 +1205,11 @@
+@@ -1207,7 +1207,11 @@ const std::set<AXTreeID> AXTree::GetAllChildTreeIds() const {
  }
  
  bool AXTree::Unserialize(const AXTreeUpdate& update) {
@@ -13,7 +13,7 @@
    for (const auto& new_data : update.nodes)
      CHECK(new_data.id != kInvalidAXNodeID)
          << "AXTreeUpdate contains invalid node: " << update.ToString();
-@@ -1214,7 +1218,7 @@
+@@ -1216,7 +1220,7 @@ bool AXTree::Unserialize(const AXTreeUpdate& update) {
      CHECK_EQ(update.tree_data.tree_id, data_.tree_id)
          << "Tree id mismatch between tree update and this tree.";
    }
@@ -22,7 +22,7 @@
  
  #if DCHECK_IS_ON()
    ++unserialize_count_;
-@@ -1624,14 +1628,14 @@
+@@ -1631,14 +1635,14 @@ bool AXTree::Unserialize(const AXTreeUpdate& update) {
    observers_.Notify(&AXTreeObserver::OnAtomicUpdateFinished, this,
                      root_->id() != old_root_id, changes);
  
@@ -39,7 +39,7 @@
  void AXTree::CheckTreeConsistency(const AXTreeUpdate& update) {
    // Return early if no expected node count was supplied.
    if (!update.tree_checks || !update.tree_checks->node_count) {
-@@ -1653,7 +1657,7 @@
+@@ -1660,7 +1664,7 @@ void AXTree::CheckTreeConsistency(const AXTreeUpdate& update) {
  
    NOTREACHED() << msg.str();
  }
@@ -47,17 +47,17 @@
 +#endif  // DCHECK_IS_ON()
  
  AXTableInfo* AXTree::GetTableInfo(const AXNode* const_table_node) const {
-   DCHECK(!GetTreeUpdateInProgressState());
-@@ -1707,7 +1711,7 @@
+   CHECK(!GetTreeUpdateInProgressState(), base::NotFatalUntil::M163);
+@@ -1714,7 +1718,7 @@ AXNode* AXTree::CreateNode(AXNode* parent,
    // |update_state| must already contain information about all of the expected
    // changes and invalidations to apply. If any of these are missing, observers
    // may not be notified of changes.
 -  SANITIZER_CHECK(id != kInvalidAXNodeID);
 +  DCHECK(id != kInvalidAXNodeID);
-   DCHECK(!GetFromId(id));
-   DCHECK_GT(update_state->GetPendingCreateNodeCount(id), 0);
-   DCHECK(update_state->InvalidatesUnignoredCachedValues(id));
-@@ -3276,7 +3280,7 @@
+   CHECK(!GetFromId(id), base::NotFatalUntil::M163);
+   // TODO(crbug.com/586428406): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+@@ -3288,7 +3292,7 @@ void AXTree::RecordError(const AXTreeUpdateState& update_state,
    // Suppress fatal error logging in builds that target fuzzing, as fuzzers
    // generate invalid trees by design to shake out bugs.
    is_fatal = false;

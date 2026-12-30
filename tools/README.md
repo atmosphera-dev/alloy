@@ -503,6 +503,25 @@ python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
     --evidence evidence/filter-pages
 ```
 
+`page_outcome_probe.py` checks what leaves the browser because of a page, in the same
+four contexts: no report about broken rules, speed or a crash; a wake lock that reaches the screensaver
+service of a private bus and is given back; no interfaces for agents in pages. It uses
+the app of the download probe and takes `--out` or `--sdk`, too.
+
+```sh
+python3 repo/tools/page_outcome_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/page-outcomes
+```
+
+`old_profile_probe.py` fills every kind of storage of a page in a profile of an older
+release, encrypted and not, and reads it back with the new build. Run it for every
+update of Chromium, with the SDK of the last release.
+
+```sh
+python3 repo/tools/old_profile_probe.py --old sdk/alloy-0.3.5-linux-x64 \
+    --out src/out/Release_Alloy --evidence evidence/old-profiles
+```
+
 `request_loss_probe.py` ends the network process under a request of a regular view:
 before the answer, halfway through it, while the app holds the request, while CEF
 asks for its cookies, and with a response filter or an answer of the app at work.
@@ -540,7 +559,7 @@ fails if it asks the desktop portals for a proxy or for the network state:
 
 ```sh
 python3 repo/tools/portal_probe.py -- src/out/Release_Alloy/cefclient \
-    --no-sandbox --use-system-proxy-resolver http://127.0.0.1:8000/
+    --no-sandbox --enable-features=SystemProxyResolver http://127.0.0.1:8000/
 ```
 
 Use durable units named `alloy-b-…`, with WorkingDirectory, log paths and TMPDIR

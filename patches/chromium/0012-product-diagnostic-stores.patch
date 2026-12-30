@@ -17,7 +17,7 @@ diff --git a/components/metrics/persistent_histograms.cc b/components/metrics/pe
  // Creating a "spare" file for persistent metrics involves a lot of I/O and
  // isn't important so delay the operation for a while after startup.
  #if BUILDFLAG(IS_ANDROID)
-@@ -233,6 +235,7 @@
+@@ -233,6 +235,7 @@ void InstantiatePersistentHistogramsImpl(const base::FilePath& metrics_dir,
    allocator->CreateTrackingHistograms(kBrowserMetricsName);
  }
  
@@ -25,7 +25,7 @@ diff --git a/components/metrics/persistent_histograms.cc b/components/metrics/pe
  }  // namespace
  
  BASE_FEATURE(kPersistentHistogramsFeature,
-@@ -251,12 +254,19 @@
+@@ -251,12 +254,19 @@ const char kDeferredBrowserMetricsName[] = "DeferredBrowserMetrics";
  
  base::FilePath GetPersistentHistogramsSpareFilePath(
      const base::FilePath& metrics_dir) {
@@ -45,7 +45,7 @@ diff --git a/components/metrics/persistent_histograms.cc b/components/metrics/pe
    PersistentHistogramsMode mode = PersistentHistogramsMode::kNotEnabled;
    // Note: The extra feature check is needed so that we don't use the default
    // value of the storage param if the feature is disabled.
-@@ -269,9 +279,13 @@
+@@ -269,9 +279,13 @@ void InstantiatePersistentHistograms(const base::FilePath& metrics_dir,
    }
  
    InstantiatePersistentHistogramsImpl(metrics_dir, mode);
@@ -59,7 +59,7 @@ diff --git a/components/metrics/persistent_histograms.cc b/components/metrics/pe
    base::FilePath spare_file = GetSpareFilePath(metrics_dir);
  
    // Schedule the creation of a "spare" file for use on the next run.
-@@ -297,17 +311,25 @@
+@@ -297,17 +311,25 @@ void PersistentHistogramsCleanup(const base::FilePath& metrics_dir) {
        base::BindOnce(&DeleteOldWindowsTempFiles, metrics_dir),
        kDeleteOldWindowsTempFilesDelay);
  #endif  // BUILDFLAG(IS_WIN)
@@ -85,13 +85,12 @@ diff --git a/components/metrics/persistent_histograms.cc b/components/metrics/pe
    base::GlobalHistogramAllocator* allocator =
        base::GlobalHistogramAllocator::Get();
  
-@@ -323,4 +345,5 @@
+@@ -323,4 +345,5 @@ bool DeferBrowserMetrics(const base::FilePath& metrics_dir) {
    }
  
    return allocator->MovePersistentFile(deferred_metrics_dir);
--}
 +#endif
-+}
+ }
 diff --git a/components/segmentation_platform/internal/database/ukm_database_backend.cc b/components/segmentation_platform/internal/database/ukm_database_backend.cc
 --- a/components/segmentation_platform/internal/database/ukm_database_backend.cc
 +++ b/components/segmentation_platform/internal/database/ukm_database_backend.cc
@@ -103,7 +102,7 @@ diff --git a/components/segmentation_platform/internal/database/ukm_database_bac
  #include "base/check_is_test.h"
  #include "base/feature_list.h"
  #include "base/files/file_util.h"
-@@ -109,7 +110,9 @@
+@@ -109,7 +110,9 @@ void ErrorCallback(int code, sql::Statement* stmt) {
  UkmDatabaseBackend::UkmDatabaseBackend(const base::FilePath& database_path,
                                         bool in_memory)
      : database_path_(database_path),
@@ -113,7 +112,7 @@ diff --git a/components/segmentation_platform/internal/database/ukm_database_bac
        db_(sql::DatabaseOptions().set_wal_mode(true),
            /*tag=*/"UKMMetrics"),
        inhibit_transaction_(
-@@ -128,6 +131,10 @@
+@@ -128,6 +131,10 @@ UkmDatabaseBackend::~UkmDatabaseBackend() {
  }
  
  bool UkmDatabaseBackend::InitDatabase() {
@@ -124,7 +123,7 @@ diff --git a/components/segmentation_platform/internal/database/ukm_database_bac
    SCOPED_UMA_HISTOGRAM_TIMER("SegmentationPlatform.Database.InitDatabase");
    base::File::Error error{};
    bool result = true;
-@@ -161,6 +168,7 @@
+@@ -161,6 +168,7 @@ bool UkmDatabaseBackend::InitDatabase() {
      RestartTransaction(/*purge_stale_data=*/false);
    }
    return result;
@@ -143,7 +142,7 @@ diff --git a/components/segmentation_platform/internal/database/ukm_database_bac
  #include "base/containers/flat_map.h"
  #include "base/files/file_path.h"
  #include "components/segmentation_platform/internal/database/ukm_database.h"
-@@ -78,7 +79,9 @@
+@@ -78,7 +79,9 @@ class UkmDatabaseBackend {
    void RestartTransaction(bool purge_stale_data);
  
    const base::FilePath database_path_;
@@ -153,6 +152,54 @@ diff --git a/components/segmentation_platform/internal/database/ukm_database_bac
    sql::Database db_;
    int change_count_ = 0;
    std::unique_ptr<sql::Transaction> current_transaction_;
+diff --git a/content/browser/declarative_performance_observer/declarative_performance_observer.cc b/content/browser/declarative_performance_observer/declarative_performance_observer.cc
+--- a/content/browser/declarative_performance_observer/declarative_performance_observer.cc
++++ b/content/browser/declarative_performance_observer/declarative_performance_observer.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ 
++#include "base/alloy/buildflags.h"
+ #include "base/check.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "content/browser/declarative_performance_observer/declarative_performance_observer_store.h"
+@@ -328,6 +329,9 @@ void DeclarativePerformanceObserver::EndSessionAndFlush() {
+ }
+ 
+ void DeclarativePerformanceObserver::AddEntryToBuffer(base::DictValue entry) {
++#if !BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
++  return;
++#else
+   size_t max_entries = max_buffered_entries_for_testing_
+                            ? max_buffered_entries_for_testing_
+                            : kMaxBufferedEntries;
+@@ -342,6 +346,7 @@ void DeclarativePerformanceObserver::AddEntryToBuffer(base::DictValue entry) {
+   current_buffer_bytes_ += entry_size;
+   peak_buffer_bytes_ = std::max(peak_buffer_bytes_, current_buffer_bytes_);
+   buffered_entries_.Append(std::move(entry));
++#endif
+ }
+ 
+ // static
+@@ -514,6 +519,10 @@ void DeclarativePerformanceObserver::FlushAbortedPostHeaderNavigation(
+     StoragePartition* partition,
+     const std::optional<base::flat_map<std::string, std::string>>&
+         reporting_endpoints) {
++#if !BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
++  // Sends a report without the buffer above, on the shared network context.
++  return;
++#else
+   if (!handle || !partition || !GURL::SchemeIsCryptographic(origin.scheme())) {
+     return;
+   }
+@@ -567,6 +576,7 @@ void DeclarativePerformanceObserver::FlushAbortedPostHeaderNavigation(
+       isolation_info.network_anonymization_key(),
+       base::DictValue().Set("entries", std::move(entries)));
+   network_context->SendReportsAndRemoveSource(reporting_source);
++#endif
+ }
+ 
+ DeclarativePerformanceObserverStore*
 diff --git a/content/browser/declarative_performance_observer/declarative_performance_observer_store.cc b/content/browser/declarative_performance_observer/declarative_performance_observer_store.cc
 --- a/content/browser/declarative_performance_observer/declarative_performance_observer_store.cc
 +++ b/content/browser/declarative_performance_observer/declarative_performance_observer_store.cc
@@ -164,7 +211,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
  #include "base/files/file_util.h"
  #include "base/functional/bind.h"
  #include "base/functional/callback_helpers.h"
-@@ -37,7 +38,9 @@
+@@ -37,7 +38,9 @@ constexpr base::FilePath::CharType kDatabaseFilename[] =
      FILE_PATH_LITERAL("declarative_performance_observer.db");
  
  // Time-to-live (TTL) for early failure reports stored in the database.
@@ -174,7 +221,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
  
  // Maximum number of early failure policies to store in the cache/database.
  constexpr size_t kMaxPolicies = 1000;
-@@ -388,6 +391,9 @@
+@@ -385,6 +388,9 @@ class DeclarativePerformanceObserverStore::Backend
    }
  
    bool InitOnDbSequence() {
@@ -184,7 +231,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
      DCHECK_CALLED_ON_VALID_SEQUENCE(db_sequence_checker_);
      if (db_ && db_->is_open()) {
        return true;
-@@ -510,6 +516,7 @@
+@@ -502,6 +508,7 @@ class DeclarativePerformanceObserverStore::Backend
      }
  
      return true;
@@ -192,7 +239,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
    }
  
    // Enforces the storage quota limit. If the total size of stored reports plus
-@@ -652,6 +659,9 @@
+@@ -644,6 +651,9 @@ void DeclarativePerformanceObserverStore::SetEarlyFailurePolicy(
      const url::Origin& origin,
      bool enabled,
      base::OnceClosure callback) {
@@ -202,7 +249,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
    if (origin.opaque()) {
      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
          FROM_HERE, std::move(callback));
-@@ -679,10 +689,14 @@
+@@ -671,10 +681,14 @@ void DeclarativePerformanceObserverStore::SetEarlyFailurePolicy(
        base::BindOnce(&Backend::SetEarlyFailurePolicyOnDbSequence, backend_,
                       origin, enabled),
        std::move(callback));
@@ -217,7 +264,7 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
    auto it = cached_policies_.Get(origin);
    if (it == cached_policies_.end()) {
      return false;
-@@ -692,17 +706,22 @@
+@@ -684,17 +698,22 @@ bool DeclarativePerformanceObserverStore::HasEarlyFailurePolicy(
      return false;
    }
    return true;
@@ -240,35 +287,6 @@ diff --git a/content/browser/declarative_performance_observer/declarative_perfor
  }
  
  void DeclarativePerformanceObserverStore::TakeEarlyFailureReports(
-diff --git a/content/browser/declarative_performance_observer/declarative_performance_observer.cc b/content/browser/declarative_performance_observer/declarative_performance_observer.cc
---- a/content/browser/declarative_performance_observer/declarative_performance_observer.cc
-+++ b/content/browser/declarative_performance_observer/declarative_performance_observer.cc
-@@ -4,6 +4,7 @@
- 
- #include "content/browser/declarative_performance_observer/declarative_performance_observer.h"
- 
-+#include "base/alloy/buildflags.h"
- #include "base/check.h"
- #include "base/metrics/histogram_functions.h"
- #include "content/browser/declarative_performance_observer/declarative_performance_observer_store.h"
-@@ -312,6 +313,9 @@
- }
- 
- void DeclarativePerformanceObserver::AddEntryToBuffer(base::DictValue entry) {
-+#if !BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
-+  return;
-+#else
-   size_t max_entries = max_buffered_entries_for_testing_
-                            ? max_buffered_entries_for_testing_
-                            : kMaxBufferedEntries;
-@@ -326,6 +330,7 @@
-   current_buffer_bytes_ += entry_size;
-   peak_buffer_bytes_ = std::max(peak_buffer_bytes_, current_buffer_bytes_);
-   buffered_entries_.Append(std::move(entry));
-+#endif
- }
- 
- // static
 diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/network/sct_auditing/sct_auditing_handler.cc
 --- a/services/network/sct_auditing/sct_auditing_handler.cc
 +++ b/services/network/sct_auditing/sct_auditing_handler.cc
@@ -288,7 +306,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
  
  std::string LoadReports(const base::FilePath& path) {
    std::string result;
-@@ -64,6 +66,7 @@
+@@ -64,6 +66,7 @@ void RecordReportDroppedDueToLogNotFound(bool report_dropped) {
        "Security.SCTAuditing.OptOut.DroppedDueToLogNotFound", report_dropped);
  }
  
@@ -296,7 +314,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
  }  // namespace
  
  SCTAuditingHandler::SCTAuditingHandler(NetworkContext* context,
-@@ -73,6 +76,9 @@
+@@ -73,6 +76,9 @@ SCTAuditingHandler::SCTAuditingHandler(NetworkContext* context,
        pending_reporters_(cache_size),
        persistence_path_(persistence_path),
        foreground_runner_(base::SequencedTaskRunner::GetCurrentDefault()) {
@@ -306,7 +324,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    // If no persistence path is set, only store pending reporters in memory.
    if (persistence_path_.empty()) {
      return;
-@@ -93,6 +99,7 @@
+@@ -93,6 +99,7 @@ SCTAuditingHandler::SCTAuditingHandler(NetworkContext* context,
    foreground_runner_->PostTask(
        FROM_HERE, base::BindOnce(&SCTAuditingHandler::OnStartupFinished,
                                  weak_factory_.GetWeakPtr()));
@@ -314,7 +332,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
  }
  
  SCTAuditingHandler::~SCTAuditingHandler() {
-@@ -107,6 +114,9 @@
+@@ -107,6 +114,9 @@ void SCTAuditingHandler::MaybeEnqueueReport(
      const net::X509Certificate* validated_certificate_chain,
      const net::SignedCertificateTimestampAndStatusList&
          signed_certificate_timestamps) {
@@ -324,7 +342,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    if (mode_ == mojom::SCTAuditingMode::kDisabled) {
      return;
    }
-@@ -182,9 +192,13 @@
+@@ -182,9 +192,13 @@ void SCTAuditingHandler::MaybeEnqueueReport(
    }
    AddReporter(std::move(report->key), std::move(report->report),
                std::move(sct_metadata));
@@ -338,7 +356,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    DCHECK(foreground_runner_->RunsTasksInCurrentSequence());
  
    base::ListValue reports;
-@@ -214,9 +228,13 @@
+@@ -214,9 +228,13 @@ std::optional<std::string> SCTAuditingHandler::SerializeData() {
    }
  
    return base::WriteJson(reports);
@@ -352,7 +370,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    DCHECK(foreground_runner_->RunsTasksInCurrentSequence());
  
    // Parse the serialized reports.
-@@ -298,9 +316,13 @@
+@@ -298,9 +316,13 @@ void SCTAuditingHandler::DeserializeData(const std::string& serialized) {
    }
    base::UmaHistogramCounts100("Security.SCTAuditing.NumPersistedReportsLoaded",
                                num_reporters_deserialized);
@@ -366,7 +384,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    DCHECK(foreground_runner_->RunsTasksInCurrentSequence());
    is_after_startup_ = true;
    // Load the persisted pending reports from disk on a background sequence, and
-@@ -309,6 +331,7 @@
+@@ -309,6 +331,7 @@ void SCTAuditingHandler::OnStartupFinished() {
        FROM_HERE, base::BindOnce(&LoadReports, persistence_path_),
        base::BindOnce(&SCTAuditingHandler::OnReportsLoadedFromDisk,
                       weak_factory_.GetWeakPtr()));
@@ -374,7 +392,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
  }
  
  void SCTAuditingHandler::AddReporter(
-@@ -317,6 +340,9 @@
+@@ -317,6 +340,9 @@ void SCTAuditingHandler::AddReporter(
      std::optional<SCTAuditingReporter::SCTHashdanceMetadata> sct_metadata,
      std::unique_ptr<net::BackoffEntry> backoff_entry,
      bool already_counted) {
@@ -384,7 +402,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    DCHECK(foreground_runner_->RunsTasksInCurrentSequence());
    if (mode_ == mojom::SCTAuditingMode::kDisabled) {
      return;
-@@ -343,6 +369,7 @@
+@@ -343,6 +369,7 @@ void SCTAuditingHandler::AddReporter(
    if (writer_) {
      writer_->ScheduleWrite(this);
    }
@@ -392,7 +410,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
  }
  
  void SCTAuditingHandler::OnReportsLoadedFromDisk(
-@@ -389,6 +416,9 @@
+@@ -389,6 +416,9 @@ void SCTAuditingHandler::ClearPendingReports(base::OnceClosure callback) {
  }
  
  void SCTAuditingHandler::SetMode(mojom::SCTAuditingMode mode) {
@@ -402,7 +420,7 @@ diff --git a/services/network/sct_auditing/sct_auditing_handler.cc b/services/ne
    mode_ = mode;
  
    // High-water-mark metrics get logged hourly (rather than once-per-session at
-@@ -402,6 +432,7 @@
+@@ -402,6 +432,7 @@ void SCTAuditingHandler::SetMode(mojom::SCTAuditingMode mode) {
      histogram_timer_.Stop();
      ClearPendingReports(base::DoNothing());
    }

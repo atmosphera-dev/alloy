@@ -11,7 +11,7 @@
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
 #include "brave/alloy/bundled_data.h"
-#include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
+#include "brave/components/brave_shields/core/browser/ad_block_custom_filters_provider.h"
 #include "brave/components/brave_shields/core/browser/ad_block_component_service_manager.h"
 #include "brave/components/brave_shields/core/common/brave_shield_constants.h"
 #include "brave/components/brave_shields/core/common/pref_names.h"
@@ -66,7 +66,7 @@ class ProfileAdBlockServiceTest:public ChromeRenderViewHostTestHarness {
     base::test::TestFuture<bool> done;
     EXPECT_TRUE(service->AsyncCallAndReplyWithResult<bool>(base::BindOnce(
         [](GURL request,Wrapper* wrapper) {
-          return wrapper->ShouldStartRequest(request,blink::mojom::ResourceType::kImage,
+          return wrapper->ShouldStartRequest(request,brave_shields::AdBlockRequestType::kImage,
               url::Origin::Create(GURL("https://page.invalid")),"GET",true,false,false,false).matched;
         },url),done.GetCallback()));
     task_environment()->RunUntilIdle();

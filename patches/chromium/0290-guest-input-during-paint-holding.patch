@@ -1,14 +1,14 @@
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -135,6 +135,7 @@
- #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+@@ -142,6 +142,7 @@
+ #include "third_party/blink/public/common/features.h"
  #include "third_party/blink/public/common/input/synthetic_web_input_event_builders.h"
  #include "third_party/blink/public/common/storage_key/storage_key.h"
 +#include "third_party/blink/public/common/switches.h"
  #include "third_party/blink/public/common/widget/constants.h"
  #include "third_party/blink/public/common/widget/visual_properties.h"
  #include "third_party/blink/public/mojom/drag/drag.mojom.h"
-@@ -1656,12 +1657,16 @@
+@@ -1694,12 +1695,16 @@ void RenderWidgetHostImpl::DidNavigate() {
  }
  
  void RenderWidgetHostImpl::InitializePaintHolding(bool active) {

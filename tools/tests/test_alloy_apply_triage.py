@@ -56,6 +56,27 @@ class ApplyTriageTest(unittest.TestCase):
         self.assertEqual(alloy_apply.cef_apply_totals(counts, 9, cef_only=False),
                          dict(applied=9, unresolved=0))
 
+    def test_a_replaced_file_must_still_exist_upstream(self):
+        upstream = {'a/kept.cc', 'new/moved.cc'}
+        check = lambda overlays, replaced: alloy_apply.check_replaced_files(
+            dict.fromkeys(overlays), replaced, upstream.__contains__)
+        check(['a/kept.cc', 'alloy/own.cc'], ['a/kept.cc'])
+        for overlays, replaced, fault in (
+                (['old/moved.cc'], ['old/moved.cc'], 'old/moved.cc: upstream has no such file'),
+                (['a/kept.cc'], [], 'a/kept.cc: replaces an upstream file, but is not listed'),
+                ([], ['a/kept.cc'], 'a/kept.cc: listed, but not in src/'),
+                ([], ['a/kept.cc', 'a/kept.cc'], 'list of different paths'),
+                ([], None, 'list of different paths')):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, fault):
+                check(overlays, replaced)
+
+    def test_every_replaced_file_is_in_the_repository(self):
+        root = Path(alloy_apply.__file__).resolve().parents[1]
+        replaced = json.loads((root / 'patches/series.json').read_text())['replaced_files']
+        overlays = [str(path.relative_to(root / 'src')) for path in (root / 'src').rglob('*')
+                    if path.is_file()]
+        alloy_apply.check_replaced_files(dict.fromkeys(overlays), replaced, replaced.__contains__)
+
     def test_patch_config_is_read_as_data(self):
         self.assertEqual(alloy_apply.parse_cef_patch_config(b"# comment\npatches = [{'name': 'one'}]"),
                          [{'name': 'one'}])

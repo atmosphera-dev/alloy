@@ -28,7 +28,7 @@
  
  #include <algorithm>
  
-@@ -33,7 +34,8 @@ ChromeProfileDownloadServiceTracker::~ChromeProfileDownloadServiceTracker() {
+@@ -35,7 +36,8 @@ ChromeProfileDownloadServiceTracker::~ChromeProfileDownloadServiceTracker() {
  
  void ChromeProfileDownloadServiceTracker::OnProfileAdded(Profile* profile) {
    if (profile->IsOffTheRecord() || profile->IsSystemProfile() ||
@@ -48,7 +48,7 @@
  
  #include <stddef.h>
  
-@@ -572,100 +573,111 @@ void SafeBrowsingServiceImpl::OnProfileAdded(Profile* profile) {
+@@ -496,89 +497,100 @@ void SafeBrowsingServiceImpl::OnProfileAdded(Profile* profile) {
    RefreshState();
    UpdateMinAllowedTimeForReferrerChains(profile);
  
@@ -114,15 +114,15 @@
 +        std::move(user_population_registrar);
 +
 +    // Record the current pref state for standard protection.
-+    UMA_HISTOGRAM_BOOLEAN(
+     UMA_HISTOGRAM_BOOLEAN(
+-        "SafeBrowsing.Pref.Enhanced.RegularProfile",
 +        kSafeBrowsingEnabledHistogramName,
 +        pref_service->GetBoolean(prefs::kSafeBrowsingEnabled));
 +    // Record the current pref state for enhanced protection. Enhanced
 +    // protection is a subset of the standard protection. Thus,
 +    // |kSafeBrowsingEnabled| count should always be more than the count of
 +    // enhanced protection.
-     UMA_HISTOGRAM_BOOLEAN(
--        "SafeBrowsing.Pref.Enhanced.RegularProfile",
++    UMA_HISTOGRAM_BOOLEAN(
 +        "SafeBrowsing.Pref.Enhanced",
          pref_service->GetBoolean(prefs::kSafeBrowsingEnhanced));
 -    UMA_HISTOGRAM_ENUMERATION(
@@ -186,18 +186,7 @@
  
    CreateServicesForProfile(profile);
  
--  // Post task to isolate enhanced-security-bundle migration from other code
--  // which reads settings controlled by the bundle on startup. Migration should
--  // be viewed similarly to user changing individual settings in the bundle via
--  // chrome://settings.
--  content::BrowserThread::GetTaskRunnerForThread(content::BrowserThread::UI)
--      ->PostTask(FROM_HERE,
--                 base::BindOnce(&MigrateUserToEnhancedSecurityBundleIfNeeded,
--                                profile->GetWeakPtr()));
--
 -  // If the user was migrated to the enhanced security bundle, show the toast.
--  // This is separate from the above task in case the browser was killed after
--  // the migration occurred.
 -  content::BrowserThread::GetTaskRunnerForThread(content::BrowserThread::UI)
 -      ->PostTask(FROM_HERE,
 -                 base::BindOnce(&TriggerSecuritySettingsBundleToastIfNeeded,
@@ -211,18 +200,7 @@
 -                 base::BindOnce(&MigrateUserToAutomaticJavaScriptBlocking,
 -                                profile->GetWeakPtr()));
 +  if (!no_disk) {
-+    // Post task to isolate enhanced-security-bundle migration from other code
-+    // which reads settings controlled by the bundle on startup. Migration
-+    // should be viewed similarly to user changing individual settings in the
-+    // bundle via chrome://settings.
-+    content::BrowserThread::GetTaskRunnerForThread(content::BrowserThread::UI)
-+        ->PostTask(FROM_HERE,
-+                   base::BindOnce(&MigrateUserToEnhancedSecurityBundleIfNeeded,
-+                                  profile->GetWeakPtr()));
-+
 +    // If the user was migrated to the enhanced security bundle, show the toast.
-+    // This is separate from the above task in case the browser was killed after
-+    // the migration occurred.
 +    content::BrowserThread::GetTaskRunnerForThread(content::BrowserThread::UI)
 +        ->PostTask(FROM_HERE,
 +                   base::BindOnce(&TriggerSecuritySettingsBundleToastIfNeeded,
@@ -248,8 +226,8 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <memory>
- #include <utility>
-@@ -118,6 +119,10 @@ class SafeBrowsingNetworkContext::SharedURLLoaderFactory
+ #include <optional>
+@@ -96,6 +97,10 @@ class SafeBrowsingNetworkContext::SharedURLLoaderFactory
          network_context_params_factory_.Run();
  
      network_context_params->http_cache_enabled = false;
@@ -258,8 +236,8 @@
 +      return network_context_params;
 +    }
  
-     network_context_params->file_paths =
-         network::mojom::NetworkContextFilePaths::New();
+     if (user_data_dir_.has_value()) {
+       network_context_params->file_paths =
 --- a/components/safe_browsing/core/browser/db/hash_prefix_container.cc
 +++ b/components/safe_browsing/core/browser/db/hash_prefix_container.cc
 @@ -3,6 +3,7 @@
@@ -475,7 +453,7 @@
  
  #include <optional>
  #include <vector>
-@@ -464,6 +465,16 @@ base::expected<int64_t, SBStoreWriteResult> SBStore::WriteToDiskLoop(
+@@ -468,6 +469,16 @@ base::expected<int64_t, SBStoreWriteResult> SBStore::WriteToDiskLoop(
      base::FunctionRef<void()> set_file_metadata,
      base::FunctionRef<void(const base::FilePath&)> cleanup_on_error,
      base::FunctionRef<int64_t()> get_hash_files_size) {
@@ -492,7 +470,7 @@
    // Attempt writing to a temporary file first and at the end, swap the files.
    const base::FilePath new_filename = TemporaryFileForFilename(store_path);
  
-@@ -507,6 +518,9 @@ base::expected<int64_t, SBStoreWriteResult> SBStore::WriteToDiskLoop(
+@@ -511,6 +522,9 @@ base::expected<int64_t, SBStoreWriteResult> SBStore::WriteToDiskLoop(
  void SBStore::CleanupExtraFiles(
      const base::FilePath& store_path,
      const base::flat_set<base::FilePath>& paths_in_use) {

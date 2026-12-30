@@ -1,6 +1,6 @@
 --- a/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
 +++ b/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
-@@ -1714,6 +1714,12 @@ const char* ChromeBrowsingDataRemoverDelegate::GetHistogramSuffix(
+@@ -1692,6 +1692,12 @@ const char* ChromeBrowsingDataRemoverDelegate::GetHistogramSuffix(
  // LINT.ThenChange(//tools/metrics/histograms/metadata/history/histograms.xml:History.ClearBrowsingData.Duration.ChromeTask.Task)
  
  void ChromeBrowsingDataRemoverDelegate::OnStartRemoving() {
@@ -74,7 +74,7 @@
  
  #include <algorithm>
  #include <functional>
-@@ -3370,6 +3372,36 @@ HistoryBackend::UpdateFaviconMappingsAndFetch(
+@@ -3284,6 +3286,36 @@ HistoryBackend::UpdateFaviconMappingsAndFetch(
    return result.bitmap_results;
  }
  
@@ -113,7 +113,7 @@
      favicon_base::IconType icon_type) {
 --- a/components/history/core/browser/history_backend.h
 +++ b/components/history/core/browser/history_backend.h
-@@ -477,6 +477,7 @@ class HistoryBackend : public base::RefCountedThreadSafe<HistoryBackend>,
+@@ -472,6 +472,7 @@ class HistoryBackend : public base::RefCountedThreadSafe<HistoryBackend>,
  
    void DeleteFaviconMappings(const base::flat_set<GURL>& page_urls,
                               favicon_base::IconType icon_type);
@@ -352,7 +352,7 @@
    CleanUpStorage() => ();
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3680,6 +3680,7 @@ source_set("browser") {
+@@ -3678,6 +3678,7 @@ source_set("browser") {
      "dom_storage/alloy_embedded_local_storage.h",
    ]
    deps += [ "//brave/alloy/site_records:embedded_state" ]
@@ -370,7 +370,7 @@
  
  #include "base/functional/callback_helpers.h"
  #include "base/logging.h"
-@@ -81,6 +82,7 @@ void CdmStorageManager::Open(const std::string& file_name,
+@@ -74,6 +75,7 @@ void CdmStorageManager::Open(const std::string& file_name,
    db_.AsyncCall(&CdmStorageDatabase::EnsureOpen)
        .Then(base::BindOnce(&CdmStorageManager::DidOpenFile,
                             weak_factory_.GetWeakPtr(),
@@ -378,7 +378,7 @@
                             receivers_.current_context().storage_key,
                             receivers_.current_context().cdm_type, file_name,
                             std::move(callback)));
-@@ -151,6 +153,30 @@ void CdmStorageManager::DeleteFile(const blink::StorageKey& storage_key,
+@@ -144,6 +146,30 @@ void CdmStorageManager::DeleteFile(const blink::StorageKey& storage_key,
        .Then(std::move(callback));
  }
  
@@ -409,7 +409,7 @@
  void CdmStorageManager::DeleteData(
      const StoragePartition::StorageKeyMatcherFunction& storage_key_matcher,
      const blink::StorageKey& storage_key,
-@@ -175,14 +201,15 @@ void CdmStorageManager::OnFileReceiverDisconnect(
+@@ -168,14 +194,15 @@ void CdmStorageManager::OnFileReceiverDisconnect(
    CHECK_GT(count, 0u, base::NotFatalUntil::M160);
  }
  
@@ -450,7 +450,7 @@
                     OpenCallback callback,
 --- a/content/browser/media/media_devices_util.cc
 +++ b/content/browser/media/media_devices_util.cc
-@@ -179,8 +179,9 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
+@@ -185,8 +185,9 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
            *frame_host->GetBrowserContext())) {
      auto owner = GetAlloyEmbeddedStateForDocument(frame_host);
      using Backing = alloy::site_records::EmbeddedStateRegistry::Backing;
@@ -472,7 +472,7 @@
  #include "content/public/browser/media_service.h"
  #include "content/public/browser/render_frame_host.h"
  #include "content/public/browser/security_principal.h"
-@@ -184,6 +185,9 @@ class FrameInterfaceFactoryImpl : public media::mojom::FrameInterfaceFactory,
+@@ -185,6 +186,9 @@ class FrameInterfaceFactoryImpl : public media::mojom::FrameInterfaceFactory,
    void CreateCdmStorage(
        mojo::PendingReceiver<media::mojom::CdmStorage> receiver) override {
  #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
@@ -512,7 +512,7 @@
  
  #include <set>
  #include <utility>
-@@ -313,6 +314,54 @@ void PlatformNotificationContextImpl::CreateService(
+@@ -314,6 +315,54 @@ void PlatformNotificationContextImpl::CreateService(
        std::move(receiver)));
  }
  
@@ -580,7 +580,7 @@
        int64_t service_worker_registration_id,
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -1738,7 +1738,7 @@ int64_t NavigationRequest::unique_id_counter_ = 0;
+@@ -1722,7 +1722,7 @@ int64_t NavigationRequest::unique_id_counter_ = 0;
  scoped_refptr<AlloyNetworkGeneration>
  NavigationRequest::GetAlloyNetworkGeneration() {
    auto* current = frame_tree_node_->current_frame_host();
@@ -591,7 +591,7 @@
      // processing, not GetOriginToCommit() (which CHECKs that a response
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -15309,10 +15309,10 @@ void RenderFrameHostImpl::CreateCodeCacheHostWithKeys(
+@@ -15642,10 +15642,10 @@ void RenderFrameHostImpl::CreateCodeCacheHostWithKeys(
      return;
    const auto owner =
        pending_owner ? *pending_owner : GetAlloyEmbeddedStateForDocument(this);
@@ -606,7 +606,7 @@
      }
 --- a/net/dns/host_cache.cc
 +++ b/net/dns/host_cache.cc
-@@ -970,9 +970,17 @@ void HostCache::clear() {
+@@ -1207,9 +1207,17 @@ void HostCache::clear() {
  
  void HostCache::ClearForHosts(
      const base::RepeatingCallback<bool(const std::string&)>& host_filter) {
@@ -625,18 +625,18 @@
      clear();
      return;
    }
-@@ -982,7 +990,7 @@ void HostCache::ClearForHosts(
-   for (auto it = entries_.begin(); it != entries_.end();) {
-     auto next_it = std::next(it);
+@@ -1222,7 +1230,7 @@ void HostCache::ClearForHosts(
+     for (auto it = entries.begin(); it != entries.end();) {
+       auto next_it = std::next(it);
  
--    if (host_filter.Run(GetHostname(it->first.host))) {
-+    if (matcher.Run(it->first)) {
-       RecordErase(EraseReason::kEraseClear, now, it->first, it->second);
-       entries_.erase(it);
-       changed = true;
+-      if (host_filter.Run(GetHostname(it->first.host))) {
++      if (matcher.Run(it->first)) {
+         RecordErase(EraseReason::kEraseClear, now, it->first, it->second);
+         entries.erase(it);
+         CHECK_GT(size_, 0u);
 --- a/net/dns/host_cache.h
 +++ b/net/dns/host_cache.h
-@@ -448,6 +448,7 @@ class NET_EXPORT HostCache {
+@@ -545,6 +545,7 @@ class NET_EXPORT HostCache {
    // Clears hosts matching |host_filter| from the cache.
    void ClearForHosts(
        const base::RepeatingCallback<bool(const std::string&)>& host_filter);
@@ -688,7 +688,7 @@
  
  #include <algorithm>
  #include <optional>
-@@ -769,13 +771,14 @@ void HttpCache::ClearNoVarySearchCache(
+@@ -767,13 +769,14 @@ void HttpCache::ClearNoVarySearchCache(
      const base::flat_set<url::Origin>& origins,
      const base::flat_set<std::string>& domains,
      base::Time delete_begin,
@@ -705,7 +705,7 @@
  
    if (cleared) {
      // This will safely do nothing if we are not using on-disk storage.
-@@ -824,6 +827,34 @@ HttpCache::SetHttpNetworkTransactionFactoryForTesting(
+@@ -822,6 +825,34 @@ HttpCache::SetHttpNetworkTransactionFactoryForTesting(
  }
  
  // static
@@ -848,7 +848,7 @@
  void HttpServerProperties::Clear(base::OnceClosure callback) {
    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
    server_info_map_.Clear();
-@@ -1296,6 +1361,10 @@ void HttpServerProperties::OnPrefsLoaded(
+@@ -1299,6 +1364,10 @@ void HttpServerProperties::OnPrefsLoaded(
      queue_write_on_load_ = false;
      MaybeQueueWriteProperties();
    }
@@ -871,7 +871,7 @@
  
    // Returns true if `server`, in the context of `network_anonymization_key`,
    // has previously supported a network protocol which honors request
-@@ -682,6 +685,7 @@ class NET_EXPORT HttpServerProperties
+@@ -688,6 +691,7 @@ class NET_EXPORT HttpServerProperties
    // MaybeQueueWriteProperties() is invoked while still waiting on
    // initialization to complete.
    bool queue_write_on_load_ = false;
@@ -924,7 +924,7 @@
  
  #include <memory>
  #include <optional>
-@@ -247,6 +248,30 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
+@@ -253,6 +254,30 @@ class NetworkErrorLoggingServiceImpl : public NetworkErrorLoggingService {
                         base::Unretained(this), origin_filter));
    }
  
@@ -1038,7 +1038,7 @@
 +      it = document_endpoints_.erase(it);
 +    } else ++it;
 +  }
-+  std::vector<raw_ptr<const ReportingReport, VectorExperimental>> removed_reports;
++  std::vector<raw_ptr<const ReportingReport, DanglingUntriaged>> removed_reports;
 +  for (const auto& report : reports_)
 +    if (target->DependsOnTransport(report->network_anonymization_key, report->url) ||
 +        (report->reporting_source && sources.contains(*report->reporting_source)))
@@ -1135,7 +1135,7 @@
  
  #include <string>
  
-@@ -286,6 +287,14 @@ void SSLClientContext::SetClientCertificate(
+@@ -248,6 +249,14 @@ void SSLClientContext::SetClientCertificate(
    NotifySSLConfigForServersChanged({server});
  }
  
@@ -1160,7 +1160,7 @@
  #include "net/ssl/ssl_config_service.h"
  
  namespace net {
-@@ -224,6 +225,8 @@ class NET_EXPORT SSLClientContext : public SSLConfigService::Observer,
+@@ -179,6 +180,8 @@ class NET_EXPORT SSLClientContext : public SSLConfigService::Observer,
    // Note this method will synchronously call OnSSLConfigForServersChanged() on
    // observers.
    bool ClearClientCertificate(const HostPortPair& server);
@@ -1226,7 +1226,22 @@
        delete;
 --- a/services/network/http_cache_data_remover.cc
 +++ b/services/network/http_cache_data_remover.cc
-@@ -52,7 +52,8 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
+@@ -52,11 +52,12 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
+     mojom::ClearDataFilterPtr url_filter,
+     base::Time delete_begin,
+     base::Time delete_end,
+-    HttpCacheDataRemoverCallback done_callback) {
++    HttpCacheDataRemoverCallback done_callback,
++    std::string record_domain) {
+   return CreateAndStart(
+       url_request_context->http_transaction_factory()->GetCache(),
+       std::move(url_filter), delete_begin, delete_end,
+-      std::move(done_callback));
++      std::move(done_callback), std::move(record_domain));
+ }
+ 
+ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
+@@ -64,7 +65,8 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
      mojom::ClearDataFilterPtr url_filter,
      base::Time delete_begin,
      base::Time delete_end,
@@ -1236,15 +1251,15 @@
    // Store data from `url_filter` needed by ClearNoVarySearchCache() before we
    // move `url_filter` into HttpCacheDataRemover.
    base::flat_set<url::Origin> origins;
-@@ -73,6 +74,7 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
+@@ -85,6 +87,7 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
    std::unique_ptr<HttpCacheDataRemover> remover(
        new HttpCacheDataRemover(std::move(url_filter), delete_begin, delete_end,
                                 std::move(done_callback)));
 +  remover->record_domain_ = record_domain;
  
-   net::HttpCache* http_cache =
-       url_request_context->http_transaction_factory()->GetCache();
-@@ -96,7 +98,7 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
+   if (!http_cache) {
+     // Some contexts might not have a cache, in which case we are done.
+@@ -106,7 +109,7 @@ std::unique_ptr<HttpCacheDataRemover> HttpCacheDataRemover::CreateAndStart(
    // Clear the in-memory mapping of URLs using the No-Vary-Search response
    // header, and its persisted version on disk.
    http_cache->ClearNoVarySearchCache(url_filter_type, origins, domains,
@@ -1253,7 +1268,7 @@
  
    auto callback = base::BindOnce(&HttpCacheDataRemover::CacheRetrieved,
                                   remover->weak_factory_.GetWeakPtr());
-@@ -116,6 +118,7 @@ void HttpCacheDataRemover::CacheRetrieved(
+@@ -126,6 +129,7 @@ void HttpCacheDataRemover::CacheRetrieved(
    backend_ = result.second;
    // |backend_| can be null if it cannot be initialized.
    if (rv != net::OK || !backend_) {
@@ -1261,7 +1276,7 @@
      backend_ = nullptr;
      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
          FROM_HERE, base::BindOnce(&HttpCacheDataRemover::ClearHttpCacheDone,
-@@ -127,7 +130,11 @@ void HttpCacheDataRemover::CacheRetrieved(
+@@ -137,7 +141,11 @@ void HttpCacheDataRemover::CacheRetrieved(
      deletion_helper_ = ConditionalCacheDeletionHelper::CreateAndStart(
          backend_, url_matcher_, delete_begin_, delete_end_,
          base::BindOnce(&HttpCacheDataRemover::ClearHttpCacheDone,
@@ -1274,10 +1289,10 @@
      return;
    }
  
-@@ -149,6 +156,7 @@ void HttpCacheDataRemover::CacheRetrieved(
- }
- 
- void HttpCacheDataRemover::ClearHttpCacheDone(int rv) {
+@@ -164,6 +172,7 @@ void HttpCacheDataRemover::ClearHttpCacheDone(int rv) {
+   // owns the cache, so keeping a raw_ptr to the backend past this point
+   // risks it dangling.
+   backend_ = nullptr;
 +  success_ = rv == net::OK;
    std::move(done_callback_).Run(this);
  }
@@ -1293,7 +1308,7 @@
  
  #include "base/component_export.h"
  #include "base/functional/callback_forward.h"
-@@ -45,7 +47,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HttpCacheDataRemover {
+@@ -46,7 +48,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HttpCacheDataRemover {
        mojom::ClearDataFilterPtr url_filter,
        base::Time delete_begin,
        base::Time delete_end,
@@ -1303,9 +1318,19 @@
 +
 +  bool success() const { return success_; }
  
+   // As above, but operates directly on `http_cache` (which may be null, in
+   // which case the remover completes immediately). Used for caches that are
+@@ -57,7 +62,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HttpCacheDataRemover {
+       mojom::ClearDataFilterPtr url_filter,
+       base::Time delete_begin,
+       base::Time delete_end,
+-      HttpCacheDataRemoverCallback done_callback);
++      HttpCacheDataRemoverCallback done_callback,
++      std::string record_domain = {});
+ 
    HttpCacheDataRemover(const HttpCacheDataRemover&) = delete;
    HttpCacheDataRemover& operator=(const HttpCacheDataRemover&) = delete;
-@@ -62,6 +67,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HttpCacheDataRemover {
+@@ -74,6 +80,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HttpCacheDataRemover {
    void ClearHttpCacheDone(int rv);
  
    base::RepeatingCallback<bool(const GURL&)> url_matcher_;
@@ -1327,8 +1352,8 @@
  #include "base/alloy/storage_policy.h"
  
  #include <algorithm>
-@@ -1501,6 +1505,83 @@ void NetworkContext::ClearNetworkingHistoryBetween(
-   url_request_context_->http_server_properties()->Clear(barrier);
+@@ -1649,6 +1653,87 @@ void NetworkContext::ClearNetworkingHistoryBetween(
+   quic_hints_.Clear();
  }
  
 +void NetworkContext::RetireAlloyRecordData(const std::string& record_domain,
@@ -1368,6 +1393,10 @@
 +      }, base::Unretained(this), success, finished), record_domain));
 +  url_request_context_->transport_security_state()->RetireAlloyRecord(record_domain);
 +  url_request_context_->http_server_properties()->RetireAlloyRecord(record_domain, finished);
++  for (auto it = quic_hints_.begin(); it != quic_hints_.end();) {
++    if (target->DependsOnTransport(it->second, it->first.GetURL())) it = quic_hints_.Erase(it);
++    else ++it;
++  }
 +#if BUILDFLAG(ENABLE_REPORTING)
 +  auto report_result = base::BindRepeating(
 +      [](std::shared_ptr<bool> success, base::RepeatingClosure finished, bool ok) {
@@ -1413,7 +1442,7 @@
                                      mojom::ClearDataFilterPtr filter,
 --- a/services/network/network_context.h
 +++ b/services/network/network_context.h
-@@ -329,6 +329,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+@@ -345,6 +345,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
        base::Time end_time,
        mojom::ClearDataFilterPtr filter,
        ClearHttpCacheLogicallyCallback callback) override;
@@ -1424,7 +1453,7 @@
                              ComputeHttpCacheSizeCallback callback) override;
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -1230,6 +1230,10 @@ interface NetworkContext {
+@@ -1265,6 +1265,10 @@ interface NetworkContext {
                   mojo_base.mojom.Time end_time,
                   ClearDataFilter? filter) => ();
  
@@ -1437,7 +1466,7 @@
    // and will not be visible in the browser anymore. The physical background
 --- a/services/network/restricted_cookie_manager.h
 +++ b/services/network/restricted_cookie_manager.h
-@@ -27,6 +27,7 @@
+@@ -28,6 +28,7 @@
  #include "net/storage_access_api/status.h"
  #include "services/network/public/mojom/cookie_access_observer.mojom.h"
  #include "services/network/public/mojom/restricted_cookie_manager.mojom.h"
@@ -1445,7 +1474,7 @@
  #include "url/gurl.h"
  #include "url/origin.h"
  
-@@ -67,6 +68,10 @@ class CookieSettings;
+@@ -68,6 +69,10 @@ class CookieSettings;
  class COMPONENT_EXPORT(NETWORK_SERVICE) RestrictedCookieManager
      : public mojom::RestrictedCookieManager {
   public:
@@ -1458,7 +1487,7 @@
     public:
 --- a/services/network/test/test_network_context.h
 +++ b/services/network/test/test_network_context.h
-@@ -115,6 +115,10 @@ class TestNetworkContext : public mojom::NetworkContext {
+@@ -116,6 +116,10 @@ class TestNetworkContext : public mojom::NetworkContext {
        base::Time end_time,
        mojom::ClearDataFilterPtr filter,
        ClearHttpCacheLogicallyCallback callback) override {}

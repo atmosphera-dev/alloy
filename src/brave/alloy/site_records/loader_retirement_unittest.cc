@@ -384,7 +384,7 @@ TEST_F(LoaderRetirementTest, CachedPreflightGrantRetiresSelectively) {
   auto allowed = [&](const char* owner) {
     return cache.CheckIfRequestCanSkipPreflight(
         Origin(owner), url, Isolation(owner).network_isolation_key(),
-        network::mojom::CredentialsMode::kOmit, "PUT", headers, false,
+        network::mojom::CredentialsMode::kOmit, "PUT", headers,
         net::NetLogWithSource(), true);
   };
   ASSERT_TRUE(allowed("alpha.test"));

@@ -63,7 +63,7 @@ source_set("profile_filter_storage") {
 
 source_set("profile_filter_preferences") {
   sources = [ "profile_filter_preferences.cc", "profile_filter_preferences.h", "profile_filter_resources.cc", "profile_filter_resources.h", "profile_filter_subscriptions.cc" ]
-  public_deps = [ ":profile_filter_storage", "//components/prefs", "//brave/components/brave_shields/content/browser" ]
+  public_deps = [ ":profile_filter_storage", "//components/prefs", "//brave/components/brave_shields/core/browser" ]
   deps = [ ":pref_cache", "//crypto" ]
 }
 
@@ -701,6 +701,9 @@ test("alloy_record_indexeddb_unittests") {
     "//testing/gtest",
   ]
 
+  # Among Chromium's tests, as in content_unittests.
+  fuzztests = [ "IndexedDbLevelDbCodingFuzzTest.CompareHandlesAnyInput" ]
+
   # Every call of the program that names a file goes through the watch.
   ldflags = []
   foreach(call, [ "open", "open64", "openat", "openat64", "creat", "creat64", "fopen",
@@ -804,6 +807,7 @@ test("alloy_native_grants_unittests") {
     "//brave/browser/misc_metrics",
     "//brave/components/misc_metrics",
     "//brave/components/brave_shields/content/browser",
+    "//brave/components/brave_shields/core/browser",
     "//brave/components/brave_shields/core/common",
     "//brave/test:test_support",
     "//chrome/browser/ui/webui/settings",
@@ -861,6 +865,7 @@ test("alloy_native_grants_unittests") {
     "//components/visitedlink/browser",
     "//components/language/core/browser",
     "//components/translate/core/browser",
+    "//components/password_manager/core/browser/features:password_features",
     "//components/universal_optout:features",
     "//components/favicon/content",
     "//components/persistent_cache",

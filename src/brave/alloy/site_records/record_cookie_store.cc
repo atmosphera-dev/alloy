@@ -691,8 +691,8 @@ mojo::PendingRemote<network::mojom::AlloyCookieStore> RecordCookieStore::Bind() 
   return remote;
 }
 
-void RecordCookieStore::LeaveOut(const std::string& domain) {
-  jar_.AsyncCall(&Jar::LeaveOut).WithArgs(domain);
+void RecordCookieStore::LeaveOut(const std::string& domain, base::OnceClosure done) {
+  jar_.AsyncCall(&Jar::LeaveOut).WithArgs(domain).Then(std::move(done));
 }
 void RecordCookieStore::Readmit(const std::string& domain) {
   jar_.AsyncCall(&Jar::Readmit).WithArgs(domain);

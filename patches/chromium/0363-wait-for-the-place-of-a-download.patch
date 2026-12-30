@@ -1,5 +1,5 @@
 diff --git a/components/download/internal/common/download_file_impl.cc b/components/download/internal/common/download_file_impl.cc
-index feac445..dffef62 100644
+index b42ca7c..3315657 100644
 --- a/components/download/internal/common/download_file_impl.cc
 +++ b/components/download/internal/common/download_file_impl.cc
 @@ -23,6 +23,7 @@
@@ -124,10 +124,10 @@ index feac445..dffef62 100644
  
    base::TimeTicks start(base::TimeTicks::Now());
 diff --git a/components/download/internal/common/download_file_unittest.cc b/components/download/internal/common/download_file_unittest.cc
-index 429f4e3..7a36c56 100644
+index d62add9..9aa6719 100644
 --- a/components/download/internal/common/download_file_unittest.cc
 +++ b/components/download/internal/common/download_file_unittest.cc
-@@ -322,6 +322,39 @@ class DownloadFileTest : public testing::Test {
+@@ -325,6 +325,39 @@ class DownloadFileTest : public testing::Test {
      return result == DOWNLOAD_INTERRUPT_REASON_NONE;
    }
  
@@ -167,7 +167,7 @@ index 429f4e3..7a36c56 100644
    void DestroyDownloadFile(int offset, bool compare_disk_data = true) {
      EXPECT_FALSE(download_file_->InProgress());
  
-@@ -591,6 +624,82 @@ class DownloadFileTest : public testing::Test {
+@@ -592,6 +625,82 @@ class DownloadFileTest : public testing::Test {
    base::test::TaskEnvironment task_environment_;
  };
  
@@ -185,7 +185,7 @@ index 429f4e3..7a36c56 100644
 +      .WillOnce(Invoke(this, &DownloadFileTest::RegisterCallback))
 +      .RetiresOnSaturation();
 +  const char* chunks[] = {kTestData1, kTestData2};
-+  AppendDataToFile(chunks, 2);
++  AppendDataToFile(chunks);
 +  FinishStream(DOWNLOAD_INTERRUPT_REASON_NONE, false, std::string());
 +  EXPECT_CALL(*observer_, MockDestinationCompleted(expected_data_.size(), _));
 +  base::RunLoop().RunUntilIdle();
@@ -251,13 +251,13 @@ index 429f4e3..7a36c56 100644
  // considerable amount of functional overlap. In order to re-use test logic, we
  // are going to introduce this value parameterized test fixture. It will take a
 diff --git a/components/download/internal/common/in_progress_download_manager.cc b/components/download/internal/common/in_progress_download_manager.cc
-index 736ccb5..df6b763 100644
+index 5584e05..032cb28 100644
 --- a/components/download/internal/common/in_progress_download_manager.cc
 +++ b/components/download/internal/common/in_progress_download_manager.cc
-@@ -595,6 +595,7 @@ void InProgressDownloadManager::StartDownloadWithItem(
-   std::unique_ptr<DownloadFile> download_file;
-   if (info->result == DOWNLOAD_INTERRUPT_REASON_NONE) {
-     DCHECK(stream);
+@@ -594,6 +594,7 @@ void InProgressDownloadManager::StartDownloadWithItem(
+                                            ? info->last_modified
+                                            : download->GetLastModifiedTime();
+     }
 +    info->save_info->wait_for_place = !info->save_info->HasPlace();
      download_file.reset(file_factory_->CreateFile(
          std::move(info->save_info), default_download_directory,
@@ -408,7 +408,7 @@ index 8eb4d17..1ad4834 100644
 +
  }  // namespace download
 diff --git a/components/download/public/common/download_save_info.h b/components/download/public/common/download_save_info.h
-index a7bb3b3..4cf492f 100644
+index 4bb2064..4409324 100644
 --- a/components/download/public/common/download_save_info.h
 +++ b/components/download/public/common/download_save_info.h
 @@ -56,6 +56,9 @@ struct COMPONENTS_DOWNLOAD_EXPORT DownloadSaveInfo {

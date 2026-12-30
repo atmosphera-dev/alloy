@@ -428,8 +428,9 @@ void BindAlloyWorkerFileSystemAccess(
   const auto key = context.GetBucketStorageKey();
   auto binding = WithAlloyBucketFileSystem(
       partition, context,
-      FileSystemAccessEntryFactory::BindingContext(key, key.origin().GetURL(),
-                                                   process.GetDeprecatedID()));
+      FileSystemAccessEntryFactory::BindingContext(
+          key, key.origin().GetURL(), process.GetDeprecatedID(),
+          key.IsThirdPartyContext()));
   partition.GetFileSystemAccessManager()->BindReceiver(binding,
                                                        std::move(receiver));
 }
@@ -447,7 +448,7 @@ void GetAlloyWorkerBucketDirectory(
       partition, context,
       FileSystemAccessEntryFactory::BindingContext(
           bucket.storage_key, bucket.storage_key.origin().GetURL(),
-          process.GetDeprecatedID()));
+          process.GetDeprecatedID(), bucket.storage_key.IsThirdPartyContext()));
   partition.GetFileSystemAccessManager()->GetSandboxedFileSystem(
       binding, bucket, path, std::move(callback));
 }

@@ -7,32 +7,19 @@
 +#include <string_view>
  #include <variant>
  
- #include "base/feature_list.h"
-@@ -27,6 +28,7 @@
- #include "content/browser/service_worker/service_worker_main_resource_handle.h"
- #include "content/browser/storage_partition_impl.h"
- #include "content/browser/url_loader_factory_params_helper.h"
-+#include "content/browser/web_contents/web_contents_impl.h"
- #include "content/browser/worker_host/dedicated_worker_host.h"
- #include "content/browser/worker_host/network_restrictions_worker_throttle.h"
- #include "content/browser/worker_host/worker_script_loader.h"
-@@ -45,9 +47,11 @@
- #include "content/public/common/content_features.h"
- #include "content/public/common/referrer.h"
- #include "content/public/common/url_constants.h"
-+#include "content/public/common/url_utils.h"
+ #include "base/auto_reset.h"
+@@ -53,6 +54,7 @@
  #include "ipc/constants.mojom.h"
  #include "mojo/public/cpp/bindings/pending_remote.h"
  #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 +#include "net/base/alloy_traffic_class.h"
  #include "net/base/isolation_info.h"
+ #include "net/base/net_errors.h"
  #include "net/http/http_request_headers.h"
- #include "net/storage_access_api/status.h"
-@@ -102,6 +106,39 @@
-         }
+@@ -109,6 +111,39 @@ const net::NetworkTrafficAnnotationTag kWorkerScriptLoadTrafficAnnotation =
        }
  )");
-+
+ 
 +// Capture authority from the real creator/ancestor document chain, never the
 +// requested script URL. Factories below keep these params browser-only/trusted.
 +int AlloyWorkerOwner(RenderFrameHostImpl& ancestor,
@@ -65,10 +52,11 @@
 +  }
 +  return net::AlloyAnnotationHash("blink_resource_loader");
 +}
- 
++
  // TODO(nhiroki): Align this function with AddAdditionalRequestHeaders() in
  // navigation_request.cc, FrameFetchContext, and WorkerFetchContext.
-@@ -348,6 +385,8 @@
+ void AddAdditionalRequestHeaders(network::ResourceRequest* resource_request,
+@@ -371,6 +406,8 @@ void WorkerScriptFetcher::CreateAndStart(
    resource_request->credentials_mode = credentials_mode;
    // To be used for the first party context check.
    resource_request->trusted_params = network::ResourceRequest::TrustedParams();
@@ -79,7 +67,7 @@
    resource_request->storage_access_api_status = storage_access_api_status;
 --- a/services/network/cors/cors_url_loader_factory.cc
 +++ b/services/network/cors/cors_url_loader_factory.cc
-@@ -382,11 +382,14 @@
+@@ -390,11 +390,14 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()
@@ -99,7 +87,7 @@
             .allowed) {
      URLLoaderCompletionStatus status(net::ERR_NETWORK_ACCESS_DENIED);
      mojo::Remote<mojom::URLLoaderClient>(std::move(client))->OnComplete(status);
-@@ -405,11 +408,14 @@
+@@ -413,11 +416,14 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()
@@ -121,7 +109,7 @@
      mojo::Remote<mojom::URLLoaderClient>(std::move(client))->OnComplete(status);
 --- a/services/network/public/cpp/resource_request.cc
 +++ b/services/network/public/cpp/resource_request.cc
-@@ -198,6 +198,7 @@
+@@ -198,6 +198,7 @@ ResourceRequest::TrustedParams& ResourceRequest::TrustedParams::operator=(
      const TrustedParams& other) {
    TRACE_EVENT("loading", "ResourceRequest::TrustedParams.copy");
    alloy_download_owner = other.alloy_download_owner;
@@ -129,7 +117,7 @@
    isolation_info = other.isolation_info;
    disable_secure_dns = other.disable_secure_dns;
    has_user_activation = other.has_user_activation;
-@@ -242,7 +243,8 @@
+@@ -242,7 +243,8 @@ ResourceRequest::TrustedParams& ResourceRequest::TrustedParams::operator=(
  
  bool ResourceRequest::TrustedParams::EqualsForTesting(
      const TrustedParams& other) const {
@@ -149,7 +137,7 @@
  #include "net/base/isolation_info.h"
  #include "net/base/request_priority.h"
  #include "net/cookies/site_for_cookies.h"
-@@ -114,6 +115,15 @@
+@@ -114,6 +115,15 @@ struct COMPONENT_EXPORT(NETWORK_CPP_BASE) ResourceRequest {
      // Browser-supplied owner of a resumed/parallel download, not an allow.
      // Accepted only with continuation labels; renderer factories reject it.
      int alloy_download_owner = 0;
@@ -167,7 +155,7 @@
      bool has_user_activation = false;
 --- a/services/network/public/cpp/url_request_mojom_traits.cc
 +++ b/services/network/public/cpp/url_request_mojom_traits.cc
-@@ -63,6 +63,7 @@
+@@ -65,6 +65,7 @@ bool StructTraits<network::mojom::TrustedUrlRequestParamsDataView,
      return false;
    }
    out->alloy_download_owner = data.alloy_download_owner();
@@ -177,7 +165,7 @@
    out->allow_cookies_from_browser = data.allow_cookies_from_browser();
 --- a/services/network/public/cpp/url_request_mojom_traits.h
 +++ b/services/network/public/cpp/url_request_mojom_traits.h
-@@ -88,6 +88,10 @@
+@@ -87,6 +87,10 @@ template <>
  struct COMPONENT_EXPORT(NETWORK_CPP_BASE)
      StructTraits<network::mojom::TrustedUrlRequestParamsDataView,
                   network::ResourceRequest::TrustedParams> {
@@ -190,7 +178,7 @@
      return trusted_params.alloy_download_owner;
 --- a/services/network/public/mojom/url_request.mojom
 +++ b/services/network/public/mojom/url_request.mojom
-@@ -78,6 +78,8 @@
+@@ -79,6 +79,8 @@ struct EnabledClientHints {
  struct TrustedUrlRequestParams {
    // Original browser-owned download annotation; not supplied by renderers.
    int32 alloy_download_owner = 0;
@@ -201,7 +189,7 @@
    // NetworkIsolationKey used by the network request.
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
-@@ -467,9 +467,13 @@
+@@ -478,9 +478,13 @@ URLLoader::URLLoader(
        factory_params_->target_network.value_or(
            net::handles::kInvalidNetworkHandle),
        /*is_for_websockets=*/false, request.net_log_create_info,
@@ -219,7 +207,7 @@
    // If the request is to a URL that we can determine is an LNA request from
 --- a/services/network/url_loader_factory.cc
 +++ b/services/network/url_loader_factory.cc
-@@ -206,11 +206,15 @@
+@@ -209,11 +209,15 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      base::WeakPtr<mojom::URLLoaderClient> sync_client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()

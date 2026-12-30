@@ -71,6 +71,7 @@ class FakeAgent final : public content::DevToolsAgentHost {
   std::string GetParentFrameId() override { return {}; }
   content::WebContents* GetWebContents() override { return nullptr; }
   content::BrowserContext* GetBrowserContext() override { return nullptr; }
+  content::StoragePartition* GetStoragePartition() override { return nullptr; }
   void DisconnectWebContents() override {}
   void ConnectWebContents(content::WebContents*) override {}
   std::string GetType() override { return {}; }

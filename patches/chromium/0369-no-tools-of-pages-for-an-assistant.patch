@@ -1,0 +1,33 @@
+diff --git a/content/child/runtime_features.cc b/content/child/runtime_features.cc
+--- a/content/child/runtime_features.cc
++++ b/content/child/runtime_features.cc
+@@ -122,6 +122,21 @@ void SetRuntimeFeatureFromChromiumFeature(const base::Feature& chromium_feature,
+   }
+ }
+ 
++// Pages can offer tools to an assistant in the browser. Brave turns that on for
++// its own (brave/base/compile_overridden_features.inc), and Alloy has none. So
++// only a page of Chromium's trial has it, or an app that asks for it.
++void LeaveOutToolsForAnAssistant() {
++  const auto* features = base::FeatureList::GetInstance();
++  if (features->IsFeatureOverriddenFromCommandLine("WebMCP")) {
++    return;
++  }
++  for (const char* name : {"WebMCP", "DeclarativeWebMCP"}) {
++    if (!features->IsFeatureOverriddenFromCommandLine(name)) {
++      WebRuntimeFeatures::EnableFeatureFromString(name, false);
++    }
++  }
++}
++
+ // Sets blink runtime features that are either directly
+ // controlled by Chromium base::Feature or are overridden
+ // by base::Feature states.
+@@ -307,6 +322,7 @@ void SetRuntimeFeaturesFromChromiumFeatures() {
+   }
+ 
+   WebRuntimeFeatures::UpdateStatusFromBaseFeatures();
++  LeaveOutToolsForAnAssistant();
+ }
+ 
+ // Helper class that describes the desired enable/disable action

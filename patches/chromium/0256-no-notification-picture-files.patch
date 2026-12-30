@@ -24,7 +24,7 @@ diff --git a/chrome/browser/notifications/notification_platform_bridge.cc b/chro
 diff --git a/chrome/browser/notifications/notification_platform_bridge.h b/chrome/browser/notifications/notification_platform_bridge.h
 --- a/chrome/browser/notifications/notification_platform_bridge.h
 +++ b/chrome/browser/notifications/notification_platform_bridge.h
-@@ -38,6 +38,10 @@ class NotificationPlatformBridge {
+@@ -39,6 +39,10 @@ class NotificationPlatformBridge {
    // Returns a unique string identifier for |profile|.
    static std::string GetProfileId(Profile* profile);
  
@@ -38,18 +38,20 @@ diff --git a/chrome/browser/notifications/notification_platform_bridge.h b/chrom
 diff --git a/chrome/browser/notifications/notification_platform_bridge_linux.cc b/chrome/browser/notifications/notification_platform_bridge_linux.cc
 --- a/chrome/browser/notifications/notification_platform_bridge_linux.cc
 +++ b/chrome/browser/notifications/notification_platform_bridge_linux.cc
-@@ -465,6 +465,14 @@ class NotificationPlatformBridgeLinuxImpl : public NotificationPlatformBridge {
+@@ -530,6 +530,16 @@ class NotificationPlatformBridgeLinuxImpl : public NotificationPlatformBridge {
        notifications_.emplace(data, base::WrapUnique(data));
      }
  
 +    if (!NotificationPlatformBridge::MayWriteFiles(*profile)) {
 +      // The desktop takes pictures as files, so this notification has none.
 +      OnFilesWrittenForDisplay(notification_type, profile_id, is_incognito,
-+                               std::move(copy_notification), data->dbus_id,
++                               std::move(copy_notification),
++                               /*web_app_name=*/std::string(),
++                               /*per_profile_desktop_entry=*/std::string(),
 +                               NotificationResources());
 +      return;
 +    }
 +
      // Prepare resource files.
-     gfx::Image icon(copy_notification->icon().Rasterize(nullptr));
-     gfx::Image notification_icon = using_portal_
+     // Vector icons (e.g. from ui::ImageModel::FromVectorIcon()) need a
+     // ColorProvider to resolve their color ids.

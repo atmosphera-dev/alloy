@@ -8,6 +8,7 @@
 #include "base/run_loop.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
+#include "base/test/test_future.h"
 #include "media/capture/video/alloy_camera_endpoint.h"
 #include "media/capture/video/mock_video_frame_receiver.h"
 #include "media/capture/video/video_capture_device_info.h"
@@ -40,8 +41,11 @@ class AlloyCameraEndpointEndingTest : public ::testing::Test {
     mojo::PendingRemote<mojom::Producer> producer;
     producer_ = std::make_unique<MockProducer>(
         producer.InitWithNewPipeAndPassReceiver());
+    base::test::TestFuture<DeviceFactory::AddVirtualDeviceResult> added;
     factory_.AddSharedMemoryVirtualDevice(
-        info, std::move(producer), virtual_device_.BindNewPipeAndPassReceiver());
+        info, std::move(producer), virtual_device_.BindNewPipeAndPassReceiver(),
+        added.GetCallback());
+    ASSERT_EQ(added.Get(), DeviceFactory::AddVirtualDeviceResult::kSuccess);
 
     Device* device = nullptr;
     base::RunLoop created;

@@ -1,6 +1,6 @@
 --- a/components/content_settings/core/browser/content_settings_pref_provider.cc
 +++ b/components/content_settings/core/browser/content_settings_pref_provider.cc
-@@ -209,6 +209,24 @@ PrefProvider::PrefProvider(PrefService* prefs,
+@@ -219,6 +219,24 @@ PrefProvider::PrefProvider(PrefService* prefs,
    });
  }
  
@@ -25,7 +25,7 @@
  PrefProvider::~PrefProvider() {
    DCHECK(!prefs_);
  }
-@@ -244,7 +262,10 @@ bool PrefProvider::SetWebsiteSetting(
+@@ -254,7 +272,10 @@ bool PrefProvider::SetWebsiteSetting(
    DCHECK(CalledOnValidThread());
    DCHECK(prefs_);
  
@@ -59,8 +59,8 @@
  
 --- a/components/content_settings/core/browser/host_content_settings_map.cc
 +++ b/components/content_settings/core/browser/host_content_settings_map.cc
-@@ -333,6 +333,11 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
-   DeleteStorageAccessRwsGrants();
+@@ -325,6 +325,11 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+   }
  }
  
 +void HostContentSettingsMap::EnableDocumentPermissionState() {
@@ -83,7 +83,7 @@
    // |RegisterProvider|, not in addition.
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -75,6 +75,7 @@
+@@ -74,6 +74,7 @@
  #include "content/browser/about_url_loader_factory.h"
  #include "content/browser/accessibility/render_accessibility_host.h"
  #include "content/browser/alloy_network_generation.h"
@@ -91,7 +91,7 @@
  #include "content/browser/back_forward_cache/back_forward_cache_disable.h"
  #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
  #include "content/browser/bad_message.h"
-@@ -16954,6 +16955,11 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
+@@ -17319,6 +17320,11 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
          navigation_request->devtools_navigation_token());
      document_associated_data_->SetNetworkRestrictionsId(
          navigation_request->network_restrictions_id());

@@ -1,6 +1,6 @@
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -3621,6 +3621,7 @@
+@@ -3689,6 +3689,7 @@ StoragePartitionImpl::BuildNetworkContextParams(
    // A temporary scope cannot acquire a disk path even if an embedder supplied
    // one while configuring its ordinary disk BrowserContext. Do this before
    // creating any Network Service state, including on crash recreation.
@@ -10,7 +10,7 @@
      context_params->persist_session_cookies = false;
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -744,6 +744,10 @@
+@@ -816,6 +816,10 @@ NetworkContext::NetworkContext(
        prefetch_cache_(prefetch_enabled_ ? std::make_unique<PrefetchCache>()
                                          : nullptr),
        variations_headers_(std::move(params_->initial_variations_headers)) {
@@ -21,20 +21,20 @@
    if (params_->alloy_stateless) {
      params_->file_paths.reset();
      params_->http_cache_enabled = false;
-@@ -842,6 +846,10 @@
-       std::move(on_url_request_context_builder_configured),
-       params_->bound_network);
+@@ -919,6 +923,10 @@ NetworkContext::NetworkContext(
+       session_cleanup_cookie_store,
+       std::move(on_url_request_context_builder_configured));
    url_request_context_ = url_request_context_owner_.url_request_context.get();
 +  if (params_->alloy_scoped_memory) {
 +    url_request_context_->transport_security_state()
 +        ->SetAlloyScopedMemoryOnly();
 +  }
+   url_request_context_->set_tor_mode(
+       ToURLRequestContextTorMode(params_->tor_mode));
  
-   cookie_manager_ = std::make_unique<CookieManager>(
-       url_request_context_, std::move(session_cleanup_cookie_store),
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -354,6 +354,9 @@
+@@ -367,6 +367,9 @@ struct AlloyParentalPolicy {
  struct NetworkContextParams {
    // Engine-owned stateless storage admission. Never selected by a renderer.
    bool alloy_stateless = false;

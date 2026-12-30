@@ -1,6 +1,6 @@
 --- a/chrome/browser/chrome_browser_main.cc
 +++ b/chrome/browser/chrome_browser_main.cc
-@@ -641,4 +641,7 @@ bool ShouldInstallSodaDuringPostProfileInit(
+@@ -646,4 +646,7 @@ bool ShouldInstallSodaDuringPostProfileInit(
      const base::CommandLine& command_line,
      const Profile* const profile) {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -16,7 +16,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <algorithm>
-@@ -159,4 +160,7 @@ bool DowngradeManager::PrepareUserDataDirectoryForCurrentVersion(
+@@ -158,4 +159,7 @@ bool DowngradeManager::PrepareUserDataDirectoryForCurrentVersion(
      const base::FilePath& user_data_dir,
      DowngradeManagerDelegate* delegate) {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -24,7 +24,7 @@
 +  }
    CHECK_EQ(type_, Type::kNone, base::NotFatalUntil::M161);
    CHECK(!user_data_dir.empty(), base::NotFatalUntil::M161);
-@@ -230,4 +234,7 @@ bool DowngradeManager::PrepareUserDataDirectoryForCurrentVersion(
+@@ -232,4 +236,7 @@ bool DowngradeManager::PrepareUserDataDirectoryForCurrentVersion(
  
  void DowngradeManager::UpdateLastVersion(const base::FilePath& user_data_dir) {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -32,15 +32,15 @@
 +  }
    CHECK(!user_data_dir.empty(), base::NotFatalUntil::M161);
    CHECK_NE(type_, Type::kAdministrativeWipe, base::NotFatalUntil::M161);
-@@ -239,4 +246,7 @@ void DowngradeManager::DeleteMovedUserDataSoon(
+@@ -241,4 +248,7 @@ void DowngradeManager::DeleteMovedUserDataSoon(
      const base::FilePath& user_data_dir,
      DowngradeManagerDelegate* delegate) {
 +  if (base::alloy::IsNoDiskProcess()) {
 +    return;
 +  }
    CHECK(!user_data_dir.empty(), base::NotFatalUntil::M161);
-   // IWYU note: base/location.h and base/task/task_traits.h are guaranteed to be
-@@ -253,4 +263,7 @@ void DowngradeManager::DeleteMovedUserDataSoon(
+   base::ThreadPool::PostTask(FROM_HERE,
+@@ -251,4 +261,7 @@ void DowngradeManager::DeleteMovedUserDataSoon(
  void DowngradeManager::ProcessDowngrade(const base::FilePath& user_data_dir,
                                          DowngradeManagerDelegate* delegate) {
 +  if (base::alloy::IsNoDiskProcess()) {

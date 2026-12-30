@@ -62,7 +62,7 @@
  #if !BUILDFLAG(IS_ANDROID)
 --- a/browser/brave_browser_main_parts.cc
 +++ b/browser/brave_browser_main_parts.cc
-@@ -58,7 +58,6 @@
+@@ -57,7 +57,6 @@
  #endif
  
  #if !BUILDFLAG(IS_ANDROID)
@@ -70,7 +70,7 @@
  #include "brave/browser/infobars/brave_sync_account_deleted_infobar_delegate.h"
  #include "brave/browser/infobars/sync_cannot_run_infobar_delegate.h"
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
-@@ -157,8 +156,6 @@ void ChromeBrowserMainParts::PostBrowserStart() {
+@@ -156,8 +155,6 @@ void ChromeBrowserMainParts::PostBrowserStart() {
        infobars::ContentInfoBarManager* infobar_manager =
            infobars::ContentInfoBarManager::FromWebContents(active_web_contents);
        if (infobar_manager) {
@@ -97,9 +97,9 @@
 -class P3AService;
 -}  // namespace p3a
  
- namespace tor {
- class BraveTorClientUpdater;
-@@ -110,8 +106,6 @@ class BraveBrowserProcess {
+ namespace sponsored_content {
+ class SponsoredContentService;
+@@ -114,8 +110,6 @@ class BraveBrowserProcess {
    virtual tor::BraveTorPluggableTransportUpdater*
    tor_pluggable_transport_updater() = 0;
  #endif
@@ -133,10 +133,10 @@
 -#include "brave/components/p3a/histograms_braveizer.h"
 -#include "brave/components/p3a/p3a_config.h"
 -#include "brave/components/p3a/p3a_service.h"
+ #include "brave/components/sponsored_content/sponsored_content_service.h"
  #include "brave/components/webcompat/content/browser/webcompat_exceptions_service.h"
  #include "brave/components/webcompat/core/common/features.h"
- #include "brave/services/network/public/cpp/system_request_handler.h"
-@@ -113,7 +108,6 @@
+@@ -114,7 +109,6 @@
  #endif
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -144,7 +144,7 @@
  #endif
  
  #if BUILDFLAG(IS_WIN)
-@@ -149,12 +143,6 @@ void InitSystemRequestHandlerCallback() {
+@@ -150,12 +144,6 @@ void InitSystemRequestHandlerCallback() {
  using content::BrowserThread;
  
  BraveBrowserProcessImpl::~BraveBrowserProcessImpl() {
@@ -157,7 +157,7 @@
    profile_manager_.reset();
  }
  
-@@ -163,12 +151,6 @@ BraveBrowserProcessImpl::BraveBrowserProcessImpl(StartupData* startup_data)
+@@ -164,12 +152,6 @@ BraveBrowserProcessImpl::BraveBrowserProcessImpl(StartupData* startup_data)
    g_browser_process = this;
    g_brave_browser_process = this;
  
@@ -170,7 +170,7 @@
    // early initialize misc metrics
    process_misc_metrics();
  }
-@@ -197,8 +179,6 @@ void BraveBrowserProcessImpl::Init() {
+@@ -198,8 +180,6 @@ void BraveBrowserProcessImpl::Init() {
  #endif
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -179,11 +179,15 @@
  #endif
  
    InitSystemRequestHandlerCallback();
-@@ -249,16 +229,11 @@ void BraveBrowserProcessImpl::StartTearDown() {
+@@ -250,7 +230,6 @@ void BraveBrowserProcessImpl::StartTearDown() {
  #if BUILDFLAG(ENABLE_BRAVE_STATS_UPDATER)
    brave_stats_updater_.reset();
  #endif
 -  brave_referrals_service_.reset();
+   if (sponsored_content_service_) {
+     // Must run before `BrowserProcessImpl::StartTearDown()` below resets
+     // `metrics_services_manager_`, which owns `VariationsService`, so the
+@@ -260,12 +239,8 @@ void BraveBrowserProcessImpl::StartTearDown() {
    if (ntp_background_images_service_) {
      ntp_background_images_service_->StartTearDown();
    }
@@ -198,7 +202,7 @@
  #if BUILDFLAG(ENABLE_BRAVE_AI_CHAT_AGENT_PROFILE)
    ai_chat_agent_profile_manager_.reset();
  #endif
-@@ -312,8 +287,6 @@ ProfileManager* BraveBrowserProcessImpl::profile_manager() {
+@@ -319,8 +294,6 @@ ProfileManager* BraveBrowserProcessImpl::profile_manager() {
  void BraveBrowserProcessImpl::StartBraveServices() {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
  
@@ -207,7 +211,7 @@
  
  #if BUILDFLAG(ENABLE_BRAVE_ADS)
    resource_component();
-@@ -478,30 +451,9 @@ void BraveBrowserProcessImpl::OnTorEnabledChanged() {
+@@ -496,30 +469,9 @@ void BraveBrowserProcessImpl::OnTorEnabledChanged() {
  }
  #endif
  
@@ -240,7 +244,7 @@
  
  #if BUILDFLAG(ENABLE_BRAVE_STATS_UPDATER)
  brave_stats::BraveStatsUpdater* BraveBrowserProcessImpl::brave_stats_updater() {
-@@ -574,10 +526,7 @@ BraveBrowserProcessImpl::process_misc_metrics() {
+@@ -592,10 +544,7 @@ BraveBrowserProcessImpl::process_misc_metrics() {
    if (!process_misc_metrics_) {
      process_misc_metrics_ =
          std::make_unique<misc_metrics::ProcessMiscMetrics>(local_state());
@@ -273,7 +277,7 @@
  
  namespace tor {
  class BraveTorClientUpdater;
-@@ -91,7 +86,6 @@ class AIChatAgentProfileManager;
+@@ -95,7 +90,6 @@ class AIChatAgentProfileManager;
  }  // namespace ai_chat
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -281,7 +285,7 @@
  #endif
  
  class BraveBrowserProcessImpl : public BraveBrowserProcess,
-@@ -127,8 +121,6 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
+@@ -131,8 +125,6 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
    tor::BraveTorPluggableTransportUpdater* tor_pluggable_transport_updater()
        override;
  #endif
@@ -290,7 +294,7 @@
  #if BUILDFLAG(ENABLE_BRAVE_STATS_UPDATER)
    brave_stats::BraveStatsUpdater* brave_stats_updater() override;
  #endif
-@@ -195,14 +187,11 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
+@@ -201,14 +193,11 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
  #if BUILDFLAG(ENABLE_BRAVE_STATS_UPDATER)
    std::unique_ptr<brave_stats::BraveStatsUpdater> brave_stats_updater_;
  #endif
@@ -302,10 +306,10 @@
  #endif
 -  scoped_refptr<p3a::P3AService> p3a_service_;
 -  scoped_refptr<p3a::HistogramsBraveizer> histogram_braveizer_;
-   std::unique_ptr<ntp_background_images::NTPBackgroundImagesService>
-       ntp_background_images_service_;
- 
-@@ -224,8 +213,6 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
+   // Declared before, so destroyed after, `ntp_background_images_service_`,
+   // which observes it and must not outlive it.
+   std::unique_ptr<sponsored_content::SponsoredContentService>
+@@ -234,8 +223,6 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
    std::unique_ptr<misc_metrics::ProcessMiscMetrics> process_misc_metrics_;
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -351,7 +355,7 @@
  
  #if BUILDFLAG(ENABLE_BRAVE_ADS)
    brave_ads::RegisterLocalStatePrefsForMigration(registry);
-@@ -185,7 +178,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+@@ -189,7 +182,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
    local_ai::prefs::RegisterLocalStatePrefs(registry);
  #endif
    ntp_background_images::RegisterLocalStatePrefs(registry);
@@ -359,7 +363,7 @@
    brave_l10n::RegisterLocalStatePrefsForMigration(registry);
  #if BUILDFLAG(IS_MAC)
    // Turn off super annoying 'Hold to quit'
-@@ -199,14 +191,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+@@ -203,14 +195,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
        metrics::prefs::kMetricsReportingEnabled,
        base::Value(GetDefaultPrefValueForMetricsReporting()));
  
@@ -374,7 +378,7 @@
  
    brave_shields::RegisterShieldsP3ALocalPrefs(registry);
  #if !BUILDFLAG(IS_ANDROID)
-@@ -255,7 +239,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
+@@ -259,7 +243,6 @@ void RegisterLocalStatePrefs(PrefRegistrySimple* registry) {
    skus::RegisterLocalStatePrefs(registry);
  
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
@@ -382,6 +386,34 @@
  #endif
  
    registry->RegisterStringPref(::prefs::kBraveVpnDnsConfig, std::string());
+--- a/browser/brave_referrals/BUILD.gn
++++ /dev/null
+@@ -1,25 +0,0 @@
+-# Copyright (c) 2026 The Brave Authors. All rights reserved.
+-# This Source Code Form is subject to the terms of the Mozilla Public
+-# License, v. 2.0. If a copy of the MPL was not distributed with this file,
+-# You can obtain one at https://mozilla.org/MPL/2.0/.
+-
+-assert(!is_ios)
+-
+-source_set("brave_referrals") {
+-  sources = [
+-    "referrals_service_delegate.cc",
+-    "referrals_service_delegate.h",
+-  ]
+-
+-  public_deps = [ "//brave/components/brave_referrals/browser" ]
+-
+-  deps = [
+-    "//base",
+-    "//chrome/browser/net",
+-    "//chrome/common",
+-  ]
+-
+-  if (!is_android) {
+-    deps += [ "//chrome/browser/first_run" ]
+-  }
+-}
 --- a/browser/brave_referrals/referrals_service_delegate.cc
 +++ /dev/null
 @@ -1,59 +0,0 @@
@@ -485,28 +517,9 @@
 -};
 -
 -#endif  // BRAVE_BROWSER_BRAVE_REFERRALS_REFERRALS_SERVICE_DELEGATE_H_
---- a/browser/brave_referrals/sources.gni
-+++ /dev/null
-@@ -1,16 +0,0 @@
--# Copyright (c) 2023 The Brave Authors. All rights reserved.
--# This Source Code Form is subject to the terms of the Mozilla Public
--# License, v. 2.0. If a copy of the MPL was not distributed with this file,
--# You can obtain one at https://mozilla.org/MPL/2.0/.
--
--assert(!is_ios)
--
--brave_browser_brave_referrals_sources = [
--  "//brave/browser/brave_referrals/referrals_service_delegate.cc",
--  "//brave/browser/brave_referrals/referrals_service_delegate.h",
--]
--brave_browser_brave_referrals_deps = [
--  "//base",
--  "//chrome/browser/net",
--  "//chrome/common",
--]
 --- a/browser/brave_stats/BUILD.gn
 +++ b/browser/brave_stats/BUILD.gn
-@@ -101,7 +101,7 @@ source_set("browser_tests") {
+@@ -104,7 +104,7 @@ source_set("browser_tests") {
    deps = [
      "//brave/browser:browser_process",
      "//brave/browser/brave_stats",
@@ -514,8 +527,8 @@
 +
      "//chrome/browser",
      "//chrome/test:test_support",
-   ]
-@@ -125,7 +125,7 @@ source_set("unit_tests") {
+     "//chrome/test/base:platform_browser_test",
+@@ -126,7 +126,7 @@ source_set("unit_tests") {
      "//brave/browser/brave_stats",
      "//brave/browser/serp_metrics",
      "//brave/browser/serp_metrics:test_support",
@@ -526,33 +539,63 @@
      "//brave/components/misc_metrics",
 --- a/browser/day_zero_browser_ui_expt/BUILD.gn
 +++ /dev/null
-@@ -1,23 +0,0 @@
+@@ -1,53 +0,0 @@
 -# Copyright (c) 2024 The Brave Authors. All rights reserved.
 -# This Source Code Form is subject to the terms of the Mozilla Public
 -# License, v. 2.0. If a copy of the MPL was not distributed with this file,
 -# You can obtain one at https://mozilla.org/MPL/2.0/.
 -
--assert(is_win)
+-assert(is_win || is_android)
 -
--source_set("unit_tests") {
--  testonly = true
+-source_set("day_zero_browser_ui_expt") {
+-  sources = [
+-    "day_zero_browser_ui_expt_manager.cc",
+-    "day_zero_browser_ui_expt_manager.h",
+-    "pref_names.h",
+-  ]
 -
--  sources = [ "day_zero_browser_ui_expt_unittest.cc" ]
+-  public_deps = [
+-    "//base",
+-    "//chrome/browser/profiles:profile_manager",
+-    "//components/prefs",
+-  ]
 -
 -  deps = [
--    "//base",
+-    "//brave/browser:brave_browser_features",
+-    "//brave/browser/brave_stats:first_run_util",
 -    "//brave/components/p3a",
--    "//chrome/test:test_support",
--    "//chrome/test/base:testing_browser_process",
--    "//components/prefs",
--    "//content/test:test_support",
--    "//testing/gmock",
--    "//testing/gtest",
+-    "//chrome/browser:browser_process",
+-    "//chrome/browser/profiles:profile",
 -  ]
+-
+-  if (is_android) {
+-    deps += [ "//brave/build/android:jni_headers" ]
+-  }
+-}
+-
+-if (is_win) {
+-  source_set("unit_tests") {
+-    testonly = true
+-
+-    sources = [ "day_zero_browser_ui_expt_unittest.cc" ]
+-
+-    deps = [
+-      ":day_zero_browser_ui_expt",
+-      "//base",
+-      "//brave/browser:brave_browser_features",
+-      "//brave/components/p3a",
+-      "//chrome/test:test_support",
+-      "//chrome/test/base:testing_browser_process",
+-      "//components/prefs",
+-      "//content/test:test_support",
+-      "//testing/gmock",
+-      "//testing/gtest",
+-    ]
+-  }
 -}
 --- a/browser/day_zero_browser_ui_expt/day_zero_browser_ui_expt_manager.cc
 +++ /dev/null
-@@ -1,173 +0,0 @@
+@@ -1,172 +0,0 @@
 -/* Copyright (c) 2024 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -568,7 +611,6 @@
 -#include "brave/browser/brave_browser_features.h"
 -#include "brave/browser/brave_stats/first_run_util.h"
 -#include "brave/browser/day_zero_browser_ui_expt/pref_names.h"
--#include "brave/components/constants/pref_names.h"
 -#include "brave/components/p3a/pref_names.h"
 -#include "chrome/browser/browser_process.h"
 -#include "chrome/browser/profiles/profile.h"
@@ -883,7 +925,7 @@
 -#endif  // BRAVE_BROWSER_DAY_ZERO_BROWSER_UI_EXPT_PREF_NAMES_H_
 --- a/browser/infobars/BUILD.gn
 +++ b/browser/infobars/BUILD.gn
-@@ -9,7 +9,6 @@ if (!is_android) {
+@@ -10,7 +10,6 @@ if (!is_android) {
    source_set("infobars") {
      sources = [
        "brave_confirm_infobar_creator.h",
@@ -891,7 +933,7 @@
        "brave_sync_account_deleted_infobar_delegate.h",
        "sync_cannot_run_infobar_delegate.h",
      ]
-@@ -31,7 +30,6 @@ if (!is_android) {
+@@ -41,7 +40,6 @@ if (!is_android) {
      visibility = [ "//brave/browser:core" ]
  
      sources = [
@@ -899,7 +941,7 @@
        "brave_sync_account_deleted_infobar_delegate.cc",
        "sync_cannot_run_infobar_delegate.cc",
      ]
-@@ -46,7 +44,7 @@ if (!is_android) {
+@@ -57,7 +55,7 @@ if (!is_android) {
        "//brave/components/brave_sync:features",
        "//brave/components/brave_sync:prefs",
        "//brave/components/constants",
@@ -910,7 +952,7 @@
        "//chrome/browser/profiles",
 --- a/browser/infobars/brave_confirm_p3a_infobar_delegate.cc
 +++ /dev/null
-@@ -1,110 +0,0 @@
+@@ -1,113 +0,0 @@
 -/* Copyright (c) 2019 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -921,10 +963,12 @@
 -#include <memory>
 -#include <utility>
 -
+-#include "base/memory/ptr_util.h"
 -#include "brave/components/constants/pref_names.h"
 -#include "brave/components/constants/url_constants.h"
 -#include "brave/components/p3a/pref_names.h"
 -#include "brave/grit/brave_generated_resources.h"
+-#include "chrome/browser/infobars/confirm_infobar_creation_allowlist.h"
 -#include "chrome/browser/infobars/confirm_infobar_creator.h"
 -#include "chrome/grit/branded_strings.h"
 -#include "components/infobars/content/content_infobar_manager.h"
@@ -949,8 +993,9 @@
 -    }
 -  }
 -
--  infobar_manager->AddInfoBar(
--      CreateConfirmInfoBar(std::unique_ptr<ConfirmInfoBarDelegate>(
+-  infobar_manager->AddInfoBar(CreateConfirmInfoBar(
+-      ConfirmInfoBarCreationAllowlist::GetPassKeyForMigration(),
+-      base::WrapUnique<ConfirmInfoBarDelegate>(
 -          new BraveConfirmP3AInfoBarDelegate(local_state))));
 -}
 -
@@ -1142,7 +1187,7 @@
  };
 --- a/browser/net/sources.gni
 +++ b/browser/net/sources.gni
-@@ -65,7 +65,7 @@ brave_browser_net_deps = [
+@@ -72,7 +72,7 @@ brave_browser_net_deps = [
    "//brave/common",
    "//brave/components/brave_ads/buildflags",
    "//brave/components/brave_component_updater/browser",
@@ -1187,17 +1232,6 @@
      "//brave/components/brave_stats/browser",
      "//brave/components/ntp_background_images/browser",
      "//chrome/browser/profiles:profile",
---- a/browser/ntp_background_images/sources.gni
-+++ b/browser/ntp_background_images/sources.gni
-@@ -20,7 +20,7 @@ brave_browser_ntp_background_images_deps = [
-   "//brave/components/ntp_background_images/browser",
-   "//brave/components/ntp_background_images/buildflags",
-   "//brave/components/ntp_background_images/common",
--  "//brave/components/p3a",
-+
-   "//brave/components/p3a_utils",
-   "//chrome/browser:browser_process",
-   "//chrome/browser/profiles:profile",
 --- a/browser/policy/BUILD.gn
 +++ b/browser/policy/BUILD.gn
 @@ -41,7 +41,7 @@ source_set("brave_simple_policy_map") {
@@ -1230,7 +1264,7 @@
  #if BUILDFLAG(ENABLE_PLAYLIST)
 --- a/browser/resources/brave_welcome_page/api/welcome_api.ts
 +++ b/browser/resources/brave_welcome_page/api/welcome_api.ts
-@@ -94,7 +94,6 @@ interface ApiInit {
+@@ -92,7 +92,6 @@ interface ApiInit {
      addImportStatusListener: (fn: (status: ImportDataStatus) => void) => void
    }
    isCrashReportingPrefManaged: boolean
@@ -1238,7 +1272,7 @@
    isWebDiscoveryPrefManaged: boolean
    webDiscoveryFeatureEnabled: boolean
    aiChatFeatureEnabled: boolean
-@@ -149,7 +148,6 @@ function defaultInit(): ApiInit {
+@@ -145,7 +144,6 @@ function defaultInit(): ApiInit {
      isCrashReportingPrefManaged: loadTimeData.getBoolean(
        'isCrashReportingPrefManaged',
      ),
@@ -1246,7 +1280,7 @@
      isWebDiscoveryPrefManaged: loadTimeData.getBoolean(
        'isWebDiscoveryPrefManaged',
      ),
-@@ -212,9 +210,6 @@ export function createWelcomeApi(init = defaultInit()) {
+@@ -208,9 +206,6 @@ export function createWelcomeApi(init = defaultInit()) {
          setWebDiscoveryEnabled: {
            mutationResponse: () => {},
          },
@@ -1256,7 +1290,7 @@
          setCrashReportsEnabled: {
            mutationResponse: () => {},
          },
-@@ -240,7 +235,6 @@ export function createWelcomeApi(init = defaultInit()) {
+@@ -236,7 +231,6 @@ export function createWelcomeApi(init = defaultInit()) {
        },
        importDataStatus: state<ImportDataStatus>(''),
        isCrashReportingPrefManaged: state(init.isCrashReportingPrefManaged),
@@ -1266,7 +1300,7 @@
        aiChatFeatureEnabled: state(init.aiChatFeatureEnabled),
 --- a/browser/resources/brave_welcome_page/api/welcome_api_mock.ts
 +++ b/browser/resources/brave_welcome_page/api/welcome_api_mock.ts
-@@ -177,7 +177,6 @@ export function createWelcomeApiMock(): WelcomeApi {
+@@ -178,7 +178,6 @@ export function createWelcomeApiMock(): WelcomeApi {
          featureVisibility[featureVisibilityKeys[feature]] = visible
        },
        setCrashReportsEnabled: async (enabled) => {},
@@ -1274,7 +1308,7 @@
        setWebDiscoveryEnabled: async (enabled) => {},
        getWelcomeCompleteURL: async () => ({ url: 'chrome://newtab' }),
        setOnboardingPhase: (phase) => {},
-@@ -278,7 +277,6 @@ export function createWelcomeApiMock(): WelcomeApi {
+@@ -279,7 +278,6 @@ export function createWelcomeApiMock(): WelcomeApi {
        },
      },
      isCrashReportingPrefManaged: false,
@@ -1352,8 +1386,8 @@
  }
 --- a/browser/resources/settings/brave_data_collection_page/brave_data_collection_browser_proxy.ts
 +++ b/browser/resources/settings/brave_data_collection_page/brave_data_collection_browser_proxy.ts
-@@ -7,8 +7,6 @@ import {MetricsReporting} from '/shared/settings/privacy_page/privacy_page_brows
- import {sendWithPromise} from 'chrome://resources/js/cr.js'
+@@ -8,8 +8,6 @@ import {sendWithPromise} from 'chrome://resources/js/cr.js'
+ import {MetricsReporting} from '../privacy_page/privacy_page_browser_proxy.js'
  
  export interface BraveDataCollectionBrowserProxy {
 -  getP3AEnabled: () => Promise<boolean>
@@ -1361,7 +1395,7 @@
    getStatsUsagePingEnabled: () => Promise<boolean>
    setStatsUsagePingEnabled: (value: boolean) => void
    setMetricsReportingEnabled: (enabled: boolean) => void
-@@ -22,13 +20,9 @@ implements BraveDataCollectionBrowserProxy
+@@ -23,13 +21,9 @@ implements BraveDataCollectionBrowserProxy
      return instance || (instance = new BraveDataCollectionBrowserProxyImpl())
    }
  
@@ -1996,15 +2030,15 @@
 -}  // namespace serp_metrics
 --- a/browser/sources.gni
 +++ b/browser/sources.gni
-@@ -5,7 +5,6 @@
+@@ -97,7 +97,6 @@ brave_chrome_browser_deps = [
+   "//brave/browser/brave_adaptive_captcha",
+   "//brave/browser/brave_adaptive_captcha:impl",
  
- import("//brave/browser/ai_chat/android/sources.gni")
- import("//brave/browser/autocomplete/sources.gni")
--import("//brave/browser/brave_referrals/sources.gni")
- import("//brave/browser/brave_vpn/sources.gni")
- import("//brave/browser/browsing_data/sources.gni")
- import("//brave/browser/cosmetic_filters/sources.gni")
-@@ -189,7 +188,7 @@ brave_chrome_browser_deps = [
+-  "//brave/browser/brave_referrals",
+   "//brave/browser/brave_search",
+   "//brave/browser/brave_shields",
+   "//brave/browser/brave_shields:brave_shields_impl",
+@@ -170,7 +169,7 @@ brave_chrome_browser_deps = [
    "//brave/components/brave_policy/ad_block_only_mode",
    "//brave/components/brave_private_new_tab_ui/common",
    "//brave/components/brave_private_new_tab_ui/common:mojom",
@@ -2013,7 +2047,7 @@
    "//brave/components/brave_rewards/core",
    "//brave/components/brave_rewards/core:features",
    "//brave/components/brave_rewards/core/buildflags",
-@@ -233,7 +232,7 @@ brave_chrome_browser_deps = [
+@@ -214,7 +213,7 @@ brave_chrome_browser_deps = [
    "//brave/components/ntp_background_images/buildflags",
    "//brave/components/ntp_background_images/common",
    "//brave/components/ntp_tiles",
@@ -2022,25 +2056,20 @@
    "//brave/components/p3a_utils",
    "//brave/components/password_strength_meter:mojom",
    "//brave/components/playlist/core/common/buildflags",
-@@ -823,7 +822,6 @@ if (is_mac) {
+@@ -759,10 +758,6 @@ if (is_win || is_mac || is_android) {
+   brave_chrome_browser_deps += [ "//brave/browser/enterprise" ]
+ }
  
- brave_chrome_browser_sources += brave_browser_profiles_sources
- brave_chrome_browser_sources += brave_browser_autocomplete_sources
--brave_chrome_browser_sources += brave_browser_brave_referrals_sources
- brave_chrome_browser_sources += brave_browser_brave_vpn_sources
- brave_chrome_browser_sources += brave_browser_browsing_data_sources
- brave_chrome_browser_sources += brave_browser_cosmetic_filters_sources
-@@ -842,7 +840,6 @@ brave_chrome_browser_sources += brave_browser_url_sanitizer_sources
- brave_chrome_browser_sources += brave_browser_webcompat_reporter_sources
- 
- brave_chrome_browser_deps += brave_browser_autocomplete_deps
--brave_chrome_browser_deps += brave_browser_brave_referrals_deps
- brave_chrome_browser_deps += brave_browser_brave_vpn_deps
- brave_chrome_browser_deps += brave_browser_browsing_data_deps
- brave_chrome_browser_deps += brave_browser_cosmetic_filters_deps
+-if (is_win || is_android) {
+-  brave_chrome_browser_deps += [ "//brave/browser/day_zero_browser_ui_expt" ]
+-}
+-
+ if (is_mac) {
+   brave_chrome_framework_public_deps = [ "//brave:framework_bundle_data" ]
+   brave_chrome_framework_bundle_deps = [ "//brave:framework_bundle_data" ]
 --- a/browser/ui/BUILD.gn
 +++ b/browser/ui/BUILD.gn
-@@ -1061,7 +1061,7 @@ source_set("ui") {
+@@ -987,7 +987,7 @@ source_set("ui") {
      "//brave/components/misc_metrics",
      "//brave/components/ntp_background_images/browser",
      "//brave/components/ntp_background_images/common",
@@ -2051,7 +2080,7 @@
      "//brave/components/resources:scaled_resources",
 --- a/browser/ui/webui/brave_welcome_page/BUILD.gn
 +++ b/browser/ui/webui/brave_welcome_page/BUILD.gn
-@@ -48,7 +48,7 @@ source_set("brave_welcome_page") {
+@@ -49,7 +49,7 @@ source_set("brave_welcome_page") {
      "//brave/components/brave_vpn/common/buildflags",
      "//brave/components/brave_wallet/common/buildflags",
      "//brave/components/constants",
@@ -2122,6 +2151,16 @@
    void SetCrashReportsEnabled(bool enabled,
                                SetCrashReportsEnabledCallback callback) override;
    void GetWelcomeCompleteURL(GetWelcomeCompleteURLCallback callback) override;
+--- a/browser/ui/webui/new_tab_page/BUILD.gn
++++ b/browser/ui/webui/new_tab_page/BUILD.gn
+@@ -61,7 +61,6 @@ source_set("new_tab_page") {
+     "//brave/components/misc_metrics",
+     "//brave/components/ntp_background_images/browser",
+     "//brave/components/ntp_background_images/common",
+-    "//brave/components/p3a",
+     "//brave/components/resources:static_resources",
+     "//brave/components/time_period_storage",
+     "//chrome/app:generated_resources",
 --- a/browser/ui/webui/settings/brave_privacy_handler.cc
 +++ b/browser/ui/webui/settings/brave_privacy_handler.cc
 @@ -15,7 +15,6 @@
@@ -2212,7 +2251,7 @@
  #include "brave/components/web_discovery/buildflags/buildflags.h"
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/profiles/profile.h"
-@@ -181,8 +180,6 @@ BraveWelcomeUI::BraveWelcomeUI(content::WebUI* web_ui, std::string_view name)
+@@ -182,8 +181,6 @@ BraveWelcomeUI::BraveWelcomeUI(content::WebUI* web_ui, std::string_view name)
    source->AddBoolean("isMetricsReportingEnabledManaged",
                       local_state->IsManagedPreference(
                           metrics::prefs::kMetricsReportingEnabled));
@@ -2231,7 +2270,7 @@
  #include "brave/components/web_discovery/buildflags/buildflags.h"
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/metrics/metrics_reporting_state.h"
-@@ -116,9 +115,6 @@ void WelcomeDOMHandler::RegisterMessages() {
+@@ -117,9 +116,6 @@ void WelcomeDOMHandler::RegisterMessages() {
    web_ui()->RegisterMessageCallback(
        "recordP3A", base::BindRepeating(&WelcomeDOMHandler::HandleRecordP3A,
                                         base::Unretained(this)));
@@ -2241,7 +2280,7 @@
    web_ui()->RegisterMessageCallback(
        "openSettingsPage",
        base::BindRepeating(&WelcomeDOMHandler::HandleOpenSettingsPage,
-@@ -260,7 +256,3 @@ void WelcomeDOMHandler::SetLocalStateBooleanEnabled(
+@@ -261,7 +257,3 @@ void WelcomeDOMHandler::SetLocalStateBooleanEnabled(
    PrefService* local_state = g_browser_process->local_state();
    local_state->SetBoolean(path, enabled);
  }
@@ -2289,16 +2328,16 @@
  if (enable_ai_chat) {
 --- a/chromium_src/chrome/browser/prefs/browser_prefs.cc
 +++ b/chromium_src/chrome/browser/prefs/browser_prefs.cc
-@@ -31,8 +31,6 @@
+@@ -32,8 +32,6 @@
  #include "brave/components/ntp_background_images/buildflags/buildflags.h"
  #include "brave/components/ntp_background_images/common/view_counter_pref_registry.h"
  #include "brave/components/omnibox/browser/brave_omnibox_prefs.h"
 -#include "brave/components/p3a/metric_log_store.h"
 -#include "brave/components/p3a/rotation_scheduler.h"
+ #include "brave/components/psst/buildflags/buildflags.h"
  #include "brave/components/speedreader/common/buildflags/buildflags.h"
  #include "brave/components/tor/buildflags/buildflags.h"
- #include "chrome/common/pref_names.h"
-@@ -321,8 +319,6 @@ void MigrateObsoleteBraveLocalStatePrefsAfterChromium(
+@@ -344,8 +342,6 @@ void MigrateObsoleteBraveLocalStatePrefsAfterChromium(
    brave_stats::MigrateObsoleteLocalStatePrefs(local_state);
  #endif
    brave_l10n::MigrateObsoleteLocalStatePrefs(local_state);
@@ -2309,18 +2348,18 @@
  #endif
 --- a/components/brave_referrals/browser/BUILD.gn
 +++ /dev/null
-@@ -1,78 +0,0 @@
+@@ -1,90 +0,0 @@
 -# Copyright (c) 2019 The Brave Authors. All rights reserved.
 -# This Source Code Form is subject to the terms of the Mozilla Public
 -# License, v. 2.0. If a copy of the MPL was not distributed with this file,
 -# You can obtain one at https://mozilla.org/MPL/2.0/.
 -
+-import("//build/config/features.gni")
+-
 -if (is_android) {
 -  import("//build/config/android/rules.gni")
 -  import("//third_party/jni_zero/jni_zero.gni")
 -}
--
--assert(!is_ios)
 -
 -static_library("browser") {
 -  sources = [
@@ -2337,12 +2376,18 @@
 -    "//brave/components/constants",
 -    "//brave/components/version_info",
 -    "//brave/vendor/brave_base",
+-    "//build:blink_buildflags",
 -    "//components/prefs",
 -    "//components/url_matcher",
--    "//content/public/browser",
 -    "//net",
 -    "//services/network/public/cpp",
 -  ]
+-
+-  if (use_blink) {
+-    deps += [ "//content/public/browser" ]
+-  } else {
+-    deps += [ "//ios/web/public/thread" ]
+-  }
 -
 -  if (is_mac) {
 -    sources += [
@@ -2376,13 +2421,19 @@
 -    "//base/test:test_support",
 -    "//brave/components/brave_referrals/common",
 -    "//brave/components/constants",
+-    "//build:blink_buildflags",
 -    "//components/prefs:test_support",
--    "//content/test:test_support",
 -    "//net",
 -    "//services/network:test_support",
 -    "//services/network/public/cpp",
 -    "//testing/gtest",
 -  ]
+-
+-  if (use_blink) {
+-    deps += [ "//content/test:test_support" ]
+-  } else {
+-    deps += [ "//ios/web/public/test" ]
+-  }
 -
 -  if (is_mac) {
 -    sources += [ "file_extended_attribute_unittest.cc" ]
@@ -2478,7 +2529,7 @@
 -#endif  // BRAVE_COMPONENTS_BRAVE_REFERRALS_BROWSER_ANDROID_BRAVE_REFERRER_H_
 --- a/components/brave_referrals/browser/brave_referrals_service.cc
 +++ /dev/null
-@@ -1,818 +0,0 @@
+@@ -1,843 +0,0 @@
 -/* Copyright (c) 2019 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -2502,6 +2553,7 @@
 -#include "base/strings/string_number_conversions.h"
 -#include "base/strings/string_util.h"
 -#include "base/system/sys_info.h"
+-#include "base/task/single_thread_task_runner.h"
 -#include "base/task/thread_pool.h"
 -#include "base/values.h"
 -#include "brave/brave_domains/service_domains.h"
@@ -2510,10 +2562,10 @@
 -#include "brave/components/constants/pref_names.h"
 -#include "brave/components/version_info/version_info.h"
 -#include "brave/vendor/brave_base/random.h"
+-#include "build/blink_buildflags.h"
 -#include "build/build_config.h"
 -#include "components/prefs/pref_registry_simple.h"
 -#include "components/prefs/pref_service.h"
--#include "content/public/browser/browser_thread.h"
 -#include "net/base/load_flags.h"
 -#include "net/http/http_response_headers.h"
 -#include "net/traffic_annotation/network_traffic_annotation.h"
@@ -2525,6 +2577,14 @@
 -#if BUILDFLAG(IS_ANDROID)
 -#include "base/android/android_info.h"
 -#endif  // BUILDFLAG(IS_ANDROID)
+-
+-#if BUILDFLAG(USE_BLINK)
+-#include "content/public/browser/browser_task_traits.h"
+-#include "content/public/browser/browser_thread.h"
+-#else
+-#include "ios/web/public/thread/web_task_traits.h"
+-#include "ios/web/public/thread/web_thread.h"
+-#endif  // BUILDFLAG(USE_BLINK)
 -
 -#if BUILDFLAG(IS_MAC)
 -#include "base/apple/bundle_locations.h"
@@ -2566,6 +2626,22 @@
 -// added in the meantime to fix the build error. Remove this attribute and
 -// provide a proper fix.
 -[[clang::no_destroy]] base::FilePath g_promo_file_path;
+-
+-scoped_refptr<base::SingleThreadTaskRunner> GetUIThreadTaskRunner() {
+-#if BUILDFLAG(USE_BLINK)
+-  return content::GetUIThreadTaskRunner({});
+-#else
+-  return web::GetUIThreadTaskRunner({});
+-#endif  // BUILDFLAG(USE_BLINK)
+-}
+-
+-void DCheckCurrentlyOnUIThread() {
+-#if BUILDFLAG(USE_BLINK)
+-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-#else
+-  DCHECK_CURRENTLY_ON(web::WebThread::UI);
+-#endif  // BUILDFLAG(USE_BLINK)
+-}
 -
 -void DeletePromoCodeFile(const base::FilePath& promo_code_file) {
 -  if (!base::DeleteFile(promo_code_file)) {
@@ -2899,13 +2975,13 @@
 -
 -void BraveReferralsService::PerformFinalizationChecks() {
 -  // Delete the promo code preference, if appropriate.
--  content::GetUIThreadTaskRunner({})->PostTask(
+-  GetUIThreadTaskRunner()->PostTask(
 -      FROM_HERE,
 -      base::BindOnce(&BraveReferralsService::MaybeDeletePromoCodePref,
 -                     weak_factory_.GetWeakPtr()));
 -
 -  // Check for referral finalization, if appropriate.
--  content::GetUIThreadTaskRunner({})->PostTask(
+-  GetUIThreadTaskRunner()->PostTask(
 -      FROM_HERE,
 -      base::BindOnce(&BraveReferralsService::MaybeCheckForReferralFinalization,
 -                     weak_factory_.GetWeakPtr()));
@@ -2927,7 +3003,7 @@
 -}
 -
 -void BraveReferralsService::MaybeCheckForReferralFinalization() {
--  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  DCheckCurrentlyOnUIThread();
 -
 -  const auto& download_id = pref_service_->GetString(kReferralDownloadID);
 -  if (download_id.empty()) {
@@ -2973,7 +3049,7 @@
 -}
 -
 -void BraveReferralsService::MaybeDeletePromoCodePref() const {
--  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  DCheckCurrentlyOnUIThread();
 -
 -  uint64_t delete_time = 90 * 24 * 60 * 60;
 -  auto env = base::Environment::Create();
@@ -3124,7 +3200,7 @@
 -
 -void BraveReferralsService::OnAndroidBraveReferrerReady(
 -    const std::string& gbraid) {
--  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  DCheckCurrentlyOnUIThread();
 -  if (!gbraid.empty()) {
 -    const base::Time first_open_timestamp = base::Time::Now();
 -    pref_service_->SetString(kReferralAndroidGbraid, gbraid);
@@ -3147,7 +3223,7 @@
 -}
 -
 -void BraveReferralsService::MaybeReportAndroidConversion() {
--  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  DCheckCurrentlyOnUIThread();
 -
 -  const std::string gbraid = pref_service_->GetString(kReferralAndroidGbraid);
 -  if (gbraid.empty()) {
@@ -3171,7 +3247,7 @@
 -    const std::string& gbraid,
 -    AndroidConversionEvent event,
 -    base::Time first_open_timestamp) {
--  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+-  DCheckCurrentlyOnUIThread();
 -
 -  if (!pref_service_->GetBoolean(kStatsReportingEnabled)) {
 -    return;
@@ -3476,7 +3552,7 @@
 -#endif  // BRAVE_COMPONENTS_BRAVE_REFERRALS_BROWSER_BRAVE_REFERRALS_SERVICE_H_
 --- a/components/brave_referrals/browser/brave_referrals_service_unittest.cc
 +++ /dev/null
-@@ -1,420 +0,0 @@
+@@ -1,432 +0,0 @@
 -// Copyright (c) 2025 The Brave Authors. All rights reserved.
 -// This Source Code Form is subject to the terms of the Mozilla Public
 -// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -3491,6 +3567,7 @@
 -#include "base/files/file_path.h"
 -#include "base/files/file_util.h"
 -#include "base/files/scoped_temp_dir.h"
+-#include "base/notreached.h"
 -#include "base/strings/string_number_conversions.h"
 -#include "base/test/bind.h"
 -#include "base/test/values_test_util.h"
@@ -3498,15 +3575,21 @@
 -#include "brave/components/brave_referrals/common/pref_names.h"
 -#include "brave/components/constants/network_constants.h"
 -#include "brave/components/constants/pref_names.h"
+-#include "build/blink_buildflags.h"
 -#include "build/build_config.h"
 -#include "components/prefs/pref_registry_simple.h"
 -#include "components/prefs/testing_pref_service.h"
--#include "content/public/test/browser_task_environment.h"
 -#include "services/network/public/cpp/data_element.h"
 -#include "services/network/public/cpp/resource_request.h"
 -#include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
 -#include "services/network/test/test_url_loader_factory.h"
 -#include "testing/gtest/include/gtest/gtest.h"
+-
+-#if BUILDFLAG(USE_BLINK)
+-#include "content/public/test/browser_task_environment.h"
+-#else
+-#include "ios/web/public/test/web_task_environment.h"
+-#endif  // BUILDFLAG(USE_BLINK)
 -
 -namespace brave {
 -
@@ -3548,15 +3631,16 @@
 -          } else if (request.url.path() == "/promo/activity") {
 -            // Respond with a successful finalization check response
 -            response_body = "{\"finalized\":true}";
--          }
--
--          if (request.url.path() == kBraveConversionPath) {
+-          } else if (request.url.path() == kBraveConversionPath) {
+-            // Respond with an empty body.
 -            conversion_request_count_++;
 -            conversion_request_body_ =
 -                std::string(request.request_body->elements()
 -                                ->at(0)
 -                                .As<network::DataElementBytes>()
 -                                .AsStringPiece());
+-          } else {
+-            ADD_FAILURE() << "Unhandled request: " << request.url.spec();
 -          }
 -
 -          url_loader_factory_.AddResponse(request.url.spec(), response_body);
@@ -3616,7 +3700,11 @@
 -  }
 -
 - protected:
+-#if BUILDFLAG(USE_BLINK)
 -  content::BrowserTaskEnvironment task_environment_;
+-#else
+-  web::WebTaskEnvironment task_environment_;
+-#endif  // BUILDFLAG(USE_BLINK)
 -  base::Time first_run_time_ = base::Time::Now();
 -  network::TestURLLoaderFactory url_loader_factory_;
 -  TestingPrefServiceSimple pref_service_;
@@ -4038,7 +4126,7 @@
 -}
 --- a/components/brave_shields/content/browser/BUILD.gn
 +++ b/components/brave_shields/content/browser/BUILD.gn
-@@ -57,7 +57,7 @@ static_library("browser") {
+@@ -38,7 +38,7 @@ static_library("browser") {
      "//brave/components/content_settings/core/common",
      "//brave/components/ephemeral_storage",
      "//brave/components/https_upgrade_exceptions/browser",
@@ -4049,7 +4137,7 @@
      "//components/component_updater",
 --- a/components/brave_shields/core/browser/BUILD.gn
 +++ b/components/brave_shields/core/browser/BUILD.gn
-@@ -48,7 +48,7 @@ static_library("browser") {
+@@ -70,7 +70,7 @@ static_library("browser") {
      "//brave/components/constants",
      "//brave/components/content_settings/core/common",
      "//brave/components/https_upgrade_exceptions/browser",
@@ -4160,7 +4248,7 @@
        <S.ActionBox>
 --- a/components/l10n/common/BUILD.gn
 +++ b/components/l10n/common/BUILD.gn
-@@ -17,7 +17,7 @@ static_library("common") {
+@@ -19,7 +19,7 @@ static_library("common") {
      "//brave/components/brave_news/browser",
      "//brave/components/brave_news/common",
      "//brave/components/brave_rewards/core",
@@ -4171,7 +4259,7 @@
      "//brave/ios/browser/api/ads",
 --- a/components/p3a/BUILD.gn
 +++ /dev/null
-@@ -1,138 +0,0 @@
+@@ -1,136 +0,0 @@
 -# Copyright (c) 2019 The Brave Authors. All rights reserved.
 -# This Source Code Form is subject to the terms of the Mozilla Public
 -# License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -4242,6 +4330,7 @@
 -    "//brave/brave_domains",
 -    "//brave/components/brave_component_updater/browser:public",
 -
+-    "//brave/components/brave_referrals/common",
 -    "//brave/components/brave_stats/browser",
 -    "//brave/components/version_info",
 -    "//brave/vendor/brave_base",
@@ -4260,7 +4349,6 @@
 -    deps += [ "//ios/web/public/thread" ]
 -  } else {
 -    deps += [
--      "//brave/components/brave_referrals/common",
 -      "//brave/components/misc_metrics:default_browser_monitor",
 -      "//content/public/browser",
 -      "//content/public/common",
@@ -4291,6 +4379,7 @@
 -  deps = [
 -    "constellation/rs/cxx:rust_lib",
 -    "//base/test:test_support",
+-    "//brave/components/brave_referrals/common",
 -    "//brave/components/brave_stats/browser",
 -    "//brave/components/constants",
 -    "//brave/components/p3a",
@@ -4304,10 +4393,7 @@
 -    "//testing/gtest",
 -  ]
 -  if (!is_ios) {
--    deps += [
--      "//brave/components/brave_referrals/common",
--      "//content/test:test_support",
--    ]
+-    deps += [ "//content/test:test_support" ]
 -  }
 -}
 --- a/components/p3a/component_installer.cc
@@ -4470,7 +4556,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_COMPONENT_INSTALLER_H_
 --- a/components/p3a/constellation/rs/cxx/BUILD.gn
 +++ /dev/null
-@@ -1,19 +0,0 @@
+@@ -1,18 +0,0 @@
 -# Copyright (c) 2022 The Brave Authors. All rights reserved.
 -# This Source Code Form is subject to the terms of the Mozilla Public
 -# License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -4480,7 +4566,6 @@
 -
 -rust_static_library("rust_lib") {
 -  visibility = [ "//brave/components/p3a:*" ]
--  crate_name = "constellation_cxx"
 -  crate_root = "src/lib.rs"
 -  allow_unsafe = true
 -  edition = "2021"
@@ -5019,7 +5104,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_CONSTELLATION_HELPER_H_
 --- a/components/p3a/constellation_helper_unittest.cc
 +++ /dev/null
-@@ -1,510 +0,0 @@
+@@ -1,519 +0,0 @@
 -// Copyright (c) 2022 The Brave Authors. All rights reserved.
 -// This Source Code Form is subject to the terms of the Mozilla Public
 -// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -5037,6 +5122,7 @@
 -#include "base/strings/strcat.h"
 -#include "base/strings/string_split.h"
 -#include "base/test/bind.h"
+-#include "base/test/run_until.h"
 -#include "base/time/time.h"
 -#include "brave/components/brave_stats/browser/brave_stats_updater_util.h"
 -#include "brave/components/p3a/metric_config.h"
@@ -5129,6 +5215,8 @@
 -          } else if (request.url.spec().ends_with("/randomness")) {
 -            response = HandleRandomnessRequest(request, GetTestEpoch(log_type));
 -            points_request_made_[log_type] = true;
+-          } else {
+-            NOTREACHED() << "Unhandled request: " << request.url.spec();
 -          }
 -          if (!response.empty()) {
 -            if (interceptor_send_bad_response_) {
@@ -5141,6 +5229,7 @@
 -
 -  void SetUpHelper() {
 -    server_info_from_callback_ = nullptr;
+-    message_callback_called_ = false;
 -
 -    helper_ = std::make_unique<ConstellationHelper>(
 -        &local_state_, shared_url_loader_factory_,
@@ -5152,13 +5241,13 @@
 -              epoch_from_callback_ = epoch;
 -              serialized_message_from_callback_ = std::move(serialized_message);
 -              is_success_from_callback_ = is_success;
+-              message_callback_called_ = true;
 -            }),
 -        base::BindLambdaForTesting(
 -            [this](MetricLogType log_type, RandomnessServerInfo* server_info) {
 -              server_info_from_callback_ = server_info;
 -            }),
 -        &p3a_config_);
--    task_environment_.RunUntilIdle();
 -  }
 -
 -  uint8_t GetTestEpoch(MetricLogType log_type) {
@@ -5216,6 +5305,7 @@
 -  raw_ptr<RandomnessServerInfo> server_info_from_callback_ = nullptr;
 -  std::unique_ptr<std::string> serialized_message_from_callback_;
 -  bool is_success_from_callback_ = false;
+-  bool message_callback_called_ = false;
 -
 -  std::string histogram_name_from_callback_;
 -  uint8_t epoch_from_callback_;
@@ -5235,11 +5325,11 @@
 -                                       &exp_next_epoch_time));
 -
 -    helper_->UpdateRandomnessServerInfo(log_type);
--    task_environment_.RunUntilIdle();
+-    ASSERT_TRUE(base::test::RunUntil(
+-        [&] { return server_info_from_callback_ != nullptr; }));
 -
 -    CheckInfoRequestMade(log_type);
 -
--    EXPECT_NE(server_info_from_callback_, nullptr);
 -    EXPECT_EQ(server_info_from_callback_->current_epoch, test_epoch);
 -
 -    EXPECT_EQ(server_info_from_callback_->next_epoch_time, exp_next_epoch_time);
@@ -5249,11 +5339,11 @@
 -    server_info_from_callback_ = nullptr;
 -
 -    SetUpHelper();
+-    // Cached server info is reported synchronously.
 -    helper_->UpdateRandomnessServerInfo(log_type);
--    task_environment_.RunUntilIdle();
 -
 -    ASSERT_FALSE(info_request_made_[log_type]);
--    EXPECT_NE(server_info_from_callback_, nullptr);
+-    ASSERT_NE(server_info_from_callback_, nullptr);
 -    EXPECT_EQ(server_info_from_callback_->current_epoch, test_epoch);
 -    EXPECT_EQ(server_info_from_callback_->next_epoch_time, exp_next_epoch_time);
 -    server_info_from_callback_ = nullptr;
@@ -5292,22 +5382,25 @@
 -  for (MetricLogType log_type : kAllMetricLogTypes) {
 -    uint8_t test_epoch = GetTestEpoch(log_type);
 -
+-    server_info_from_callback_ = nullptr;
 -    helper_->UpdateRandomnessServerInfo(log_type);
--    task_environment_.RunUntilIdle();
+-    ASSERT_TRUE(base::test::RunUntil(
+-        [&] { return server_info_from_callback_ != nullptr; }));
 -
 -    MessageMetainfo meta_info;
 -    meta_info.Init(&local_state_, "release", install_time_);
 -
--    helper_->StartMessagePreparation(
+-    message_callback_called_ = false;
+-    ASSERT_TRUE(helper_->StartMessagePreparation(
 -        kTestHistogramName, log_type,
 -        GenerateP3AConstellationMessage(kTestHistogramName, test_epoch,
 -                                        meta_info, kP3AUploadType, nullptr),
--        false);
--    task_environment_.RunUntilIdle();
+-        false));
+-    ASSERT_TRUE(base::test::RunUntil([&] { return message_callback_called_; }));
 -
 -    CheckPointsRequestMade(log_type);
 -
--    EXPECT_NE(serialized_message_from_callback_, nullptr);
+-    ASSERT_NE(serialized_message_from_callback_, nullptr);
 -    EXPECT_NE(serialized_message_from_callback_->size(), 0U);
 -
 -    EXPECT_EQ(histogram_name_from_callback_, kTestHistogramName);
@@ -5417,23 +5510,24 @@
 -    SetUpHelper();
 -
 -    helper_->UpdateRandomnessServerInfo(MetricLogType::kTypical);
--    task_environment_.RunUntilIdle();
+-    ASSERT_TRUE(base::test::RunUntil(
+-        [&] { return server_info_from_callback_ != nullptr; }));
 -
 -    MessageMetainfo meta_info;
 -    meta_info.Init(&local_state_, "release", install_time_);
 -
--    helper_->StartMessagePreparation(
+-    ASSERT_TRUE(helper_->StartMessagePreparation(
 -        kTestNebulaHistogramName, MetricLogType::kTypical,
 -        GenerateP3AConstellationMessage(kTestNebulaHistogramName,
 -                                        kTestTypicalEpoch, meta_info,
 -                                        kP3AUploadType, nullptr),
--        true);
--    task_environment_.RunUntilIdle();
+-        true));
+-    ASSERT_TRUE(base::test::RunUntil([&] { return message_callback_called_; }));
 -
 -    if (points_request_made_[MetricLogType::kTypical]) {
 -      points_request_made_[MetricLogType::kTypical] = false;
 -      points_request_count++;
--      EXPECT_NE(serialized_message_from_callback_, nullptr);
+-      ASSERT_NE(serialized_message_from_callback_, nullptr);
 -      EXPECT_NE(serialized_message_from_callback_->size(), 0U);
 -    } else {
 -      EXPECT_EQ(serialized_message_from_callback_, nullptr);
@@ -5532,7 +5626,7 @@
 -}  // namespace p3a
 --- a/components/p3a/constellation_log_store.cc
 +++ /dev/null
-@@ -1,252 +0,0 @@
+@@ -1,254 +0,0 @@
 -/* Copyright (c) 2022 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -5708,7 +5802,9 @@
 -          << ", histogram_name = " << staged_entry_key_->histogram_name;
 -}
 -
--void ConstellationLogStore::DiscardStagedLogImpl(std::string_view reason) {
+-void ConstellationLogStore::DiscardStagedLogImpl(
+-    std::string_view reason,
+-    std::optional<metrics::UnsentLogDropReason> drop_reason) {
 -  if (!has_staged_log()) {
 -    return;
 -  }
@@ -5787,7 +5883,7 @@
 -}  // namespace p3a
 --- a/components/p3a/constellation_log_store.h
 +++ /dev/null
-@@ -1,127 +0,0 @@
+@@ -1,129 +0,0 @@
 -/* Copyright (c) 2022 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -5864,7 +5960,9 @@
 -  const std::string& staged_log_signature() const override;
 -  std::optional<uint64_t> staged_log_user_id() const override;
 -  void StageNextLog() override;
--  void DiscardStagedLogImpl(std::string_view reason) override;
+-  void DiscardStagedLogImpl(
+-      std::string_view reason,
+-      std::optional<metrics::UnsentLogDropReason> drop_reason) override;
 -  void MarkStagedLogAsSent() override;
 -  const metrics::LogMetadata& staged_log_metadata() const override;
 -
@@ -6944,7 +7042,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_MESSAGE_MANAGER_H_
 --- a/components/p3a/message_manager_unittest.cc
 +++ /dev/null
-@@ -1,813 +0,0 @@
+@@ -1,840 +0,0 @@
 -// Copyright (c) 2022 The Brave Authors. All rights reserved.
 -// This Source Code Form is subject to the terms of the Mozilla Public
 -// License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -6952,6 +7050,7 @@
 -
 -#include "brave/components/p3a/message_manager.h"
 -
+-#include <iterator>
 -#include <memory>
 -#include <optional>
 -#include <string_view>
@@ -6960,6 +7059,7 @@
 -#include "base/i18n/time_formatting.h"
 -#include "base/json/values_util.h"
 -#include "base/notreached.h"
+-#include "base/run_loop.h"
 -#include "base/strings/string_number_conversions.h"
 -#include "base/strings/string_util.h"
 -#include "base/test/bind.h"
@@ -6975,6 +7075,7 @@
 -#include "brave/components/p3a/p3a_service.h"
 -#include "brave/components/p3a/pref_names.h"
 -#include "brave/components/p3a/star_randomness_test_util.h"
+-#include "components/prefs/pref_change_registrar.h"
 -#include "components/prefs/scoped_user_pref_update.h"
 -#include "components/prefs/testing_pref_service.h"
 -#include "content/public/test/browser_task_environment.h"
@@ -7100,6 +7201,8 @@
 -                  interceptor_status_code_from_randomness_);
 -
 -              points_requests_made_[log_type]++;
+-            } else {
+-              NOTREACHED() << "Unhandled request: " << request.url.spec();
 -            }
 -            url_loader_factory_.AddResponse(
 -                request.url.spec(), response,
@@ -7118,8 +7221,10 @@
 -            EXPECT_EQ(p3a_constellation_sent_messages_[*log_type].find(message),
 -                      p3a_constellation_sent_messages_[*log_type].end());
 -            p3a_constellation_sent_messages_[*log_type].insert(message);
+-            url_loader_factory_.AddResponse(request.url.spec(), response);
+-            return;
 -          }
--          url_loader_factory_.AddResponse(request.url.spec(), response);
+-          NOTREACHED() << "Unhandled request: " << request.url.spec();
 -        }));
 -
 -    CreateAndStartManager();
@@ -7133,7 +7238,27 @@
 -
 -    message_manager_->Start(shared_url_loader_factory_);
 -
--    task_environment_.RunUntilIdle();
+-    // Wait for the startup randomness server info requests to complete; the
+-    // info is persisted for every log type (or was already cached, in which
+-    // case there is nothing to wait for). This waits on the pref write rather
+-    // than on idleness, since idling under MOCK_TIME can advance the clock past
+-    // the epoch the fake server reports.
+-    auto info_ready = [&] {
+-      return local_state_->GetDict(kRandomnessMetaDictPrefName).size() ==
+-             std::size(kAllMetricLogTypes);
+-    };
+-    if (!info_ready()) {
+-      base::RunLoop run_loop;
+-      PrefChangeRegistrar registrar;
+-      registrar.Init(local_state_.get());
+-      registrar.Add(kRandomnessMetaDictPrefName,
+-                    base::BindLambdaForTesting([&] {
+-                      if (info_ready()) {
+-                        run_loop.Quit();
+-                      }
+-                    }));
+-      run_loop.Run();
+-    }
 -  }
 -
 -  void ResetInterceptorStores() {
@@ -8191,7 +8316,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_METRIC_CONFIG_UTILS_H_
 --- a/components/p3a/metric_log_store.cc
 +++ /dev/null
-@@ -1,366 +0,0 @@
+@@ -1,368 +0,0 @@
 -/* Copyright (c) 2019 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -8456,7 +8581,9 @@
 -  VLOG(2) << "MetricLogStore::StageNextLog: staged " << staged_entry_key_;
 -}
 -
--void MetricLogStore::DiscardStagedLogImpl(std::string_view reason) {
+-void MetricLogStore::DiscardStagedLogImpl(
+-    std::string_view reason,
+-    std::optional<metrics::UnsentLogDropReason> drop_reason) {
 -  if (!has_staged_log()) {
 -    return;
 -  }
@@ -8560,7 +8687,7 @@
 -}  // namespace p3a
 --- a/components/p3a/metric_log_store.h
 +++ /dev/null
-@@ -1,146 +0,0 @@
+@@ -1,148 +0,0 @@
 -/* Copyright (c) 2019 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -8652,7 +8779,9 @@
 -  const std::string& staged_log_signature() const override;
 -  std::optional<uint64_t> staged_log_user_id() const override;
 -  void StageNextLog() override;
--  void DiscardStagedLogImpl(std::string_view reason) override;
+-  void DiscardStagedLogImpl(
+-      std::string_view reason,
+-      std::optional<metrics::UnsentLogDropReason> drop_reason) override;
 -  void MarkStagedLogAsSent() override;
 -  const metrics::LogMetadata& staged_log_metadata() const override;
 -
@@ -9105,7 +9234,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_METRIC_LOG_TYPE_H_
 --- a/components/p3a/metric_names.h
 +++ /dev/null
-@@ -1,490 +0,0 @@
+@@ -1,489 +0,0 @@
 -/* Copyright (c) 2022 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -9359,7 +9488,6 @@
 -    {"Brave.VerticalTabs.PinnedTabs", MetricConfig{.ephemeral = true}},
 -    {"Brave.Wallet.UsageWeekly", MetricConfig{.ephemeral = true}},
 -    {"Brave.Web3.DappVisited", MetricConfig{.ephemeral = true}},
--    {"Brave.WebTorrent.UsageWeekly", MetricConfig{.ephemeral = true}},
 -});
 -
 -inline constexpr auto kCollectedSlowHistograms =
@@ -12190,7 +12318,7 @@
 -}  // namespace p3a
 --- a/components/p3a/p3a_service.h
 +++ /dev/null
-@@ -1,214 +0,0 @@
+@@ -1,208 +0,0 @@
 -/* Copyright (c) 2019 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -12207,7 +12335,6 @@
 -
 -#include "base/callback_list.h"
 -#include "base/containers/flat_map.h"
--#include "base/gtest_prod_util.h"
 -#include "base/memory/raw_ref.h"
 -#include "base/memory/ref_counted.h"
 -#include "base/metrics/histogram_base.h"
@@ -12310,6 +12437,10 @@
 -    return remote_config_manager_.get();
 -  }
 -
+-  bool IsMessageManagerActiveForTesting() const {
+-    return message_manager_->IsActive();
+-  }
+-
 -  // MessageManager::Delegate
 -  void OnRotation(MetricLogType log_type) override;
 -  void OnMetricCycled(const std::string& histogram_name) override;
@@ -12335,15 +12466,6 @@
 -
 - private:
 -  friend class base::RefCountedThreadSafe<P3AService>;
--  friend class P3AServiceTest;
--  FRIEND_TEST_ALL_PREFIXES(P3AServiceTest, MessageManagerStartedWhenP3AEnabled);
--  FRIEND_TEST_ALL_PREFIXES(P3AServiceTest,
--                           MessageManagerNotStartedWhenP3ADisabled);
--  FRIEND_TEST_ALL_PREFIXES(P3AServiceTest,
--                           MessageManagerNotStartedWhenP3ADisabledByPolicy);
--  FRIEND_TEST_ALL_PREFIXES(P3AServiceTest,
--                           MessageManagerStartsAndStopsOnPrefChange);
--  FRIEND_TEST_ALL_PREFIXES(P3AServiceTest, MetricValueStored);
 -
 -  ~P3AService() override;
 -
@@ -12474,37 +12596,37 @@
 -  local_state_.SetBoolean(kP3AEnabled, true);
 -  CreateP3AService();
 -
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -
 -  TriggerRemoteConfigLoad();
--  EXPECT_TRUE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_TRUE(p3a_service_->IsMessageManagerActiveForTesting());
 -}
 -
 -TEST_F(P3AServiceTest, MessageManagerNotStartedWhenP3ADisabled) {
 -  local_state_.SetBoolean(kP3AEnabled, false);
 -  CreateP3AService();
 -
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -
 -  TriggerRemoteConfigLoad();
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -}
 -
 -TEST_F(P3AServiceTest, MessageManagerStartsAndStopsOnPrefChange) {
 -  local_state_.SetBoolean(kP3AEnabled, false);
 -  CreateP3AService();
 -
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -
 -  TriggerRemoteConfigLoad();
 -
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -
 -  local_state_.SetBoolean(kP3AEnabled, true);
--  EXPECT_TRUE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_TRUE(p3a_service_->IsMessageManagerActiveForTesting());
 -
 -  local_state_.SetBoolean(kP3AEnabled, false);
--  EXPECT_FALSE(p3a_service_->message_manager_->IsActive());
+-  EXPECT_FALSE(p3a_service_->IsMessageManagerActiveForTesting());
 -}
 -
 -TEST_F(P3AServiceTest, MetricValueStored) {
@@ -13369,7 +13491,7 @@
 -#endif  // BRAVE_COMPONENTS_P3A_REMOTE_CONFIG_MANAGER_H_
 --- a/components/p3a/remote_config_manager_unittest.cc
 +++ /dev/null
-@@ -1,176 +0,0 @@
+@@ -1,165 +0,0 @@
 -/* Copyright (c) 2025 The Brave Authors. All rights reserved.
 - * This Source Code Form is subject to the terms of the Mozilla Public
 - * License, v. 2.0. If a copy of the MPL was not distributed with this file,
@@ -13481,15 +13603,10 @@
 -  EXPECT_TRUE(uptime_config->disable_country_strip);
 -  EXPECT_TRUE(uptime_config->record_activation_date);
 -  ASSERT_TRUE(uptime_config->attributes.has_value());
--  EXPECT_EQ(
--      (*uptime_config->attributes)[0].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kVersion);
--  EXPECT_EQ(
--      (*uptime_config->attributes)[1].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kPlatform);
--  EXPECT_EQ(
--      uptime_config->append_attributes[0].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kDateOfInstall);
+-  EXPECT_EQ((*uptime_config->attributes)[0], MetricAttribute::kVersion);
+-  EXPECT_EQ((*uptime_config->attributes)[1], MetricAttribute::kPlatform);
+-  EXPECT_EQ(uptime_config->append_attributes[0],
+-            MetricAttribute::kDateOfInstall);
 -  ASSERT_TRUE(uptime_config->activation_metric_name.has_value());
 -  EXPECT_EQ(uptime_config->activation_metric_name.value(),
 -            "Brave.Core.LastUsage");
@@ -13513,15 +13630,9 @@
 -  EXPECT_FALSE(rewards_config->ephemeral);
 -  EXPECT_FALSE(rewards_config->nebula);
 -  ASSERT_TRUE(rewards_config->attributes.has_value());
--  EXPECT_EQ(
--      (*rewards_config->attributes)[0].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kAnswerIndex);
--  EXPECT_EQ(
--      (*rewards_config->attributes)[1].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kChannel);
--  EXPECT_EQ(
--      (*rewards_config->attributes)[2].value_or(MetricAttribute::kMaxValue),
--      MetricAttribute::kDateOfInstall);
+-  EXPECT_EQ((*rewards_config->attributes)[0], MetricAttribute::kAnswerIndex);
+-  EXPECT_EQ((*rewards_config->attributes)[1], MetricAttribute::kChannel);
+-  EXPECT_EQ((*rewards_config->attributes)[2], MetricAttribute::kDateOfInstall);
 -
 -  const auto* unmodified_config =
 -      remote_config_manager_->GetRemoteMetricConfig("Brave.UnmodifiedMetric");
@@ -15432,7 +15543,7 @@
      "//ios/chrome/browser/policy/model",
 --- a/ios/browser/shared/prefs/BUILD.gn
 +++ b/ios/browser/shared/prefs/BUILD.gn
-@@ -37,7 +37,7 @@ source_set("prefs") {
+@@ -38,7 +38,7 @@ source_set("prefs") {
      "//brave/components/l10n/common",
      "//brave/components/ntp_background_images/browser",
      "//brave/components/ntp_background_images/common",
@@ -15463,7 +15574,7 @@
      "//brave/components/p3a_utils/test:p3a_utils_unit_tests",
      "//brave/components/permissions:unit_tests",
      "//brave/components/query_filter/browser:unit_tests",
-@@ -338,7 +338,7 @@ test("brave_unit_tests") {
+@@ -340,7 +340,7 @@ test("brave_unit_tests") {
      # test.
      # TODO(keur): Reminder to move this out when we migrate
      # stats browser tests into unit tests.
@@ -15472,7 +15583,7 @@
      "//brave/components/brave_stats/browser",
    ]
  
-@@ -362,7 +362,7 @@ test("brave_unit_tests") {
+@@ -364,7 +364,7 @@ test("brave_unit_tests") {
  
    if (is_win) {
      deps += [
@@ -15481,7 +15592,7 @@
        "//brave/components/windows_recall",
        "//brave/components/windows_recall:unit_tests",
      ]
-@@ -370,7 +370,7 @@ test("brave_unit_tests") {
+@@ -372,7 +372,7 @@ test("brave_unit_tests") {
  
    if (is_win) {
      deps += [
@@ -15490,15 +15601,15 @@
        "//brave/components/windows_recall",
        "//brave/components/windows_recall:unit_tests",
      ]
-@@ -1103,7 +1103,7 @@ test("brave_browser_tests") {
+@@ -1141,7 +1141,7 @@ test("brave_browser_tests") {
      "//brave/components/brave_component_updater/browser",
      "//brave/components/brave_perf_predictor/browser",
      "//brave/components/brave_perf_predictor/common",
 -    "//brave/components/brave_referrals/browser",
 +
      "//brave/components/brave_rewards/core",
+     "//brave/components/commander/common/buildflags",
      "//brave/components/email_aliases/buildflags",
-     "//brave/components/extension_malware_blocklist/browser",
 --- a/test/base/testing_brave_browser_process.cc
 +++ b/test/base/testing_brave_browser_process.cc
 @@ -128,14 +128,9 @@ TestingBraveBrowserProcess::tor_pluggable_transport_updater() {

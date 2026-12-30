@@ -1,6 +1,6 @@
 --- a/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.cc
 +++ b/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.cc
-@@ -216,6 +216,15 @@ void OptimizationGuideWebContentsObserver::NotifyNavigationFinish(
+@@ -215,6 +215,15 @@ void OptimizationGuideWebContentsObserver::NotifyNavigationFinish(
    page_data.SetNavigationData(std::move(navigation_data));
  }
  
@@ -16,7 +16,7 @@
  void OptimizationGuideWebContentsObserver::FlushLastNavigationData() {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
    if (!web_contents()) {
-@@ -230,7 +239,7 @@ void OptimizationGuideWebContentsObserver::AddURLsToBatchFetchBasedOnPrediction(
+@@ -229,7 +238,7 @@ void OptimizationGuideWebContentsObserver::AddURLsToBatchFetchBasedOnPrediction(
      content::WebContents* web_contents) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
  
@@ -37,7 +37,7 @@
    // onload in this |web_contents|. Note that |web_contents| must be the
 --- a/chrome/browser/safe_browsing/BUILD.gn
 +++ b/chrome/browser/safe_browsing/BUILD.gn
-@@ -32,6 +32,7 @@ static_library("safe_browsing") {
+@@ -33,6 +33,7 @@ static_library("safe_browsing") {
    ]
  
    deps = [
@@ -45,8 +45,8 @@
      "//build:branding_buildflags",
      "//chrome/app:generated_resources",
      "//chrome/browser:browser_features",
---- a/chrome/browser/safe_browsing/chrome_password_reuse_detection_manager_client.cc
-+++ b/chrome/browser/safe_browsing/chrome_password_reuse_detection_manager_client.cc
+--- a/chrome/browser/safe_browsing/password_protection/chrome_password_reuse_detection_manager_client.cc
++++ b/chrome/browser/safe_browsing/password_protection/chrome_password_reuse_detection_manager_client.cc
 @@ -10,6 +10,7 @@
  
  #include "base/memory/ptr_util.h"

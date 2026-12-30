@@ -1,5 +1,5 @@
 diff --git a/app/brave_main_delegate.cc b/app/brave_main_delegate.cc
-index a990f05..bc75274 100644
+index 8a970b6..fa38475 100644
 --- a/app/brave_main_delegate.cc
 +++ b/app/brave_main_delegate.cc
 @@ -26,6 +26,11 @@
@@ -54,10 +54,10 @@ index 5621b1f..5c923ed 100644
  
  #endif  // BRAVE_APP_BRAVE_MAIN_DELEGATE_H_
 diff --git a/browser/ui/views/toolbar/brave_toolbar_view.cc b/browser/ui/views/toolbar/brave_toolbar_view.cc
-index 851b933..c410eb6 100644
+index e48e9b0..43de4e7 100644
 --- a/browser/ui/views/toolbar/brave_toolbar_view.cc
 +++ b/browser/ui/views/toolbar/brave_toolbar_view.cc
-@@ -212,8 +212,9 @@ class BraveToolbarView::LayoutGuard {
+@@ -213,8 +213,9 @@ class BraveToolbarView::LayoutGuard {
  };
  
  BraveToolbarView::BraveToolbarView(BrowserWindowInterface* browser,
@@ -102,10 +102,10 @@ index 6e2cb00..2f0e562 100644
    brave::InitializeResourceBundle();
    return ret;
 diff --git a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index a1909e1..105f5e0 100644
+index bec5e4f..f7c7599 100644
 --- a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -804,8 +804,7 @@ void RenderViewContextMenu::SetAIEngineForTesting(
+@@ -839,8 +839,7 @@ void RenderViewContextMenu::SetAIEngineForTesting(
  }
  #endif
  
@@ -116,10 +116,10 @@ index a1909e1..105f5e0 100644
    // Move "Open link in split view" to the last item of the first section (right
    // before the first separator) when present.
 diff --git a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.h b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.h
-index fc9de6e..f29894e 100644
+index 85185bb..90de315 100644
 --- a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.h
 +++ b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.h
-@@ -76,7 +76,7 @@ class RenderViewContextMenu : public RenderViewContextMenu_Chromium
+@@ -75,7 +75,7 @@ class RenderViewContextMenu : public RenderViewContextMenu_Chromium
   private:
    friend class RenderViewContextMenuTest;
    // RenderViewContextMenuBase:
@@ -129,7 +129,7 @@ index fc9de6e..f29894e 100644
  
  #if BUILDFLAG(ENABLE_EMAIL_ALIASES)
 diff --git a/chromium_src/net/cookies/cookie_monster.cc b/chromium_src/net/cookies/cookie_monster.cc
-index 1d3ed68..81ad1b7 100644
+index 1bc6016..92492b5 100644
 --- a/chromium_src/net/cookies/cookie_monster.cc
 +++ b/chromium_src/net/cookies/cookie_monster.cc
 @@ -32,14 +32,17 @@ CookieMonster::~CookieMonster() {}
@@ -174,7 +174,7 @@ index 1d3ed68..81ad1b7 100644
  
  void CookieMonster::SetCanonicalCookieAsync(
 diff --git a/chromium_src/net/cookies/cookie_monster.h b/chromium_src/net/cookies/cookie_monster.h
-index ea239a6..01d2268 100644
+index 098e62f..49ceaaf 100644
 --- a/chromium_src/net/cookies/cookie_monster.h
 +++ b/chromium_src/net/cookies/cookie_monster.h
 @@ -36,8 +36,6 @@ class NET_EXPORT CookieMonster : public CookieMonster_ChromiumImpl {
@@ -186,8 +186,8 @@ index ea239a6..01d2268 100644
  
    void SetCanonicalCookieAsync(
        std::unique_ptr<CanonicalCookie> cookie,
-@@ -52,6 +50,9 @@ class NET_EXPORT CookieMonster : public CookieMonster_ChromiumImpl {
-       GetCookieListCallback callback) override;
+@@ -58,6 +56,9 @@ class NET_EXPORT CookieMonster : public CookieMonster_ChromiumImpl {
+       const CookieOptions& options) override;
  
   private:
 +  bool CanChangeCookieableSchemes() const override;

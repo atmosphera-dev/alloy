@@ -339,7 +339,7 @@
  }  // namespace
 --- a/chrome/browser/serial/serial_chooser_context.cc
 +++ b/chrome/browser/serial/serial_chooser_context.cc
-@@ -131,11 +131,13 @@ void RecordPermissionRevocation(SerialPermissionRevoked type) {
+@@ -146,11 +146,13 @@ std::u16string GetServiceDisplayName(const device::BluetoothUUID& uuid) {
  
  }  // namespace
  
@@ -513,12 +513,12 @@
      : ObjectPermissionContextBase(
            ContentSettingsType::USB_GUARD,
            ContentSettingsType::USB_CHOOSER_DATA,
--          HostContentSettingsMapFactory::GetForProfile(profile)),
+-          HostContentSettingsMapFactory::GetForProfile(profile)) {
 +          settings ? settings
-+                   : HostContentSettingsMapFactory::GetForProfile(profile)),
-       is_incognito_(profile->IsOffTheRecord()) {
++                   : HostContentSettingsMapFactory::GetForProfile(profile)) {
    usb_policy_allowed_devices_ =
        std::make_unique<UsbPolicyAllowedDevices>(profile->GetPrefs());
+ }
 --- a/chrome/browser/usb/usb_chooser_context.h
 +++ b/chrome/browser/usb/usb_chooser_context.h
 @@ -31,7 +31,8 @@ class Profile;
@@ -576,7 +576,7 @@
  
 --- a/chrome/browser/usb/usb_chooser_controller.cc
 +++ b/chrome/browser/usb/usb_chooser_controller.cc
-@@ -101,10 +101,8 @@ UsbChooserController::UsbChooserController(
+@@ -100,10 +100,8 @@ UsbChooserController::UsbChooserController(
        render_frame_host_id_(render_frame_host->GetGlobalId()) {
    RenderFrameHost* main_frame = render_frame_host->GetMainFrame();
    origin_ = main_frame->GetLastCommittedOrigin();
@@ -585,7 +585,7 @@
    chooser_context_ =
 -      UsbChooserContextFactory::GetForProfile(profile)->AsWeakPtr();
 +      UsbChooserContextFactory::GetForFrame(render_frame_host)->AsWeakPtr();
-   DCHECK(chooser_context_);
+   CHECK(chooser_context_, base::NotFatalUntil::M163);
    chooser_context_->GetDevices(base::BindOnce(
        &UsbChooserController::GotUsbDeviceList, weak_factory_.GetWeakPtr()));
 --- a/components/permissions/contexts/bluetooth_chooser_context.cc
@@ -696,7 +696,7 @@
  
 --- a/content/browser/bluetooth/web_bluetooth_service_impl.cc
 +++ b/content/browser/bluetooth/web_bluetooth_service_impl.cc
-@@ -482,8 +482,9 @@ WebBluetoothServiceImpl::GetBluetoothAllowed() {
+@@ -508,8 +508,9 @@ WebBluetoothServiceImpl::GetBluetoothAllowed() {
    // |blink::mojom::WebBluetoothResult::WEB_BLUETOOTH_NOT_SUPPORTED| error.
    auto allow_result =
        delegate
@@ -708,19 +708,19 @@
            : BluetoothDelegate::AllowWebBluetoothResult::kBlockGloballyDisabled;
    switch (allow_result) {
      case BluetoothDelegate::AllowWebBluetoothResult::kBlockPolicy:
-@@ -532,8 +533,9 @@ void WebBluetoothServiceImpl::OnBluetoothScanningPromptEvent(
+@@ -558,8 +559,9 @@ void WebBluetoothServiceImpl::OnBluetoothScanningPromptEvent(
      BluetoothDelegate* delegate =
          GetContentClient()->browser()->GetBluetoothDelegate();
      if (delegate) {
--      delegate->BlockBluetoothScanning(web_contents()->GetBrowserContext(),
+-      delegate->BlockBluetoothScanning(render_frame_host().GetBrowserContext(),
 -                                       requesting_origin, embedding_origin);
 +      delegate->BlockBluetoothScanningForDocument(
-+          web_contents()->GetBrowserContext(), &render_frame_host(),
++          render_frame_host().GetBrowserContext(), &render_frame_host(),
 +          requesting_origin, embedding_origin);
      }
    } else if (event == BluetoothScanningPrompt::Event::kCanceled) {
      result = blink::mojom::WebBluetoothResult::PROMPT_CANCELED;
-@@ -1649,9 +1651,10 @@ void WebBluetoothServiceImpl::RequestScanningStart(
+@@ -1699,9 +1701,10 @@ void WebBluetoothServiceImpl::RequestScanningStart(
  
    BluetoothDelegate* delegate =
        GetContentClient()->browser()->GetBluetoothDelegate();

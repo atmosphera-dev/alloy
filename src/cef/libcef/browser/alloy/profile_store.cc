@@ -473,7 +473,8 @@ class SettingsOwner final : public CefBaseRefCounted {
   // The record of this site is closed, and without what it holds the site would look like
   // one that was never visited. So nothing may reach it: first its requests are refused,
   // from other sites too, then its documents end, and only then the cookie jar, which
-  // answers for all sites together, is told that there is nothing to wait for.
+  // answers for all sites together, is told that there is nothing to wait for. Its stores
+  // close last: asked before, the cookies would answer that there are none.
   void OnSiteDamaged(const std::string& domain) {
     CEF_REQUIRE_UIT();
     const auto [refusal, first] = refused_.try_emplace(domain, base::UnguessableToken::Create());
@@ -505,7 +506,8 @@ class SettingsOwner final : public CefBaseRefCounted {
     auto ended = base::BarrierClosure(native.size(), base::BindOnce(
         [](base::WeakPtr<SettingsOwner> owner, const std::string& domain,
            const base::UnguessableToken& refusal) {
-          if (owner && owner->StillRefused(domain, refusal)) owner->cookies_->LeaveOut(domain);
+          if (owner && owner->StillRefused(domain, refusal))
+            owner->cookies_->LeaveOut(domain, base::BindOnce(&SettingsOwner::CloseStoresOf, owner, domain, refusal));
         }, weak_factory_.GetWeakPtr(), domain, refusal));
     for (const auto& weak : native) {
       // Ending a page can let go of the last user of a context.
@@ -513,6 +515,14 @@ class SettingsOwner final : public CefBaseRefCounted {
         content::EndAlloySiteDocuments(context, OwnerOf(*target), base::BindRepeating(&RetireBrowserOf), ended);
       else ended.Run();
     }
+  }
+  // A store can stay open for minutes after the last page of its site, and knows what it
+  // had read. Its keys are gone, so it saves nothing.
+  void CloseStoresOf(const std::string& domain, const base::UnguessableToken& refusal) {
+    CEF_REQUIRE_UIT();
+    if (!StillRefused(domain, refusal)) return;
+    const GURL site("https://" + domain + "/");
+    stores_->Retire(site, url::Origin::Create(site), base::DoNothing());
   }
   // Deleted sites, whether they were damaged or not. A new record of each can be opened, so
   // nothing that it stores from now on is lost. `done` runs when a request to them is admitted

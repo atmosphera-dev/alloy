@@ -26,5 +26,27 @@ class SettingsSourcesTest(unittest.TestCase):
         self.assertEqual('ts_files = [\n  "a.ts",\n  "b.ts",\n]\n', self.render(text))
 
 
+class SettingsRoutesTest(unittest.TestCase):
+    NAME = 'brave/browser/resources/settings/brave_routes.ts'
+    BEFORE = "  if (pageVisibility.origin) {\n"
+    AFTER = "  }\n  r.SHIELDS = r.BASIC.createSection('/shields',\n    'shields')\n"
+
+    def test_the_whole_statement_goes_on_one_line_or_more(self):
+        for statement in ("    r.ORIGIN = r.BASIC.createSection('/origin', 'origin')\n",
+                          "    r.ORIGIN = r.BASIC.createSection('/origin', 'origin',\n"
+                          "      loadTimeData.getString('braveOriginTitle'), 'product-origin')\n"):
+            text = (self.BEFORE + statement + self.AFTER).encode()
+            self.assertEqual(self.BEFORE + self.AFTER, prune_origin.render(self.NAME, text).decode())
+
+
+class HalfStatementTest(unittest.TestCase):
+    def test_a_rewrite_that_breaks_the_brackets_is_refused(self):
+        name = 'brave/browser/resources/settings/br/settings_main.ts'
+        text = "import {\n  A,\n} from '../brave_origin_page/a.js'\n"
+        self.assertEqual(text, prune_origin.render('brave/other.ts', text.encode()).decode())
+        with self.assertRaisesRegex(RuntimeError, 'half of a statement'):
+            prune_origin.render(name, b"import a, { b } from 'x'\nimport { brave_origin_page,\n  c } from 'y'\n")
+
+
 if __name__ == '__main__':
     unittest.main()

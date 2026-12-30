@@ -1,105 +1,7 @@
---- a/components/brave_shields/core/common/adblock/resolver/BUILD.gn
-+++ b/components/brave_shields/core/common/adblock/resolver/BUILD.gn
-@@ -7,5 +7,7 @@
- static_library("resolver") {
-   sources = [
-+    "../source_identity.cc",
-+    "../source_identity.h",
-     "adblock_domain_resolver.cc",
-     "adblock_domain_resolver.h",
-   ]
-@@ -15,5 +17,6 @@
-   deps = [
-     "//brave/components/brave_shields/core/common/adblock/rs:rust_lib",
-+    "//crypto",
-     "//net",
-   ]
- }
---- a/components/brave_shields/core/common/adblock/rs/src/lib.rs
-+++ b/components/brave_shields/core/common/adblock/rs/src/lib.rs
-@@ -22,6 +22,7 @@
-     extern "Rust" {
-         type FilterSet;
-         fn new_filter_set(debug: bool) -> Box<FilterSet>;
-+        fn source_identity(&self) -> &[u8];
-         fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult;
-         fn add_filter_list_with_permissions(
-             &mut self,
-@@ -127,4 +128,7 @@
-     unsafe extern "C++" {
-+        include!("brave/components/brave_shields/core/common/adblock/source_identity.h");
-+        fn hash_filter_source(previous: &[u8], rules: &[u8], permissions: u8) -> Vec<u8>;
-+
-         include!(
-             "brave/components/brave_shields/core/common/adblock/resolver/adblock_domain_resolver.h"
-         );
---- a/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
-+++ b/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
-@@ -10,7 +10,7 @@
- use crate::ffi::{AddFilterListResult, AddedFiltersRecord};
- use crate::result::InternalError;
- 
--pub struct FilterSet(pub(crate) InnerFilterSet);
-+pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>);
- 
- impl Default for Box<FilterSet> {
-     fn default() -> Self {
-@@ -19,10 +19,15 @@
- }
- 
- pub fn new_filter_set(debug: bool) -> Box<FilterSet> {
--    Box::new(FilterSet(InnerFilterSet::new(debug)))
-+    Box::new(FilterSet(InnerFilterSet::new(debug),
-+        crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0)))
- }
- 
- impl FilterSet {
-+    pub fn source_identity(&self) -> &[u8] {
-+        &self.1
-+    }
-+
-     pub fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult {
-         self.add_filter_list_with_permissions(rules, 0)
-     }
-@@ -32,6 +37,7 @@
-         rules: &CxxVector<u8>,
-         permission_mask: u8,
-     ) -> AddFilterListResult {
-+        self.1 = crate::ffi::hash_filter_source(&self.1, rules.as_slice(), permission_mask);
-         || -> Result<AddedFiltersRecord, InternalError> {
-             Ok(self
-                 .0
---- a/components/brave_shields/content/browser/BUILD.gn
-+++ b/components/brave_shields/content/browser/BUILD.gn
-@@ -84,4 +84,5 @@
-     "//content/public/browser",
-+    "//crypto",
-     "//mojo/public/cpp/bindings",
-     "//third_party/blink/public/mojom:mojom_platform_headers",
-     "//url",
---- a/components/brave_shields/content/browser/ad_block_service.h
-+++ b/components/brave_shields/content/browser/ad_block_service.h
-@@ -118,4 +118,9 @@
-     bool CanLoadDAT() const {return accepts_cache_&&epoch_->current();}
-+    void ConfigureSnapshotCache(AdBlockDATCacheManager* cache,
-+        base::RepeatingCallback<std::string()> configuration) {
-+      snapshot_cache_=cache;configuration_=std::move(configuration);
-+    }
-+    const std::string& snapshot_identity() const {return snapshot_identity_;}
- 
-     void OnDATFileRead(DATFileDataBuffer dat);
- 
-@@ -149,4 +154,7 @@
-     bool accepts_cache_=true;
-+    raw_ptr<AdBlockDATCacheManager> snapshot_cache_=nullptr;
-+    base::RepeatingCallback<std::string()> configuration_;
-+    std::string snapshot_identity_;
-     base::WeakPtrFactory<SourceProviderObserver> weak_factory_{this};
-   };
- 
---- a/components/brave_shields/content/browser/ad_block_service.cc
-+++ b/components/brave_shields/content/browser/ad_block_service.cc
-@@ -16,5 +16,8 @@
+--- a/components/brave_shields/core/browser/ad_block_service.cc
++++ b/components/brave_shields/core/browser/ad_block_service.cc
+@@ -17,6 +17,9 @@
+ #include "base/functional/bind.h"
  #include "base/functional/callback_forward.h"
  #include "base/functional/callback_helpers.h"
 +#include "base/json/json_writer.h"
@@ -108,14 +10,16 @@
  #include "base/location.h"
  #include "base/logging.h"
  #include "base/memory/scoped_refptr.h"
-@@ -39,4 +40,6 @@
+@@ -43,6 +46,8 @@
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_registry_simple.h"
  #include "components/prefs/pref_service.h"
 +#include "crypto/hash.h"
 +#include "third_party/boringssl/src/include/openssl/mem.h"
  #include "services/network/public/cpp/features.h"
  
  namespace brave_shields {
-@@ -136,6 +139,22 @@
+@@ -137,6 +142,22 @@ void AdBlockService::SourceProviderObserver::OnDATFileRead(
  void AdBlockService::SourceProviderObserver::OnFilterSetCreated(
      std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set) {
    TRACE_EVENT("brave.adblock", "OnFilterSetCreated");
@@ -138,7 +42,9 @@
    LoadResources(std::move(filter_set));
  }
  
-@@ -322,7 +343,31 @@
+@@ -319,9 +340,33 @@ AdBlockService::AdBlockService(
+   if (backends) retirement_ = backends->observe_close.Run(base::BindRepeating(
+       &AdBlockService::OnProfileClosing, weak_factory_.GetWeakPtr()));
    if(use_dat_cache_) {
 +    if(backends) {
 +      auto configure=[&](SourceProviderObserver& observer,bool primary) {
@@ -166,13 +72,14 @@
      read_default_epoch_=default_service_observer_->epoch();
      read_additional_epoch_=additional_filters_service_observer_->epoch();
 -    dat_cache_manager_->MaybeReadCachedDATFiles(base::BindOnce(
--        &AdBlockService::OnReadCachedDATFiles,weak_factory_.GetWeakPtr()));
 +    if(backends) OnReadCachedDATFiles(std::nullopt,std::nullopt);
 +    else dat_cache_manager_->MaybeReadCachedDATFiles(base::BindOnce(
-+        &AdBlockService::OnReadCachedDATFiles,weak_factory_.GetWeakPtr()));
+         &AdBlockService::OnReadCachedDATFiles,weak_factory_.GetWeakPtr()));
    }
  }
-@@ -422,5 +467,7 @@
+@@ -429,8 +474,10 @@ void AdBlockService::OnEngineLoaded(
+ 
+   if(!weak||!epoch->current())return;
    if (serialized_dat.has_value() && !serialized_dat->empty()) {
 -    dat_cache_manager_->WriteDATFile(is_default_engine,
 -                                     std::move(*serialized_dat),epoch);
@@ -182,3 +89,106 @@
 +    else dat_cache_manager_->WriteDATFile(is_default_engine,std::move(*serialized_dat),epoch);
    }
  }
+ 
+--- a/components/brave_shields/core/browser/ad_block_service.h
++++ b/components/brave_shields/core/browser/ad_block_service.h
+@@ -112,6 +112,11 @@ class AdBlockService {
+     void OnChanged(bool is_default_engine) override;
+     std::shared_ptr<AdBlockLoadEpoch> epoch() const {return epoch_;}
+     bool CanLoadDAT() const {return accepts_cache_&&epoch_->current();}
++    void ConfigureSnapshotCache(AdBlockDATCacheManager* cache,
++        base::RepeatingCallback<std::string()> configuration) {
++      snapshot_cache_=cache;configuration_=std::move(configuration);
++    }
++    const std::string& snapshot_identity() const {return snapshot_identity_;}
+ 
+     void OnDATFileRead(DATFileDataBuffer dat);
+ 
+@@ -144,6 +149,9 @@ class AdBlockService {
+     std::shared_ptr<AdBlockLoadEpoch> epoch_=std::make_shared<AdBlockLoadEpoch>();
+     std::unique_ptr<rust::Box<adblock::FilterSet>> pending_filter_set_;
+     bool accepts_cache_=true;
++    raw_ptr<AdBlockDATCacheManager> snapshot_cache_=nullptr;
++    base::RepeatingCallback<std::string()> configuration_;
++    std::string snapshot_identity_;
+     base::WeakPtrFactory<SourceProviderObserver> weak_factory_{this};
+   };
+ 
+--- a/components/brave_shields/core/common/adblock/resolver/BUILD.gn
++++ b/components/brave_shields/core/common/adblock/resolver/BUILD.gn
+@@ -5,6 +5,8 @@
+ 
+ static_library("resolver") {
+   sources = [
++    "../source_identity.cc",
++    "../source_identity.h",
+     "adblock_domain_resolver.cc",
+     "adblock_domain_resolver.h",
+   ]
+@@ -13,6 +15,7 @@ static_library("resolver") {
+ 
+   deps = [
+     "//brave/components/brave_shields/core/common/adblock/rs:rust_lib",
++    "//crypto",
+     "//net",
+   ]
+ }
+--- a/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
+@@ -12,6 +12,7 @@ use crate::result::InternalError;
+ pub struct FilterSet {
+     pub(crate) inner: InnerFilterSet,
+     pub(crate) debug: bool,
++    source_identity: Vec<u8>,
+ }
+ 
+ impl Default for Box<FilterSet> {
+@@ -21,10 +22,18 @@ impl Default for Box<FilterSet> {
+ }
+ 
+ pub fn new_filter_set(debug: bool) -> Box<FilterSet> {
+-    Box::new(FilterSet { inner: InnerFilterSet::new(debug), debug })
++    Box::new(FilterSet {
++        inner: InnerFilterSet::new(debug),
++        debug,
++        source_identity: crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0),
++    })
+ }
+ 
+ impl FilterSet {
++    pub fn source_identity(&self) -> &[u8] {
++        &self.source_identity
++    }
++
+     pub fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult {
+         self.add_filter_list_with_permissions(rules, 0)
+     }
+@@ -34,6 +43,8 @@ impl FilterSet {
+         rules: &CxxVector<u8>,
+         permission_mask: u8,
+     ) -> AddFilterListResult {
++        self.source_identity =
++            crate::ffi::hash_filter_source(&self.source_identity, rules.as_slice(), permission_mask);
+         || -> Result<AddedFiltersRecord, InternalError> {
+             Ok(self
+                 .inner
+--- a/components/brave_shields/core/common/adblock/rs/src/lib.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/lib.rs
+@@ -22,6 +22,7 @@ mod ffi {
+     extern "Rust" {
+         type FilterSet;
+         fn new_filter_set(debug: bool) -> Box<FilterSet>;
++        fn source_identity(&self) -> &[u8];
+         fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult;
+         fn add_filter_list_with_permissions(
+             &mut self,
+@@ -116,6 +117,9 @@ mod ffi {
+     }
+ 
+     unsafe extern "C++" {
++        include!("brave/components/brave_shields/core/common/adblock/source_identity.h");
++        fn hash_filter_source(previous: &[u8], rules: &[u8], permissions: u8) -> Vec<u8>;
++
+         include!(
+             "brave/components/brave_shields/core/common/adblock/resolver/adblock_domain_resolver.h"
+         );

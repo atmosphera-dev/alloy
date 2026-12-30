@@ -191,7 +191,7 @@ diff --git a/chrome/browser/ui/webui/net_export_ui.h b/chrome/browser/ui/webui/n
 diff --git a/components/crash/core/app/crashpad.cc b/components/crash/core/app/crashpad.cc
 --- a/components/crash/core/app/crashpad.cc
 +++ b/components/crash/core/app/crashpad.cc
-@@ -13,6 +13,7 @@
+@@ -14,6 +14,7 @@
  #include <string_view>
  #include <vector>
  
@@ -199,7 +199,7 @@ diff --git a/components/crash/core/app/crashpad.cc b/components/crash/core/app/c
  #include "base/base_paths.h"
  #include "base/check.h"
  #include "base/command_line.h"
-@@ -59,7 +60,7 @@ base::FilePath* g_database_path;
+@@ -61,7 +62,7 @@ base::FilePath* g_database_path;
  
  crashpad::CrashReportDatabase* g_database;
  
@@ -208,7 +208,7 @@ diff --git a/components/crash/core/app/crashpad.cc b/components/crash/core/app/c
    DCHECK(!g_database_path);
  
    // Intentionally leaked.
-@@ -73,6 +74,9 @@ bool InitializeCrashpadImpl(bool initial_client,
+@@ -75,6 +76,9 @@ bool InitializeCrashpadImpl(bool initial_client,
                              const std::vector<std::string>& initial_arguments,
                              bool embedded_handler,
                              const std::vector<base::FilePath>& attachments) {
@@ -218,7 +218,7 @@ diff --git a/components/crash/core/app/crashpad.cc b/components/crash/core/app/c
    static bool initialized = false;
    DCHECK(!initialized);
    initialized = true;
-@@ -193,6 +197,7 @@ bool InitializeCrashpadImpl(bool initial_client,
+@@ -195,6 +199,7 @@ bool InitializeCrashpadImpl(bool initial_client,
  #endif
    }
    return true;
@@ -556,9 +556,9 @@ diff --git a/content/browser/devtools/protocol/media_recorder.cc b/content/brows
  
 +#include "base/alloy/buildflags.h"
  #include "base/functional/bind.h"
+ #include "base/task/bind_post_task.h"
  #include "base/task/sequenced_task_runner.h"
- #include "base/timer/timer.h"
-@@ -184,7 +185,7 @@ class MediaRecorderVideoFrameReceiver : public media::VideoFrameReceiver {
+@@ -201,7 +202,7 @@ class MediaRecorderVideoFrameReceiver : public media::VideoFrameReceiver {
  #if BUILDFLAG(ENABLE_LIBAOM)
  // Determines the snapshot size that best-fits the Surface's content to the
  // remote's requested image size.
@@ -567,7 +567,7 @@ diff --git a/content/browser/devtools/protocol/media_recorder.cc b/content/brows
                                  int screencast_max_width,
                                  int screencast_max_height) {
    if (surface_size.IsEmpty()) {
-@@ -229,6 +230,9 @@ Response MediaRecorder::Start(RenderFrameHostImpl* host,
+@@ -282,6 +283,9 @@ Response MediaRecorder::Start(RenderFrameHostImpl* host,
                                int max_width,
                                int max_height,
                                int frame_rate) {
@@ -577,18 +577,18 @@ diff --git a/content/browser/devtools/protocol/media_recorder.cc b/content/brows
  #if !BUILDFLAG(ENABLE_LIBAOM)
    return Response::ServerError(
        "Video recording is not supported without AV1/libaom enabled.");
-@@ -328,6 +332,7 @@ Response MediaRecorder::Start(RenderFrameHostImpl* host,
+@@ -343,6 +347,7 @@ Response MediaRecorder::Start(RenderFrameHostImpl* host,
  
    return Response::Success();
  #endif
 +#endif
  }
  
- void MediaRecorder::RequestRefreshFrame() {
+ void MediaRecorder::StartDisplayCapture(
 diff --git a/content/browser/devtools/protocol/network_handler.cc b/content/browser/devtools/protocol/network_handler.cc
 --- a/content/browser/devtools/protocol/network_handler.cc
 +++ b/content/browser/devtools/protocol/network_handler.cc
-@@ -13,6 +13,7 @@
+@@ -14,6 +14,7 @@
  #include <utility>
  #include <variant>
  
@@ -596,7 +596,7 @@ diff --git a/content/browser/devtools/protocol/network_handler.cc b/content/brow
  #include "base/barrier_closure.h"
  #include "base/base64.h"
  #include "base/byte_size.h"
-@@ -4128,7 +4129,13 @@ void NetworkHandler::OnLoadNetworkResourceFinished(
+@@ -4422,7 +4423,13 @@ void NetworkHandler::OnLoadNetworkResourceFinished(
      bool is_binary = !base::IsStringUTF8(content);
      // TODO(sigurds): Use the data-pipe from the network loader.
      scoped_refptr<DevToolsStreamFile> stream =
@@ -619,10 +619,10 @@ diff --git a/content/browser/devtools/protocol/tracing_handler.cc b/content/brow
  #include <vector>
  
 +#include "base/alloy/buildflags.h"
+ #include "base/base64.h"
  #include "base/format_macros.h"
  #include "base/functional/bind.h"
- #include "base/json/json_writer.h"
-@@ -982,7 +983,12 @@ Response TracingHandler::End() {
+@@ -1118,7 +1119,12 @@ Response TracingHandler::End() {
      endpoint = new DevToolsStreamEndpoint(
          weak_factory_.GetWeakPtr(),
          DevToolsStreamFile::Create(
@@ -934,15 +934,15 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    observers_.RemoveObserver(observer);
    if (!observers_.empty())
-@@ -549,6 +590,7 @@ void WebRTCInternals::RemoveObserver(WebRTCInternalsUIObserver* observer) {
-   // TODO(tommi): Consider removing all the peer_connection_data().
+@@ -550,6 +591,7 @@ void WebRTCInternals::RemoveObserver(WebRTCInternalsUIObserver* observer) {
    for (auto& dictionary : peer_connection_data())
      FreeLogList(&dictionary);
+   current_state_requested_ = false;
 +#endif
  }
  
  void WebRTCInternals::AddConnectionsObserver(
-@@ -564,6 +606,9 @@ void WebRTCInternals::RemoveConnectionsObserver(
+@@ -565,6 +607,9 @@ void WebRTCInternals::RemoveConnectionsObserver(
  }
  
  void WebRTCInternals::UpdateObserver(WebRTCInternalsUIObserver* observer) {
@@ -952,12 +952,15 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    if (peer_connection_data().size() > 0)
      observer->OnUpdate("update-all-peer-connections", &peer_connection_data_);
-@@ -579,16 +624,21 @@ void WebRTCInternals::UpdateObserver(WebRTCInternalsUIObserver* observer) {
+@@ -580,6 +625,7 @@ void WebRTCInternals::UpdateObserver(WebRTCInternalsUIObserver* observer) {
    }
    UpdateWakeLock();
    UpdateStatsTimer();
 +#endif
  }
+ 
+ void WebRTCInternals::MaybeRequestCurrentState() {
+@@ -595,12 +641,16 @@ void WebRTCInternals::MaybeRequestCurrentState() {
  
  void WebRTCInternals::EnableAudioDebugRecordings(
      content::WebContents* web_contents) {
@@ -974,7 +977,7 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
  }
  
  void WebRTCInternals::DisableAudioDebugRecordings() {
-@@ -616,6 +666,9 @@ const base::FilePath& WebRTCInternals::GetAudioDebugRecordingsFilePath() const {
+@@ -628,6 +678,9 @@ const base::FilePath& WebRTCInternals::GetAudioDebugRecordingsFilePath() const {
  
  void WebRTCInternals::EnableLocalEventLogRecordings(
      content::WebContents* web_contents) {
@@ -984,7 +987,7 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    CHECK(web_contents, base::NotFatalUntil::M160);
    CHECK(CanToggleEventLogRecordings(), base::NotFatalUntil::M160);
-@@ -628,6 +681,7 @@ void WebRTCInternals::EnableLocalEventLogRecordings(
+@@ -640,6 +693,7 @@ void WebRTCInternals::EnableLocalEventLogRecordings(
  #else
    MaybeShowSelectFileDialog(web_contents, SelectionType::kRtcEventLogs);
  #endif
@@ -992,7 +995,7 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
  }
  
  void WebRTCInternals::DisableLocalEventLogRecordings() {
-@@ -643,6 +697,9 @@ void WebRTCInternals::DisableLocalEventLogRecordings() {
+@@ -655,6 +709,9 @@ void WebRTCInternals::DisableLocalEventLogRecordings() {
  
  void WebRTCInternals::EnableDataChannelRecordings(
      content::WebContents* web_contents) {
@@ -1002,7 +1005,7 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
  #if BUILDFLAG(IS_ANDROID)
    WebRtcEventLogger* const logger = WebRtcEventLogger::Get();
-@@ -653,6 +710,7 @@ void WebRTCInternals::EnableDataChannelRecordings(
+@@ -665,6 +722,7 @@ void WebRTCInternals::EnableDataChannelRecordings(
    MaybeShowSelectFileDialog(web_contents,
                              SelectionType::kDataChannelRecordings);
  #endif
@@ -1010,7 +1013,7 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
  }
  
  void WebRTCInternals::DisableDataChannelRecordings() {
-@@ -851,6 +909,9 @@ void WebRTCInternals::OnRendererExit(int render_process_id) {
+@@ -863,6 +921,9 @@ void WebRTCInternals::OnRendererExit(int render_process_id) {
  }
  
  void WebRTCInternals::EnableAudioDebugRecordingsOnAllRenderProcessHosts() {
@@ -1018,9 +1021,9 @@ diff --git a/content/browser/webrtc/webrtc_internals.cc b/content/browser/webrtc
 +  return;
 +#else
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
-   CHECK(!audio_debug_recording_session_, base::NotFatalUntil::M160);
-   mojo::PendingRemote<audio::mojom::DebugRecording> debug_recording;
-@@ -865,6 +926,7 @@ void WebRTCInternals::EnableAudioDebugRecordingsOnAllRenderProcessHosts() {
+   // Enabling again while recording, e.g. from a stale second
+   // chrome://webrtc-internals page, or on Android where there is no file
+@@ -882,6 +943,7 @@ void WebRTCInternals::EnableAudioDebugRecordingsOnAllRenderProcessHosts() {
      i.GetCurrentValue()->EnableAudioDebugRecordings(
          audio_debug_recordings_file_path_);
    }
@@ -1159,7 +1162,7 @@ diff --git a/services/network/network_service.cc b/services/network/network_serv
  #include "base/barrier_closure.h"
  #include "base/check.h"
  #include "base/check_is_test.h"
-@@ -696,6 +697,9 @@ void NetworkService::StartNetLog(base::File file,
+@@ -692,6 +693,9 @@ void NetworkService::StartNetLog(base::File file,
                                   net::NetLogFileFormat file_format,
                                   base::DictValue constants,
                                   std::optional<base::TimeDelta> duration) {
@@ -1169,7 +1172,7 @@ diff --git a/services/network/network_service.cc b/services/network/network_serv
    if (max_total_size == net::FileNetLogObserver::kNoLimit) {
      StartNetLogUnbounded(std::move(file), capture_mode, file_format,
                           std::move(constants));
-@@ -709,6 +713,7 @@ void NetworkService::StartNetLog(base::File file,
+@@ -705,6 +709,7 @@ void NetworkService::StartNetLog(base::File file,
          base::BindOnce(&NetworkService::StopNetLog, weak_factory_.GetWeakPtr()),
          *duration);
    }
@@ -1177,7 +1180,7 @@ diff --git a/services/network/network_service.cc b/services/network/network_serv
  }
  
  void NetworkService::StopNetLog() {
-@@ -741,8 +746,12 @@ void NetworkService::AttachNetLogProxy(
+@@ -737,8 +742,12 @@ void NetworkService::AttachNetLogProxy(
  }
  
  void NetworkService::SetSSLKeyLogFile(base::File file) {
@@ -1201,7 +1204,7 @@ diff --git a/services/tracing/perfetto/consumer_host.cc b/services/tracing/perfe
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
  #include "base/logging.h"
-@@ -587,6 +588,14 @@ void ConsumerHost::EnableTracing(
+@@ -582,6 +583,14 @@ void ConsumerHost::EnableTracing(
      mojo::PendingRemote<mojom::TracingSessionClient> tracing_session_client,
      const perfetto::TraceConfig& trace_config,
      base::File output_file) {
@@ -1242,7 +1245,7 @@ diff --git a/services/tracing/public/cpp/background_tracing/trace_report_databas
  constexpr int kCurrentVersionNumber = 6;
  
  ClientTraceReport GetReportFromStatement(sql::Statement& statement) {
-@@ -106,6 +111,9 @@ TraceReportDatabase::TraceReportDatabase()
+@@ -104,6 +109,9 @@ TraceReportDatabase::TraceReportDatabase()
  }
  
  bool TraceReportDatabase::OpenDatabase(const base::FilePath& path) {
@@ -1252,7 +1255,7 @@ diff --git a/services/tracing/public/cpp/background_tracing/trace_report_databas
    if (database_.is_open()) {
      DCHECK_EQ(db_file_path_, path.Append(kLocalTracesDatabasePath));
      return EnsureTableCreated();
-@@ -123,6 +131,7 @@ bool TraceReportDatabase::OpenDatabase(const base::FilePath& path) {
+@@ -121,6 +129,7 @@ bool TraceReportDatabase::OpenDatabase(const base::FilePath& path) {
    }
  
    return EnsureTableCreated();
@@ -1260,7 +1263,7 @@ diff --git a/services/tracing/public/cpp/background_tracing/trace_report_databas
  }
  
  bool TraceReportDatabase::OpenDatabaseInMemoryForTesting() {
-@@ -138,6 +147,9 @@ bool TraceReportDatabase::OpenDatabaseInMemoryForTesting() {
+@@ -136,6 +145,9 @@ bool TraceReportDatabase::OpenDatabaseInMemoryForTesting() {
  }
  
  bool TraceReportDatabase::OpenDatabaseIfExists(const base::FilePath& path) {
@@ -1270,7 +1273,7 @@ diff --git a/services/tracing/public/cpp/background_tracing/trace_report_databas
    if (database_.is_open()) {
      DCHECK_EQ(db_file_path_, path.Append(kLocalTracesDatabasePath));
      return database_.DoesTableExist(kLocalTracesIndexTableName) &&
-@@ -160,9 +172,13 @@ bool TraceReportDatabase::OpenDatabaseIfExists(const base::FilePath& path) {
+@@ -158,9 +170,13 @@ bool TraceReportDatabase::OpenDatabaseIfExists(const base::FilePath& path) {
    }
  
    return EnsureTableCreated();
@@ -1284,7 +1287,7 @@ diff --git a/services/tracing/public/cpp/background_tracing/trace_report_databas
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    if (!is_initialized()) {
      return false;
-@@ -218,6 +234,7 @@ bool TraceReportDatabase::AddTrace(const NewTraceReport& new_report) {
+@@ -216,6 +232,7 @@ bool TraceReportDatabase::AddTrace(const NewTraceReport& new_report) {
      create_payload.Run();
    }
    return transaction.Commit();
@@ -1312,7 +1315,7 @@ diff --git a/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc b/s
    PerfettoTracedProcess::Get().DeferOrConnectProducerSocket(std::move(cb));
  }
  #endif
-@@ -294,7 +295,7 @@ void PerfettoTracedProcess::SetupClientLibrary(bool enable_consumer,
+@@ -301,7 +302,7 @@ void PerfettoTracedProcess::SetupClientLibrary(
    init_args.disallow_merging_with_system_tracks = true;
    init_args.process_uuid =
        TraceStartupConfig::GetInstance().GetProcessTrackUuid();
@@ -1324,15 +1327,15 @@ diff --git a/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc b/s
 diff --git a/services/tracing/public/cpp/perfetto/perfetto_tracing_backend.cc b/services/tracing/public/cpp/perfetto/perfetto_tracing_backend.cc
 --- a/services/tracing/public/cpp/perfetto/perfetto_tracing_backend.cc
 +++ b/services/tracing/public/cpp/perfetto/perfetto_tracing_backend.cc
-@@ -4,6 +4,7 @@
- 
- #include "services/tracing/public/cpp/perfetto/perfetto_tracing_backend.h"
+@@ -8,6 +8,7 @@
+ #include <string_view>
+ #include <utility>
  
 +#include "base/alloy/buildflags.h"
  #include "base/auto_reset.h"
+ #include "base/check.h"
  #include "base/command_line.h"
- #include "base/containers/flat_map.h"
-@@ -393,6 +394,12 @@ class ConsumerEndpoint : public perfetto::ConsumerEndpoint,
+@@ -470,6 +471,12 @@ class ConsumerEndpoint : public perfetto::ConsumerEndpoint,
    void EnableTracing(const perfetto::TraceConfig& trace_config,
                       perfetto::base::ScopedFile file) override {
      DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -1345,7 +1348,7 @@ diff --git a/services/tracing/public/cpp/perfetto/perfetto_tracing_backend.cc b/
      trace_config_ = trace_config;
  #if BUILDFLAG(IS_WIN)
      // TODO(crbug.com/40736989): Add support on Windows.
-@@ -406,6 +413,10 @@ class ConsumerEndpoint : public perfetto::ConsumerEndpoint,
+@@ -483,6 +490,10 @@ class ConsumerEndpoint : public perfetto::ConsumerEndpoint,
    }
  
    void ChangeTraceConfig(const perfetto::TraceConfig& trace_config) override {
@@ -1435,7 +1438,7 @@ diff --git a/v8/BUILD.gn b/v8/BUILD.gn
  import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
  import("//brave/v8/sources.gni")
  import("//build/config/android/config.gni")
-@@ -1287,6 +1288,12 @@ config("v8_header_features") {
+@@ -1313,6 +1314,12 @@ config("v8_header_features") {
    } else {
      defines = enabled_external_v8_defines
    }
@@ -1451,7 +1454,7 @@ diff --git a/v8/BUILD.gn b/v8/BUILD.gn
 diff --git a/v8/src/codegen/external-reference.h b/v8/src/codegen/external-reference.h
 --- a/v8/src/codegen/external-reference.h
 +++ b/v8/src/codegen/external-reference.h
-@@ -713,7 +713,7 @@ class ExternalReference {
+@@ -685,7 +685,7 @@ class ExternalReference {
      CHECK(!IsIsolateFieldId());
    }
  
@@ -1463,7 +1466,7 @@ diff --git a/v8/src/codegen/external-reference.h b/v8/src/codegen/external-refer
 diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
 --- a/v8/src/flags/flag-definitions.h
 +++ b/v8/src/flags/flag-definitions.h
-@@ -289,6 +289,30 @@
+@@ -300,6 +300,30 @@
  #define DEFINE_DEBUG_BOOL DEFINE_BOOL_READONLY
  #endif
  
@@ -1494,7 +1497,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  //
  // Flags in all modes.
  //
-@@ -378,7 +402,7 @@ DEFINE_STRING(flag_processing_mode, nullptr,
+@@ -389,7 +413,7 @@ DEFINE_STRING(flag_processing_mode, nullptr,
  // Flags for language modes and experimental language features.
  DEFINE_BOOL(use_strict, false, "enforce strict mode")
  
@@ -1503,16 +1506,16 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  DEFINE_IMPLICATION(js_import_bytes, js_immutable_arraybuffer)
  
-@@ -657,7 +681,7 @@ DEFINE_BOOL(maglev_pretenure_store_values, true,
-             "allocation sites.")
+@@ -674,7 +698,7 @@ DEFINE_BOOL(maglev_cons_string_elision, true,
+             "Native support for cons strings and their elision in maglev.")
  DEFINE_BOOL(maglev_poly_calls, true, "Support (inlining) polymorphic calls")
  DEFINE_BOOL(maglev_truncation, true, "Enable Maglev truncation pass")
 -DEFINE_DEVELOPER_FLAG(trace_maglev_truncation, "trace maglev truncation pass")
 +ALLOY_DEFINE_DEVELOPER_FLAG(trace_maglev_truncation, "trace maglev truncation pass")
  
- DEFINE_EXPERIMENTAL_FEATURE(maglev_licm, "loop invariant code motion")
  DEFINE_WEAK_IMPLICATION(maglev_future, maglev_speculative_hoist_phi_untagging)
-@@ -672,9 +696,9 @@ DEFINE_BOOL(turbolev_truncated_int32_phis, true,
+ DEFINE_WEAK_IMPLICATION(maglev_future, maglev_inline_api_calls)
+@@ -686,9 +710,9 @@ DEFINE_BOOL(turbolev_truncated_int32_phis, true,
  // it doesn't not enable this pass in the maglev pipeline?
  DEFINE_BOOL(maglev_range_analysis, true,
              "Enable Maglev range value analysis pass")
@@ -1524,7 +1527,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(maglev_use_unreliable_maps, true,
              "Use unreliable unstable maps in Maglev")
  DEFINE_BOOL(maglev_range_verification, false,
-@@ -751,11 +775,11 @@ DEFINE_BOOL(turbolev_non_eager_loop_peeling, true,
+@@ -765,11 +789,11 @@ DEFINE_BOOL(turbolev_non_eager_loop_peeling, true,
              "enable Turbolev non-eager loop peeling")
  DEFINE_BOOL(turbolev_eager_loop_peeling_osr, true,
              "use eager loop peeling in Turbolev OSR compiles")
@@ -1538,7 +1541,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                "filter for maglev's tracing/printing options")
  DEFINE_VERIFICATION_FLAG(maglev_assert, "insert extra assertion in maglev code")
  DEFINE_DEBUG_BOOL(maglev_assert_stack_size, true,
-@@ -765,56 +789,56 @@ DEFINE_EXPERIMENTAL_FEATURE(
+@@ -779,56 +803,56 @@ DEFINE_EXPERIMENTAL_FEATURE(
  
  DEFINE_IMPLICATION(maglev_assert_types, turboshaft_enable_debug_features)
  DEFINE_BOOL(maglev_break_on_entry, false, "insert an int3 on maglev entries")
@@ -1619,7 +1622,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                       "trace maglev register allocation")
  #endif  // V8_ENABLE_MAGLEV_GRAPH_PRINTER
  
-@@ -883,7 +907,7 @@ DEFINE_UINT(json_parse_max_heuristically_internalized_strings, 100'000,
+@@ -900,7 +924,7 @@ DEFINE_UINT(json_parse_max_heuristically_internalized_strings, 100'000,
              "Maximum number of strings that are eagerly internalized during "
              "JSON.parse() based on heuristics. 0 means only strings that "
              "must be internalized e.g. property keys will be internalized.")
@@ -1628,7 +1631,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_json_parse_internalization,
      "Print heuristic internalization stats after each JSON.parse()")
  
-@@ -893,7 +917,7 @@ DEFINE_BOOL(cache_property_key_string_adds, true,
+@@ -910,7 +934,7 @@ DEFINE_BOOL(cache_property_key_string_adds, true,
  
  DEFINE_UINT(smi_string_cache_size, 8192, "Full size of SmiStringCache")
  DEFINE_UINT(double_string_cache_size, 4096, "Full size of DoubleStringCache")
@@ -1637,7 +1640,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "Print NumberString caches stats on GC and at the end")
  DEFINE_WEAK_IMPLICATION(trace_number_string_cache, native_code_counters)
  
-@@ -953,7 +977,7 @@ DEFINE_INT(efficiency_mode_delay_turbofan_multiply, 3,
+@@ -970,7 +994,7 @@ DEFINE_INT(efficiency_mode_delay_turbofan_multiply, 3,
             "while in efficiency mode.")
  
  // Flag to select wasm trace mark type
@@ -1646,7 +1649,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      wasm_trace_native, nullptr,
      "Select which native code sequence to use for wasm trace instruction: "
      "default or cpuid")
-@@ -1042,7 +1066,7 @@ DEFINE_NEG_IMPLICATION(turboshaft_assert_types, concurrent_builtin_generation)
+@@ -1059,7 +1083,7 @@ DEFINE_NEG_IMPLICATION(turboshaft_assert_types, concurrent_builtin_generation)
  DEFINE_VERIFICATION_FLAG(verify_simplified_lowering,
                           "verify graph generated by simplified lowering")
  
@@ -1655,19 +1658,13 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  // Depend on --trace-deopt-verbose for reporting dependency invalidations.
  DEFINE_IMPLICATION(trace_compilation_dependencies, trace_deopt_verbose)
  
-@@ -1075,17 +1099,17 @@ DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
+@@ -1091,13 +1115,13 @@ DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
  DEFINE_UINT(minor_ms_max_page_age, 4,
              "max age for a page after which it is force promoted to old space")
  
 -DEFINE_DEVELOPER_FLAG(trace_page_promotions, "trace page promotion decisions")
--DEFINE_DEVELOPER_FLAG(trace_pretenuring,
-+ALLOY_DEFINE_DEVELOPER_FLAG(trace_page_promotions, "trace page promotion decisions")
-+ALLOY_DEFINE_DEVELOPER_FLAG(trace_pretenuring,
-                       "trace pretenuring decisions of HAllocate instructions")
--DEFINE_DEVELOPER_FLAG(trace_pretenuring_statistics,
-+ALLOY_DEFINE_DEVELOPER_FLAG(trace_pretenuring_statistics,
-                       "trace allocation site pretenuring statistics")
 -DEFINE_DEVELOPER_FLAG(trace_resize_large_object,
++ALLOY_DEFINE_DEVELOPER_FLAG(trace_page_promotions, "trace page promotion decisions")
 +ALLOY_DEFINE_DEVELOPER_FLAG(trace_resize_large_object,
                        "trace resizing of large objects")
  DEFINE_BOOL(track_field_types, true, "track field types")
@@ -1679,7 +1676,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace protector cell invalidations")
  DEFINE_BOOL(
      zero_unused_memory, true,
-@@ -1214,7 +1238,7 @@ DEFINE_BOOL(ignition_share_named_property_feedback, true,
+@@ -1224,7 +1248,7 @@ DEFINE_BOOL(ignition_share_named_property_feedback, true,
              "the same object")
  DEFINE_BOOL(ignition_elide_redundant_tdz_checks, true,
              "elide TDZ checks dominated by other TDZ checks")
@@ -1688,7 +1685,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "print bytecode generated by ignition interpreter")
  DEFINE_BOOL(enable_lazy_source_positions, V8_LAZY_SOURCE_POSITIONS_BOOL,
              "skip generating source positions during initial compile but "
-@@ -1232,33 +1256,33 @@ DEFINE_BOOL(stress_lazy_source_positions, false,
+@@ -1242,33 +1266,33 @@ DEFINE_BOOL(stress_lazy_source_positions, false,
  // fuzzers since it might trigger benign CHECKs that could mask actual sandbox
  // violations).
  DEFINE_BOOL(stress_lazy, false, "stress lazy compilation")
@@ -1731,7 +1728,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  
  // Flags for Sparkplug
-@@ -1307,8 +1331,8 @@ DEFINE_BOOL(sparkplug_needs_short_builtins, false,
+@@ -1317,8 +1341,8 @@ DEFINE_BOOL(sparkplug_needs_short_builtins, false,
              "--short-builtin-calls are also enabled")
  DEFINE_INT(baseline_batch_compilation_threshold, 4 * KB,
             "the estimated instruction size of a batch to trigger compilation")
@@ -1742,7 +1739,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace baseline batch compilation")
  DEFINE_WEAK_IMPLICATION(trace_baseline, trace_baseline_batch_compilation)
  #undef FLAG
-@@ -1343,7 +1367,7 @@ DEFINE_BOOL(concurrent_builtin_generation, false,
+@@ -1344,7 +1368,7 @@ DEFINE_BOOL(concurrent_builtin_generation, false,
  // Flags for concurrent recompilation.
  DEFINE_BOOL(concurrent_recompilation, true,
              "optimizing hot functions asynchronously on a separate thread")
@@ -1751,7 +1748,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "track concurrent recompilation")
  DEFINE_INT(concurrent_recompilation_queue_length, 8,
             "the length of the concurrent compilation queue")
-@@ -1381,9 +1405,9 @@ DEFINE_IMPLICATION(stress_concurrent_inlining_attach_code,
+@@ -1382,9 +1406,9 @@ DEFINE_IMPLICATION(stress_concurrent_inlining_attach_code,
                     stress_concurrent_inlining)
  DEFINE_INT(max_serializer_nesting, 25,
             "maximum levels for nesting child serializers")
@@ -1763,7 +1760,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace the heap broker (reports on missing data only)")
  DEFINE_IMPLICATION(trace_heap_broker_verbose, trace_heap_broker)
  DEFINE_IMPLICATION(trace_heap_broker, trace_pending_allocations)
-@@ -1392,7 +1416,7 @@ DEFINE_IMPLICATION(trace_heap_broker, trace_pending_allocations)
+@@ -1393,7 +1417,7 @@ DEFINE_IMPLICATION(trace_heap_broker, trace_pending_allocations)
  DEFINE_INT(stress_runs, 0, "number of stress runs")
  DEFINE_INT(deopt_every_n_times, 0,
             "deoptimize every n times a deopt point is passed")
@@ -1772,7 +1769,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(disable_loop_stack_checks, false,
              "disable loop stack checks (for testing/fuzzing only)")
  
-@@ -1431,25 +1455,25 @@ DEFINE_BOOL(
+@@ -1428,25 +1452,25 @@ DEFINE_BOOL(
      "make OptimizeMaglevOnNextCall optimize to turbofan instead of maglev")
  
  DEFINE_STRING(turbo_filter, "*", "optimization filter for TurboFan compiler")
@@ -1809,7 +1806,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  #ifdef V8_ENABLE_SLOW_TRACING
  #define DEFINE_SLOW_TRACING_BOOL DEFINE_BOOL
  #else
-@@ -1468,7 +1492,7 @@ DEFINE_SLOW_TRACING_BOOL(trace_turbo_alloc, false,
+@@ -1465,7 +1489,7 @@ DEFINE_SLOW_TRACING_BOOL(trace_turbo_alloc, false,
  DEFINE_SLOW_TRACING_BOOL(trace_all_uses, false, "trace all use positions")
  DEFINE_SLOW_TRACING_BOOL(trace_representation, false,
                           "trace representation types")
@@ -1818,7 +1815,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_turbo_stack_accesses, false,
      "trace stack load/store counters for optimized code in run-time (x64 only)")
  
-@@ -1523,7 +1547,7 @@ DEFINE_BOOL(verify_csa, DEBUG_BOOL,
+@@ -1522,7 +1546,7 @@ DEFINE_BOOL(verify_csa, DEBUG_BOOL,
  DEFINE_BOOL_READONLY(verify_csa, false,
                       "verify TurboFan machine graph of code stubs")
  #endif  // ENABLE_VERIFY_CSA
@@ -1827,7 +1824,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_STRING(csa_trap_on_node, nullptr,
                "trigger break point when a node with given id is created in "
                "given stub. The format is: StubName,NodeId")
-@@ -1583,7 +1607,7 @@ DEFINE_VALUE_IMPLICATION(stress_inline, max_inlined_bytecode_size_cumulative,
+@@ -1582,7 +1606,7 @@ DEFINE_VALUE_IMPLICATION(stress_inline, max_inlined_bytecode_size_cumulative,
  DEFINE_VALUE_IMPLICATION(stress_inline, max_inlined_bytecode_size_absolute,
                           999999)
  DEFINE_VALUE_IMPLICATION(stress_inline, min_inlining_frequency, 0.)
@@ -1836,21 +1833,16 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(turbo_inline_array_builtins, true,
              "inline array builtins in TurboFan code")
  DEFINE_BOOL(use_osr, true, "use on-stack replacement")
-@@ -1607,11 +1631,11 @@ DEFINE_BOOL(concurrent_osr, true, "enable concurrent OSR")
+@@ -1606,7 +1630,7 @@ DEFINE_BOOL(concurrent_osr, true, "enable concurrent OSR")
  DEFINE_INT(maglev_allocation_folding, 2, "maglev allocation folding level")
  DEFINE_BOOL(maglev_escape_analysis, true,
              "avoid inlined allocation of objects that cannot escape")
 -DEFINE_DEVELOPER_FLAG(trace_maglev_escape_analysis,
 +ALLOY_DEFINE_DEVELOPER_FLAG(trace_maglev_escape_analysis,
                        "trace maglev escape analysis")
- DEFINE_EXPERIMENTAL_FEATURE(maglev_object_tracking,
-                             "track object changes to avoid escaping them")
--DEFINE_DEVELOPER_FLAG(trace_maglev_object_tracking,
-+ALLOY_DEFINE_DEVELOPER_FLAG(trace_maglev_object_tracking,
-                       "trace load/stores from maglev virtual objects")
- DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building,
-                         trace_maglev_object_tracking)
-@@ -1621,26 +1645,26 @@ DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building, maglev_print_bytecode)
+ DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building, maglev_print_bytecode)
+ 
+@@ -1614,26 +1638,26 @@ DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building, maglev_print_bytecode)
  DEFINE_BOOL_READONLY(turbo_string_builder, false,
                       "use TurboFan fast string builder")
  
@@ -1884,7 +1876,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      turbo_profiling_output, nullptr,
      "emit data about basic block usage in builtins to this file "
      "(requires that V8 was built with v8_enable_builtins_profiling=true)")
-@@ -1653,7 +1677,7 @@ DEFINE_BOOL(abort_on_bad_builtin_profile_data, false,
+@@ -1646,7 +1670,7 @@ DEFINE_BOOL(abort_on_bad_builtin_profile_data, false,
  DEFINE_BOOL(
      warn_about_builtin_profile_data, false,
      "flag for mksnapshot, emit warnings when applying builtin profile data")
@@ -1893,7 +1885,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      dump_builtins_hashes_to_file, nullptr,
      "flag for mksnapshot, dump CSA builtins graph hashes to this file")
  
-@@ -1675,13 +1699,13 @@ DEFINE_IMPLICATION(experimental_turbo_instruction_scheduling,
+@@ -1668,13 +1692,13 @@ DEFINE_IMPLICATION(experimental_turbo_instruction_scheduling,
                     turbo_instruction_scheduling)
  DEFINE_BOOL(turbo_stress_instruction_scheduling, false,
              "randomly schedule instructions to stress dependency tracking")
@@ -1909,9 +1901,9 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL_READONLY(turbo_typer_hardening, true,
                       "extra bounds checks to protect against some known typer "
                       "mismatch exploit techniques (best effort)")
-@@ -1804,12 +1828,12 @@ DEFINE_BOOL(turbolev, false,
- DEFINE_WEAK_IMPLICATION(array_destructure_bytecode, turbolev)
- DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
+@@ -1802,12 +1826,12 @@ DEFINE_BOOL(turbolev_regexp_quick_check, false,
+             "reject regexp mismatches with an inline quick check in front of "
+             "calls to the fast regexp builtins")
  
 -DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
 +ALLOY_DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
@@ -1924,7 +1916,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "print Turbolev inline functions")
  
  DEFINE_EXPERIMENTAL_FEATURE(
-@@ -1829,7 +1853,7 @@ DEFINE_EXPERIMENTAL_FEATURE(turbolev_escape_analysis,
+@@ -1828,7 +1852,7 @@ DEFINE_EXPERIMENTAL_FEATURE(turbolev_escape_analysis,
                              "enable escape analysis for Turbolev")
  DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_escape_analysis)
  #endif
@@ -1933,7 +1925,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "enable tracing for Turbolev's escape analysis phase")
  
  DEFINE_BOOL(
-@@ -1864,29 +1888,29 @@ DEFINE_UINT64(turboshaft_opt_bisect_break, std::numeric_limits<uint64_t>::max(),
+@@ -1863,29 +1887,29 @@ DEFINE_UINT64(turboshaft_opt_bisect_break, std::numeric_limits<uint64_t>::max(),
  DEFINE_VERIFICATION_FLAG(turboshaft_verify_reductions,
                           "check that turboshaft reductions are correct with "
                           "respect to inferred types")
@@ -1974,7 +1966,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_turbolev_graph_building,
      "trace the translation from Maglev to Turboshaft in Turbolev")
  DEFINE_IMPLICATION(trace_turbolev_graph_building, turboshaft_trace_emitted)
-@@ -1897,17 +1921,17 @@ DEFINE_IMPLICATION(verify_turboshaft, turboshaft_verify_load_elimination)
+@@ -1896,17 +1920,17 @@ DEFINE_IMPLICATION(verify_turboshaft, turboshaft_verify_load_elimination)
  DEFINE_IMPLICATION(verify_turboshaft, turboshaft_verify_load_store_taggedness)
  DEFINE_IMPLICATION(verify_turboshaft, turboshaft)
  #else
@@ -1998,7 +1990,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                       "trace Turboshaft's if-else to switch reducer")
  DEFINE_BOOL_READONLY(verify_turboshaft, false,
                       "enable various verifications on Turboshaft")
-@@ -2058,16 +2082,16 @@ DEFINE_UNSAFE_FLAG(wasm_unsafe_fast_api_wrapper,
+@@ -2057,16 +2081,16 @@ DEFINE_UNSAFE_FLAG(wasm_unsafe_fast_api_wrapper,
  DEFINE_INT(wasm_num_compilation_tasks, 128,
             "maximum number of parallel compilation tasks for wasm")
  DEFINE_VALUE_IMPLICATION(single_threaded, wasm_num_compilation_tasks, 0)
@@ -2010,16 +2002,16 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_wasm_offheap_memory,
      "print details of wasm off-heap memory when the memory measurement "
      "API is used")
--DEFINE_BOOL(
-+ALLOY_DEFINE_BOOL(
-     print_wasm_offheap_memory_size, false,
+-DEFINE_DEVELOPER_FLAG(
++ALLOY_DEFINE_DEVELOPER_FLAG(
+     print_wasm_offheap_memory_size,
      "print off-heap memory consumption per module and engine when they die")
 -DEFINE_DEBUG_BOOL(trace_wasm_serialization, false,
 +ALLOY_DEFINE_DEBUG_BOOL(trace_wasm_serialization, false,
                    "trace serialization/deserialization")
  DEFINE_BOOL(wasm_test_streaming, false,
              "use streaming compilation instead of async compilation for tests")
-@@ -2108,16 +2132,16 @@ DEFINE_INT(
+@@ -2109,16 +2133,16 @@ DEFINE_INT(
      wasm_caching_timeout_ms, 2000,
      "only trigger caching if no new code was compiled within this timeout (0 "
      "to disable this logic and only use --wasm-caching-threshold)")
@@ -2041,7 +2033,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                    "trace wasm stack switching")
  DEFINE_BOOL(stress_wasm_stack_switching, false,
              "Always run wasm on a secondary stack, even when it is called "
-@@ -2145,11 +2169,11 @@ DEFINE_NEG_IMPLICATION(liftoff_only, enable_testing_opcode_in_wasm)
+@@ -2146,11 +2170,11 @@ DEFINE_NEG_IMPLICATION(liftoff_only, enable_testing_opcode_in_wasm)
  // and predictable mode.
  DEFINE_IMPLICATION(single_threaded, wasm_sync_tier_up)
  DEFINE_IMPLICATION(predictable, wasm_sync_tier_up)
@@ -2056,16 +2048,16 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_wasm_globals,
      "print all global variable updates performed in wasm code")
  // Fuzzers use {wasm_tier_mask_for_testing} and {wasm_debug_mask_for_testing}
-@@ -2161,7 +2185,7 @@ DEFINE_INT(wasm_tier_mask_for_testing, 0,
+@@ -2162,7 +2186,7 @@ DEFINE_INT(wasm_tier_mask_for_testing, 0,
  DEFINE_INT(wasm_debug_mask_for_testing, 0,
-            "bitmask of declared(!) function indices to compile for debugging, "
-            "only applies if the tier is Liftoff")
+            "bitmask of defined (non-imported) function indices to compile for "
+            "debugging, only applies if the tier is Liftoff")
 -DEFINE_UNSAFE_FLAG(wasm_pgo_to_file,
 +ALLOY_DEFINE_UNSAFE_FLAG(wasm_pgo_to_file,
                     "experimental: dump Wasm PGO information to a local file")
  DEFINE_NEG_IMPLICATION(wasm_pgo_to_file, single_threaded)
  DEFINE_UNSAFE_FLAG(wasm_pgo_from_file,
-@@ -2173,8 +2197,8 @@ DEFINE_UNSAFE_FLAG(wasm_pgo_from_file,
+@@ -2174,8 +2198,8 @@ DEFINE_UNSAFE_FLAG(wasm_pgo_from_file,
  DEFINE_NEG_IMPLICATION(jitless, wasm_lazy_compilation)
  #endif  // V8_ENABLE_DRUMBRAKE
  
@@ -2076,7 +2068,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                "directory to dump wasm modules to")
  DEFINE_EXPERIMENTAL_FEATURE(
      wasm_fast_api,
-@@ -2270,9 +2294,9 @@ DEFINE_SIZE_T(wasm_inlining_min_budget, 50,
+@@ -2271,9 +2295,9 @@ DEFINE_SIZE_T(wasm_inlining_min_budget, 50,
  DEFINE_BOOL(wasm_inlining_ignore_call_counts, false,
              "Ignore call counts when considering inlining candidates. The flag "
              "is supposed to be used for fuzzing")
@@ -2089,7 +2081,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(wasm_inlining_call_indirect, true,
              "enable speculative inlining of Wasm indirect calls")
  // call_indirect inlining requires the basic inlining machinery, e.g., for
-@@ -2289,21 +2313,21 @@ DEFINE_EXPERIMENTAL_FEATURE(
+@@ -2290,21 +2314,21 @@ DEFINE_EXPERIMENTAL_FEATURE(
      "enable Turbofan's random rescheduling phase for wasm functions")
  DEFINE_BOOL(wasm_loop_peeling, true, "enable loop peeling for wasm functions")
  DEFINE_SIZE_T(wasm_loop_peeling_max_size, 1000, "maximum size for peeling")
@@ -2117,7 +2109,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace garbage collection of wasm code")
  DEFINE_BOOL(stress_wasm_code_gc, false,
              "stress test garbage collection of wasm code")
-@@ -2326,7 +2350,7 @@ DEFINE_INT(wasm_capi_thread_pool_size, 0,
+@@ -2327,7 +2351,7 @@ DEFINE_INT(wasm_capi_thread_pool_size, 0,
             "size of the thread pool used by the wasm C API, with 0 meaning the "
             "maximum number of threads")
  
@@ -2126,7 +2118,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  // Inlining breaks --trace-wasm, hence disable that if --trace-wasm is enabled.
  // TODO(40898108,mliedtke,manoskouk): We should fix this; now that inlining is
  // enabled by default, one cannot trace the production configuration anymore.
-@@ -2343,17 +2367,17 @@ DEFINE_INT(wasm_gdb_remote_port, DEFAULT_WASM_GDB_REMOTE_PORT,
+@@ -2344,17 +2368,17 @@ DEFINE_INT(wasm_gdb_remote_port, DEFAULT_WASM_GDB_REMOTE_PORT,
  DEFINE_BOOL(wasm_pause_waiting_for_debugger, false,
              "pause at the first Webassembly instruction waiting for a debugger "
              "to attach")
@@ -2147,10 +2139,10 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  #endif  // V8_ENABLE_WASM_SIMD256_REVEC
  
  #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_RISCV64 || \
-@@ -2386,24 +2410,24 @@ DEFINE_BOOL_READONLY(drumbrake_exnref, false,
-                      "interpreter")
- DEFINE_BOOL(drumbrake_compact_bytecode, false,
-             "Compress the Wasm interpreter bytecode")
+@@ -2390,24 +2414,24 @@ DEFINE_BOOL_READONLY(drumbrake_exnref, false,
+ // enabled, even via --drumbrake-compact-bytecode on the command line.
+ DEFINE_BOOL_READONLY(drumbrake_compact_bytecode, false,
+                      "Compress the Wasm interpreter bytecode")
 -DEFINE_DEVELOPER_FLAG(trace_drumbrake_compact_bytecode,
 +ALLOY_DEFINE_DEVELOPER_FLAG(trace_drumbrake_compact_bytecode,
                        "Traces the Wasm interpreter compact bytecode")
@@ -2177,7 +2169,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_drumbrake_filter, "*",
      "filter for selecting which wasm functions to trace in the interpreter")
  #endif  // V8_ENABLE_DRUMBRAKE_TRACING
-@@ -2474,12 +2498,12 @@ DEFINE_NEG_IMPLICATION(wasm_code_coverage, wasm_jitless)
+@@ -2478,12 +2502,12 @@ DEFINE_NEG_IMPLICATION(wasm_code_coverage, wasm_jitless)
  // it introduces.
  DEFINE_IMPLICATION(wasm_code_coverage, wasm_opt)
  
@@ -2192,7 +2184,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                     "enable tracing wasm compilation hints generation")
  // Feedback collection is guarded by the --wasm-inlining flag.
  DEFINE_IMPLICATION(wasm_generate_compilation_hints, wasm_inlining)
-@@ -2570,49 +2594,49 @@ DEFINE_INT(dispatch_table_gc_interval, -1,
+@@ -2573,49 +2597,49 @@ DEFINE_INT(dispatch_table_gc_interval, -1,
  
  DEFINE_SMI(retain_maps_for_n_gc, 2,
             "keeps maps alive for <n> old space garbage collections")
@@ -2260,7 +2252,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "print mutator utilization, allocation speed, gc speed")
  DEFINE_BOOL(incremental_marking, true, "use incremental marking")
  DEFINE_BOOL(incremental_marking_task, true, "use tasks for incremental marking")
-@@ -2625,14 +2649,14 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
+@@ -2628,14 +2652,14 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
  DEFINE_BOOL(incremental_marking_unified_schedule, false,
              "Use a single schedule for determining a marking schedule between "
              "JS and C++ objects.")
@@ -2277,7 +2269,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_EXPERIMENTAL_FEATURE(
      cppgc_young_generation,
      "run young generation garbage collections in Oilpan")
-@@ -2660,7 +2684,7 @@ DEFINE_BOOL(parallel_marking, true, "use parallel marking in atomic pause")
+@@ -2663,7 +2687,7 @@ DEFINE_BOOL(parallel_marking, true, "use parallel marking in atomic pause")
  DEFINE_INT(ephemeron_fixpoint_iterations, 10,
             "number of fixpoint iterations it takes to switch to linear "
             "ephemeron algorithm")
@@ -2286,7 +2278,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(concurrent_sweeping, true, "use concurrent sweeping")
  DEFINE_NEG_NEG_IMPLICATION(concurrent_sweeping,
                             concurrent_array_buffer_sweeping)
-@@ -2684,17 +2708,17 @@ DEFINE_FLOAT(
+@@ -2687,17 +2711,17 @@ DEFINE_FLOAT(
  DEFINE_FLOAT(ineffective_gc_mutator_utilization_threshold, 0.4,
               "Threshold on mutator utilization to trigger out-of-memory "
               "failure near heap limit.")
@@ -2310,7 +2302,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_GENERIC_IMPLICATION(
      trace_zone_stats,
      TracingFlags::zone_stats.store(
-@@ -2702,12 +2726,12 @@ DEFINE_GENERIC_IMPLICATION(
+@@ -2705,12 +2729,12 @@ DEFINE_GENERIC_IMPLICATION(
  DEFINE_SIZE_T(
      zone_stats_tolerance, 1 * MB,
      "report a tick only when allocated zone memory changes by this amount")
@@ -2325,7 +2317,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_INT(gc_stats, 0, "Used by tracing internally to enable gc statistics")
  DEFINE_IMPLICATION(trace_gc_object_stats, track_gc_object_stats)
  DEFINE_GENERIC_IMPLICATION(
-@@ -2720,7 +2744,7 @@ DEFINE_GENERIC_IMPLICATION(
+@@ -2723,7 +2747,7 @@ DEFINE_GENERIC_IMPLICATION(
          v8::tracing::TracingCategoryObserver::ENABLED_BY_NATIVE))
  
  #ifdef V8_COMPRESS_POINTERS
@@ -2334,7 +2326,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace all objects on each gc (warning: large output)")
  DEFINE_IMPLICATION(trace_gc_object_stats_all_objects, trace_gc_object_stats)
  #endif  // V8_COMPRESS_POINTERS
-@@ -2731,7 +2755,7 @@ DEFINE_NEG_NEG_IMPLICATION(parallel_marking, concurrent_marking)
+@@ -2734,7 +2758,7 @@ DEFINE_NEG_NEG_IMPLICATION(parallel_marking, concurrent_marking)
  DEFINE_IMPLICATION(concurrent_marking, incremental_marking)
  DEFINE_BOOL(track_detached_contexts, true,
              "track native contexts that are expected to be garbage collected")
@@ -2343,7 +2335,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_detached_contexts,
      "trace native contexts that are expected to be garbage collected")
  DEFINE_IMPLICATION(trace_detached_contexts, track_detached_contexts)
-@@ -2847,7 +2871,7 @@ DEFINE_BOOL(flush_bytecode, true,
+@@ -2852,7 +2876,7 @@ DEFINE_BOOL(flush_bytecode, true,
  DEFINE_INT(bytecode_old_time, 180, "number of seconds before we flush code")
  DEFINE_BOOL(stress_flush_code, false, "stress code flushing")
  DEFINE_WEAK_IMPLICATION(stress_flush_code, flush_baseline_code)
@@ -2352,7 +2344,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(use_marking_progress_bar, true,
              "Use a progress bar to scan large objects in increments when "
              "incremental marking is active.")
-@@ -2917,7 +2941,7 @@ DEFINE_BOOL(clear_free_memory, false, "initialize free memory with 0")
+@@ -2922,7 +2946,7 @@ DEFINE_BOOL(clear_free_memory, false, "initialize free memory with 0")
  
  DEFINE_BOOL(idle_gc_on_context_disposal, true, "idle gc on context disposal")
  
@@ -2361,16 +2353,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  // v8::CppHeap flags that allow fine-grained control of how C++ memory is
  // reclaimed in the garbage collector.
-@@ -2941,7 +2965,7 @@ DEFINE_FLOAT(memory_balancer_c_value, 3e-10,
-              "A special constant to balance between memory and space tradeoff. "
-              "The smaller the more memory it uses.")
- DEFINE_NEG_IMPLICATION(memory_balancer, memory_reducer)
--DEFINE_DEVELOPER_FLAG(trace_memory_balancer, "print memory balancer behavior.")
-+ALLOY_DEFINE_DEVELOPER_FLAG(trace_memory_balancer, "print memory balancer behavior.")
- DEFINE_BOOL(late_heap_limit_check, true,
-             "skips heap limit check for early GCs on allocation failure.")
- 
-@@ -3049,7 +3073,7 @@ DEFINE_BOOL(
+@@ -3046,7 +3070,7 @@ DEFINE_BOOL(
  DEFINE_BOOL(sim_abort_on_shadowstack_mismatch, true,
              "Stop execution when shadowstack match fails in the "
              "riscv simulator.")
@@ -2379,7 +2362,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "Trace shadowstack operations in the riscv simulator.")
  #endif
  #endif
-@@ -3095,7 +3119,7 @@ DEFINE_BOOL(expose_trigger_failure, false, "expose trigger-failure extension")
+@@ -3092,7 +3116,7 @@ DEFINE_BOOL(expose_trigger_failure, false, "expose trigger-failure extension")
  DEFINE_SMI(stack_trace_limit, 10, "number of stack frames to capture")
  DEFINE_BOOL(builtins_in_stack_traces, false,
              "show built-in functions in stack traces")
@@ -2388,7 +2371,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "enable experimental frames (API/Builtins) and stack trace layout")
  DEFINE_BOOL(disallow_code_generation_from_strings, false,
              "disallow eval and friends")
-@@ -3158,24 +3182,24 @@ DEFINE_BOOL(lazy_streaming, true,
+@@ -3155,24 +3179,24 @@ DEFINE_BOOL(lazy_streaming, true,
  DEFINE_BOOL(max_lazy, false, "ignore eager compilation hints")
  DEFINE_IMPLICATION(max_lazy, lazy)
  DEFINE_BOOL(compile_hints_magic, false, "enable magic compile hints comments")
@@ -2422,7 +2405,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  #ifdef DEBUG
  DEFINE_BOOL(external_reference_stats, false,
              "print statistics on external references used during serialization")
-@@ -3183,23 +3207,23 @@ DEFINE_BOOL(external_reference_stats, false,
+@@ -3180,23 +3204,23 @@ DEFINE_BOOL(external_reference_stats, false,
  
  #ifdef V8_DUMPLING
  // Dumpling flags start.
@@ -2453,7 +2436,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(load_dump_positions, false, "load dump positions from a file")
  DEFINE_NEG_IMPLICATION(generate_dump_positions, load_dump_positions)
  // Dumpling flags end.
-@@ -3215,7 +3239,7 @@ DEFINE_EXPERIMENTAL_FEATURE(lazy_compile_dispatcher,
+@@ -3212,7 +3236,7 @@ DEFINE_EXPERIMENTAL_FEATURE(lazy_compile_dispatcher,
                              "enable compiler dispatcher")
  DEFINE_UINT(lazy_compile_dispatcher_max_threads, 0,
              "max threads for compiler dispatcher (0 for unbounded)")
@@ -2462,7 +2445,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace compiler dispatcher activity")
  DEFINE_EXPERIMENTAL_FEATURE(
      parallel_compile_tasks_for_eager_toplevel,
-@@ -3239,7 +3263,7 @@ DEFINE_NEG_IMPLICATION(jit_fuzzing, simulator_debugger)
+@@ -3236,7 +3260,7 @@ DEFINE_NEG_IMPLICATION(jit_fuzzing, simulator_debugger)
  DEFINE_NEG_IMPLICATION(hole_fuzzing, simulator_debugger)
  DEFINE_NEG_IMPLICATION(sandbox_fuzzing, simulator_debugger)
  
@@ -2471,7 +2454,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      trace_side_effect_free_debug_evaluate, false,
      "print debug messages for side-effect-free debug-evaluate for testing")
  DEFINE_BOOL(hard_abort, true, "abort by crashing")
-@@ -3257,7 +3281,7 @@ DEFINE_BOOL_READONLY(fuzzilli_enable_optimized_code_coverage, false,
+@@ -3254,7 +3278,7 @@ DEFINE_BOOL_READONLY(fuzzilli_enable_optimized_code_coverage, false,
  #endif
  
  // disassembler
@@ -2480,7 +2463,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "When logging, try to use coloured output.")
  
  // inspector
-@@ -3277,7 +3301,7 @@ DEFINE_INT(stack_size, V8_DEFAULT_STACK_SIZE_KB,
+@@ -3274,7 +3298,7 @@ DEFINE_INT(stack_size, V8_DEFAULT_STACK_SIZE_KB,
             "default size of stack region v8 is allowed to use (in kBytes)")
  
  // frames.cc
@@ -2489,7 +2472,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
             "maximum length of function source code printed in a stack trace.")
  
  // execution.cc, messages.cc
-@@ -3293,7 +3317,7 @@ DEFINE_INT(histogram_interval, 600000,
+@@ -3290,7 +3314,7 @@ DEFINE_INT(histogram_interval, 600000,
             "time interval in ms for aggregating memory histograms")
  
  // heap-snapshot-generator.cc
@@ -2498,7 +2481,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "Dump heap object allocations/movements/size_updates")
  DEFINE_BOOL(heap_profiler_use_embedder_graph, true,
              "Use the new EmbedderGraph API to get embedder nodes")
-@@ -3310,7 +3334,7 @@ DEFINE_INT(heap_snapshot_on_gc, -1,
+@@ -3307,7 +3331,7 @@ DEFINE_INT(heap_snapshot_on_gc, -1,
             "results in taking a snapshot on every invocation.")
  DEFINE_UINT(heap_snapshot_string_limit, 1024,
              "truncate strings to this length in the heap snapshot")
@@ -2507,7 +2490,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  #ifdef V8_ENABLE_HEAP_SNAPSHOT_VERIFY
  DEFINE_BOOL(heap_snapshot_verify, false,
              "verify that heap snapshot matches marking visitor behavior")
-@@ -3322,7 +3346,7 @@ DEFINE_BOOL(sampling_heap_profiler_suppress_randomness, false,
+@@ -3319,7 +3343,7 @@ DEFINE_BOOL(sampling_heap_profiler_suppress_randomness, false,
              "Use constant sample intervals to eliminate test flakiness")
  
  // ic.cc
@@ -2516,7 +2499,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "Log inline cache state transitions for tools/ic-processor")
  DEFINE_IMPLICATION(log_ic, log_code)
  DEFINE_GENERIC_IMPLICATION(
-@@ -3365,12 +3389,12 @@ DEFINE_UINT(homomorphic_ic_count, 8, "local cache size in homomorphic ICs")
+@@ -3366,12 +3390,12 @@ DEFINE_UINT(homomorphic_ic_count, 8, "local cache size in homomorphic ICs")
  DEFINE_REQUIREMENT(base::bits::IsPowerOfTwo(homomorphic_ic_count.value()))
  
  // objects.cc
@@ -2533,7 +2516,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_IMPLICATION(log_maps, log_code)
  
  // parser.cc
-@@ -3383,7 +3407,7 @@ DEFINE_BOOL(parse_only, false, "only parse the sources")
+@@ -3384,7 +3408,7 @@ DEFINE_BOOL(parse_only, false, "only parse the sources")
  
  // simulator-arm.cc and simulator-arm64.cc.
  #ifdef USE_SIMULATOR
@@ -2542,7 +2525,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_BOOL(debug_sim, false, "Enable debugging the simulator")
  DEFINE_BOOL(check_icache, false,
              "Check icache flushes in ARM and MIPS simulator")
-@@ -3406,7 +3430,7 @@ DEFINE_REQUIREMENT(sim_stack_alignment == 4u ||
+@@ -3407,7 +3431,7 @@ DEFINE_REQUIREMENT(sim_stack_alignment == 4u ||
  DEFINE_INT(sim_stack_size, 2 * MB / KB,
             "Stack size of the ARM64, MIPS64 and PPC64 simulator "
             "in kBytes (default is 2 MB)")
@@ -2551,7 +2534,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "Trace simulator debug messages. Implied by --trace-sim.")
  #endif  // USE_SIMULATOR
  
-@@ -3420,7 +3444,7 @@ DEFINE_BOOL(sim_abort_on_bad_auth, true,
+@@ -3421,7 +3445,7 @@ DEFINE_BOOL(sim_abort_on_bad_auth, true,
  // isolate.cc
  DEFINE_BOOL(async_stack_traces, true,
              "include async stack traces in Error.stack")
@@ -2560,7 +2543,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "print stack trace when an illegal exception is thrown")
  DEFINE_BOOL(abort_on_uncaught_exception, false,
              "abort program (dump core) when an uncaught exception is thrown")
-@@ -3449,8 +3473,8 @@ DEFINE_BOOL(hashes_collide, false,
+@@ -3450,8 +3474,8 @@ DEFINE_BOOL(hashes_collide, false,
              "Create more hash collisions by making certain hash functions "
              "always return the same constant")
  #endif  // V8_HASHES_COLLIDE
@@ -2571,7 +2554,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      print_all_exceptions,
      "print exception object and stack trace on each thrown exception")
  
-@@ -3469,7 +3493,7 @@ DEFINE_BOOL(experimental_flush_embedded_blob_icache, true,
+@@ -3470,7 +3494,7 @@ DEFINE_BOOL(experimental_flush_embedded_blob_icache, true,
  DEFINE_BOOL(short_builtin_calls, V8_SHORT_BUILTIN_CALLS_BOOL,
              "Put embedded builtins code into the code range for shorter "
              "builtin calls/jumps if system has >=4GB memory")
@@ -2580,7 +2563,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "Trace code range allocation process.")
  
  DEFINE_BOOL(better_code_range_allocation,
-@@ -3482,7 +3506,7 @@ DEFINE_BOOL(abort_on_far_code_range, false,
+@@ -3483,7 +3507,7 @@ DEFINE_BOOL(abort_on_far_code_range, false,
              ".text section")
  
  // runtime.cc
@@ -2589,7 +2572,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  DEFINE_GENERIC_IMPLICATION(
      runtime_call_stats,
      TracingFlags::runtime_stats.store(
-@@ -3499,9 +3523,9 @@ DEFINE_BOOL(verify_snapshot_checksum, DEBUG_BOOL,
+@@ -3500,9 +3524,9 @@ DEFINE_BOOL(verify_snapshot_checksum, DEBUG_BOOL,
              "Verify snapshot checksums when deserializing snapshots. Enable "
              "checksum creation and verification for code caches. Enabled by "
              "default in debug builds and once per process for Android.")
@@ -2601,7 +2584,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "Trace the snapshot deserialization.")
  DEFINE_DEVELOPER_FLAG(serialization_statistics,
                        "Collect statistics on serialized objects.")
-@@ -3559,56 +3583,56 @@ DEFINE_BOOL(regexp_simd_in_rc, true,
+@@ -3564,56 +3588,56 @@ DEFINE_BOOL(regexp_simd_in_rc, true,
              "emit the SIMD scans directly in the regexp compiler, instead of "
              "via the bytecode peephole pass")
  #ifdef ENABLE_DISASSEMBLER
@@ -2680,7 +2663,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                       "trace regexp tiering up execution (requires "
                       "v8_enable_regexp_diagnostics = true)")
  #endif
-@@ -3627,7 +3651,7 @@ DEFINE_IMPLICATION(experimental_regexp_engine_capture_group_opt,
+@@ -3632,7 +3656,7 @@ DEFINE_IMPLICATION(experimental_regexp_engine_capture_group_opt,
  DEFINE_UINT64(experimental_regexp_engine_capture_group_opt_max_memory_usage,
                1024,
                "maximum memory usage in MB allowed for experimental engine")
@@ -2689,7 +2672,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace execution of experimental regexp engine")
  
  DEFINE_EXPERIMENTAL_FEATURE(
-@@ -3650,9 +3674,9 @@ DEFINE_BOOL_READONLY(
+@@ -3655,9 +3679,9 @@ DEFINE_BOOL_READONLY(
  #endif  // V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_RISCV32
          // || V8_TARGET_ARCH_RISCV64
  
@@ -2701,7 +2684,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace the read-only promotion pass")
  DEFINE_WEAK_IMPLICATION(trace_read_only_promotion_verbose,
                          trace_read_only_promotion)
-@@ -3861,7 +3885,7 @@ DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
+@@ -3870,7 +3894,7 @@ DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
  //
  // Minor mark sweep collector flags.
  //
@@ -2710,7 +2693,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "trace parallel marking for the young generation")
  DEFINE_EXPERIMENTAL_FEATURE(minor_ms, "perform young generation mark sweep GCs")
  DEFINE_IMPLICATION(minor_ms, page_promotion)
-@@ -3926,8 +3950,8 @@ DEFINE_NEG_IMPLICATION(scavenger_conservative_object_pinning,
+@@ -3935,8 +3959,8 @@ DEFINE_NEG_IMPLICATION(scavenger_conservative_object_pinning,
  //
  
  DEFINE_BOOL(help, false, "Print usage message, including flags, on console")
@@ -2721,7 +2704,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "Print JS and Wasm feature flags grouped by in-progress, staged, "
              "and shipped")
  
-@@ -3957,14 +3981,14 @@ DEFINE_UNSAFE_FLAG(multi_mapped_mock_allocator,
+@@ -3966,14 +3990,14 @@ DEFINE_UNSAFE_FLAG(multi_mapped_mock_allocator,
  #define FLAG FLAG_READONLY
  #endif
  
@@ -2741,7 +2724,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                "dump only objects containing this substring")
  
  #ifdef ENABLE_GDB_JIT_INTERFACE
-@@ -3995,42 +4019,42 @@ DEFINE_BOOL_READONLY(enable_slow_asserts, false,
+@@ -4004,42 +4028,42 @@ DEFINE_BOOL_READONLY(enable_slow_asserts, false,
  #endif
  
  // codegen-ia32.cc / codegen-arm.cc / macro-assembler-*.cc
@@ -2795,7 +2778,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "print source location on debug break")
  
  //
-@@ -4044,37 +4068,37 @@ DEFINE_DEVELOPER_FLAG(print_break_location,
+@@ -4053,37 +4077,37 @@ DEFINE_DEVELOPER_FLAG(print_break_location,
  #define FLAG FLAG_FULL
  
  // log.cc
@@ -2846,7 +2829,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  #if defined(V8_USE_PERFETTO)
  DEFINE_BOOL(perfetto_code_logger, false,
-@@ -4092,12 +4116,12 @@ DEFINE_BOOL_READONLY(perfetto_code_logger, false,
+@@ -4101,12 +4125,12 @@ DEFINE_BOOL_READONLY(perfetto_code_logger, false,
  #else
  #define DEFAULT_PROF_SAMPLING_INTERVAL 1000
  #endif
@@ -2862,7 +2845,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "Used with --prof, turns on browser-compatible mode for profiling.")
  
  DEFINE_BOOL(prof, false,
-@@ -4109,7 +4133,7 @@ DEFINE_IMPLICATION(prof, log_code)
+@@ -4118,7 +4142,7 @@ DEFINE_IMPLICATION(prof, log_code)
  // When active, V8 will log code events (like code creation and code moving)
  // to v8.log and will signal code-moving GC events to synchronize system-level
  // profilers (like Linux perf) with V8's heap relocations via fake mmaps.
@@ -2871,7 +2854,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  #if V8_OS_LINUX || V8_OS_DARWIN
  #define DEFINE_PERF_PROF_BOOL(nam, cmt) DEFINE_DEVELOPER_FLAG(nam, cmt)
-@@ -4127,25 +4151,25 @@ DEFINE_DEVELOPER_FLAG(ll_prof, "Enable low-level linux profiler.")
+@@ -4136,25 +4160,25 @@ DEFINE_DEVELOPER_FLAG(ll_prof, "Enable low-level linux profiler.")
  #define DEFAULT_PERF_PROF_PATH "."
  #endif
  
@@ -2904,7 +2887,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      perf_prof_delete_file,
      "Remove the perf file right after creating it (for testing only).")
  DEFINE_NEG_IMPLICATION(perf_prof, compact_code_space)
-@@ -4153,12 +4177,12 @@ DEFINE_NEG_IMPLICATION(perf_prof, compact_code_space)
+@@ -4162,12 +4186,12 @@ DEFINE_NEG_IMPLICATION(perf_prof, compact_code_space)
  // --perf-prof-unwinding-info is available only on selected architectures.
  #if V8_TARGET_ARCH_ARM || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || \
      V8_TARGET_ARCH_S390X || V8_TARGET_ARCH_PPC64
@@ -2919,7 +2902,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
      perf_prof_unwinding_info, false,
      "Enable unwinding info for perf linux profiler (experimental).")
  #endif
-@@ -4173,13 +4197,13 @@ DEFINE_BOOL_READONLY(
+@@ -4182,13 +4206,13 @@ DEFINE_BOOL_READONLY(
  DEFINE_STRING(gc_fake_mmap, "/tmp/__v8_gc__",
                "Specify the name of the file for fake gc mmap used in ll_prof")
  
@@ -2936,7 +2919,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "print source code of optimized and inlined functions")
  
  DEFINE_DEVELOPER_FLAG(
-@@ -4197,7 +4221,7 @@ DEFINE_BOOL(interpreted_frames_native_stack, false,
+@@ -4206,7 +4230,7 @@ DEFINE_BOOL(interpreted_frames_native_stack, false,
  DEFINE_BOOL(enable_etw_stack_walking, false,
              "Enable etw stack walking for windows")
  DEFINE_WEAK_IMPLICATION(future, enable_etw_stack_walking)
@@ -2945,7 +2928,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
              "Enable etw debug logging (only on debug builds)")
  DEFINE_BOOL(enable_etw_by_custom_filter_only, true,
              "Enable etw stack walking for windows, but only if explicitly "
-@@ -4205,7 +4229,7 @@ DEFINE_BOOL(enable_etw_by_custom_filter_only, true,
+@@ -4214,7 +4238,7 @@ DEFINE_BOOL(enable_etw_by_custom_filter_only, true,
  #else   // V8_ENABLE_ETW_STACK_WALKING
  DEFINE_BOOL_READONLY(enable_etw_stack_walking, false,
                       "Enable etw stack walking for windows")
@@ -2954,7 +2937,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                       "Enable etw debug logging (only on debug builds)")
  DEFINE_BOOL_READONLY(
      enable_etw_by_custom_filter_only, false,
-@@ -4213,7 +4237,7 @@ DEFINE_BOOL_READONLY(
+@@ -4222,7 +4246,7 @@ DEFINE_BOOL_READONLY(
      "specified in a WPR profile")
  #endif  // V8_ENABLE_ETW_STACK_WALKING
  
@@ -2963,7 +2946,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
  
  //
  // Disassembler only flags
-@@ -4226,23 +4250,23 @@ DEFINE_BOOL(print_builtin_size, false, "print code size for builtins")
+@@ -4235,23 +4259,23 @@ DEFINE_BOOL(print_builtin_size, false, "print code size for builtins")
  #endif
  
  // elements.cc
@@ -2998,7 +2981,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
                        "enable all flags related to printing code")
  DEFINE_IMPLICATION(print_all_code, print_code)
  DEFINE_IMPLICATION(print_all_code, print_opt_code)
-@@ -4488,7 +4512,7 @@ DEFINE_BOOL(
+@@ -4502,7 +4526,7 @@ DEFINE_BOOL(
  DEFINE_BOOL(verify_predictable, false,
              "this mode is used for checking that V8 behaves predictably")
  DEFINE_IMPLICATION(verify_predictable, predictable)
@@ -3007,7 +2990,7 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
             "dump allocations digest each n-th allocation")
  
  #define LOG_FLAGS(V)      \
-@@ -4561,3 +4585,13 @@ DEFINE_IMPLICATION(gdbjit, log)
+@@ -4575,3 +4599,13 @@ DEFINE_IMPLICATION(gdbjit, log)
  #undef FLAG_MODE_META
  #undef FLAG_MODE_DEFINE_IMPLICATIONS
  #undef FLAG_MODE_APPLY

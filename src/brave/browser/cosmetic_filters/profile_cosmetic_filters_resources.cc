@@ -7,7 +7,7 @@
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 #include "brave/components/cosmetic_filters/browser/cosmetic_filters_resources.h"
 #include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/document_service.h"

@@ -95,7 +95,7 @@ void RequestAfterFactoryRegistrationIsFrozen() {
 
   auto* manager = BrowserContextDependencyManager::GetInstance();
   EnsureAppRequestShutdownNotifierFactoryBuilt();
-  std::vector<raw_ptr<DependencyNode, VectorExperimental>> factories;
+  std::vector<raw_ptr<DependencyNode, DanglingUntriaged>> factories;
   ASSERT_TRUE(manager->GetDependencyGraphForTesting().GetConstructionOrder(
       &factories));
   const bool registered_before_freeze =

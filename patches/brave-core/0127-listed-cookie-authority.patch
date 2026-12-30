@@ -1,8 +1,8 @@
 diff --git a/chromium_src/components/content_settings/core/common/cookie_settings_base.cc b/chromium_src/components/content_settings/core/common/cookie_settings_base.cc
-index 3ce9d1a..c6e4a82 100644
+index d1dd808..943ed04 100644
 --- a/chromium_src/components/content_settings/core/common/cookie_settings_base.cc
 +++ b/chromium_src/components/content_settings/core/common/cookie_settings_base.cc
-@@ -144,7 +144,10 @@ bool CookieSettingsBase::IsEphemeralCookieAccessAllowed(
+@@ -148,7 +148,10 @@ bool CookieSettingsBase::IsEphemeralCookieAccessAllowed(
      net::CookieSettingOverrides overrides,
      base::optional_ref<const net::CookiePartitionKey> cookie_partition_key,
      CookieSettingWithMetadata* cookie_settings) const {
@@ -14,7 +14,7 @@ index 3ce9d1a..c6e4a82 100644
      return true;
    }
  
-@@ -163,6 +166,9 @@ bool CookieSettingsBase::IsFullCookieAccessAllowed(
+@@ -167,6 +170,9 @@ bool CookieSettingsBase::IsFullCookieAccessAllowed(
    bool allow = IsFullCookieAccessAllowed_ChromiumImpl(
        url, site_for_cookies, top_frame_origin, overrides, cookie_partition_key,
        cookie_settings);
@@ -22,13 +22,13 @@ index 3ce9d1a..c6e4a82 100644
 +    return allow;
 +  }
  
-   const bool is_1p_ephemeral_feature_enabled = base::FeatureList::IsEnabled(
-       net::features::kBraveFirstPartyEphemeralStorage);
+   // A nonced partition key forbids unpartitioned cookie access outright, so
+   // none of the Brave allowances below may grant it.
 diff --git a/chromium_src/net/url_request/url_request_http_job.cc b/chromium_src/net/url_request/url_request_http_job.cc
-index 9d45ccb..5f75706 100644
+index 84bcc5f..0556fe7 100644
 --- a/chromium_src/net/url_request/url_request_http_job.cc
 +++ b/chromium_src/net/url_request/url_request_http_job.cc
-@@ -74,11 +74,14 @@ CookieOptions CreateCookieOptionsCaller(
+@@ -57,11 +57,14 @@ CookieOptions CreateCookieOptionsCaller(
  CookieOptions URLRequestHttpJob::CreateCookieOptions(
      CookieOptions::SameSiteCookieContext same_site_context) const {
    CookieOptions cookie_options = CreateCookieOptionsCaller(same_site_context);
@@ -49,10 +49,10 @@ index 9d45ccb..5f75706 100644
  }
  
 diff --git a/chromium_src/services/network/restricted_cookie_manager.cc b/chromium_src/services/network/restricted_cookie_manager.cc
-index a6aace1..02cac90 100644
+index 660e259..035d31c 100644
 --- a/chromium_src/services/network/restricted_cookie_manager.cc
 +++ b/chromium_src/services/network/restricted_cookie_manager.cc
-@@ -40,9 +40,12 @@ net::CookieOptions RestrictedCookieManager::MakeOptionsForSet(
+@@ -22,9 +22,12 @@ net::CookieOptions RestrictedCookieManager::MakeOptionsForSet(
      const CookieSettings& cookie_settings) const {
    net::CookieOptions cookie_options = ::network::MakeOptionsForSet(
        role, url, site_for_cookies, top_frame_origin, cookie_settings);
@@ -68,7 +68,7 @@ index a6aace1..02cac90 100644
    return cookie_options;
  }
  
-@@ -54,9 +57,12 @@ net::CookieOptions RestrictedCookieManager::MakeOptionsForGet(
+@@ -36,9 +39,12 @@ net::CookieOptions RestrictedCookieManager::MakeOptionsForGet(
      const CookieSettings& cookie_settings) const {
    net::CookieOptions cookie_options = ::network::MakeOptionsForGet(
        role, url, site_for_cookies, top_frame_origin, cookie_settings);

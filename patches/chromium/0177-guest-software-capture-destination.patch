@@ -109,7 +109,7 @@
    }
 --- a/components/viz/service/display/software_renderer.cc
 +++ b/components/viz/service/display/software_renderer.cc
-@@ -732,12 +732,60 @@ void SoftwareRenderer::DrawUnsupportedQuad(const DrawQuad* quad) {
+@@ -736,12 +736,60 @@ void SoftwareRenderer::DrawUnsupportedQuad(const DrawQuad* quad) {
    current_canvas_->drawRect(gfx::RectToSkRect(quad->rect), current_paint_);
  }
  
@@ -268,7 +268,7 @@
    gfx::Size inner_size(98, 98);
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-@@ -1225,6 +1225,11 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+@@ -1245,6 +1245,11 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
    }
  
    // Request a copy of the next frame from the frame sink.
@@ -280,7 +280,7 @@
    auto request = std::make_unique<CopyOutputRequest>(
        VideoPixelFormatToCopyOutputRequestFormat(pixel_format_),
        should_capture_texture_results
-@@ -1249,6 +1254,17 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
+@@ -1269,6 +1274,17 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
    // in `frame`, and the current contents.
    request->set_result_selection(gfx::Rect(content_rect.size()));
  
@@ -298,7 +298,7 @@
    if (blit_request) {
      request->set_blit_request(std::move(*blit_request));
    }
-@@ -1390,15 +1406,18 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+@@ -1410,15 +1426,18 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
    } else if (pixel_format_ == media::PIXEL_FORMAT_ARGB ||
               pixel_format_ == media::PIXEL_FORMAT_RGBAF16) {
      if (buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {
@@ -325,4 +325,4 @@
 +      }
        if (success) {
          frame->set_color_space(result->GetRGBAColorSpace());
-         UMA_HISTOGRAM_CAPTURE_DURATION(
+         UMA_HISTOGRAM_CUSTOM_TIMES(

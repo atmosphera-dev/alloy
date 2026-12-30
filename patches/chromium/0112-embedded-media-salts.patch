@@ -8,13 +8,14 @@
  
  #include <algorithm>
  #include <iterator>
-@@ -8170,15 +8171,26 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
+@@ -8409,17 +8410,31 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
    scoped_refptr<content_settings::CookieSettings> cookie_settings =
        CookieSettingsFactory::GetForProfile(
-           Profile::FromBrowserContext(browser_context));
--  bool allowed = cookie_settings->IsFullCookieAccessAllowed(
--      url, site_for_cookies, top_frame_origin, net::CookieSettingOverrides(),
--      storage_key.ToCookiePartitionKey());
+           Profile::FromBrowserContext(browser_context.get()));
+-  bool allowed = cookie_settings && cookie_settings->IsFullCookieAccessAllowed(
+-                                        url, site_for_cookies, top_frame_origin,
+-                                        net::CookieSettingOverrides(),
+-                                        storage_key.ToCookiePartitionKey());
 +  const auto owner = content::GetAlloyEmbeddedStateForDocument(rfh);
 +  const bool temporary =
 +      owner.backing ==
@@ -22,25 +23,40 @@
 +  // A temporary owner uses native partitioned-storage permission, not
 +  // permission to access an unpartitioned real cookie jar. It still obeys site
 +  // storage blocks.
-+  bool allowed = temporary ? cookie_settings->IsAnyStorageAccessAllowed(
-+                                 url, site_for_cookies, top_frame_origin,
-+                                 net::CookieSettingOverrides(),
-+                                 storage_key.ToCookiePartitionKey())
-+                           : cookie_settings->IsFullCookieAccessAllowed(
-+                                 url, site_for_cookies, top_frame_origin,
-+                                 net::CookieSettingOverrides(),
-+                                 storage_key.ToCookiePartitionKey());
++  bool allowed = cookie_settings &&
++                 (temporary ? cookie_settings->IsAnyStorageAccessAllowed(
++                                  url, site_for_cookies, top_frame_origin,
++                                  net::CookieSettingOverrides(),
++                                  storage_key.ToCookiePartitionKey())
++                            : cookie_settings->IsFullCookieAccessAllowed(
++                                  url, site_for_cookies, top_frame_origin,
++                                  net::CookieSettingOverrides(),
++                                  storage_key.ToCookiePartitionKey()));
++  const content::WeakDocumentPtr document = rfh->GetWeakDocumentPtr();
    ChromeBrowsingDataModelDelegate::BrowsingDataAccessed(
        rfh, storage_key,
        ChromeBrowsingDataModelDelegate::StorageType::kMediaDeviceSalt, !allowed);
+   // `rfh` (and `storage_key` if it references `rfh`) as well as
+   // `browser_context` may have been destroyed (or started shutting down)
+   // during `BrowsingDataAccessed()`.
+-  if (!allowed || !browser_context || browser_context->ShutdownStarted()) {
++  if (!allowed || !browser_context || browser_context->ShutdownStarted() ||
++      !document.AsRenderFrameHostIfValid()) {
+     // Use a per-document ephemeral salt.
+     std::move(callback).Run(/*are_persistent_device_ids_allowed=*/false,
+                             ephemeral_salt);
+@@ -8427,8 +8442,8 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
+   }
+ 
    media_device_salt::MediaDeviceSaltService* salt_service =
--      MediaDeviceSaltServiceFactory::GetInstance()->GetForBrowserContext(
--          browser_context);
-+      MediaDeviceSaltServiceFactory::GetForFrame(rfh);
-   if (!allowed || !salt_service) {
-     // Use ephemeral salt.
-     std::move(callback).Run(allowed, browser_context->UniqueId());
-@@ -9174,7 +9186,8 @@ base::FilePath ChromeContentBrowserClient::GetChildProcessPath(
+-      MediaDeviceSaltServiceFactory::GetForBrowserContext(
+-          browser_context.get());
++      MediaDeviceSaltServiceFactory::GetForFrame(
++          document.AsRenderFrameHostIfValid());
+   if (!salt_service) {
+     // Use a session-scoped ephemeral salt when there is no salt service
+     // (e.g. off-the-record profiles).
+@@ -9439,7 +9454,8 @@ base::FilePath ChromeContentBrowserClient::GetChildProcessPath(
  
  bool ChromeContentBrowserClient::ShouldUseFirstPartyStorageKey(
      const url::Origin& origin) {
@@ -200,9 +216,9 @@
  #include "media/capture/video/video_capture_device_descriptor.h"
 +#include "mojo/public/cpp/bindings/callback_helpers.h"
  #include "net/cookies/site_for_cookies.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
  #include "url/origin.h"
- 
-@@ -45,6 +49,7 @@ void GotSalt(const std::string& frame_salt,
+@@ -46,6 +50,7 @@ void GotSalt(const std::string& frame_salt,
               bool has_focus,
               bool is_background,
               std::optional<ukm::SourceId> source_id,
@@ -210,7 +226,7 @@
               MediaDeviceSaltAndOriginCallback callback,
               bool are_persistent_device_ids_allowed,
               const std::string& salt) {
-@@ -59,9 +64,9 @@ void GotSalt(const std::string& frame_salt,
+@@ -60,9 +65,9 @@ void GotSalt(const std::string& frame_salt,
    // thus appending a constant.
    std::string group_id_salt = base::StrCat({salt, frame_salt, "group_id"});
  
@@ -223,7 +239,7 @@
    std::move(callback).Run(salt_and_origin);
  }
  
-@@ -103,13 +108,15 @@ MediaDeviceSaltAndOrigin::MediaDeviceSaltAndOrigin(
+@@ -104,13 +109,15 @@ MediaDeviceSaltAndOrigin::MediaDeviceSaltAndOrigin(
      std::string group_id_salt,
      bool has_focus,
      bool is_background,
@@ -241,7 +257,7 @@
  
  MediaDeviceSaltAndOrigin::MediaDeviceSaltAndOrigin(
      const MediaDeviceSaltAndOrigin& other) = default;
-@@ -124,8 +131,22 @@ MediaDeviceSaltAndOrigin& MediaDeviceSaltAndOrigin::operator=(
+@@ -125,8 +132,22 @@ MediaDeviceSaltAndOrigin& MediaDeviceSaltAndOrigin::operator=(
  MediaDeviceSaltAndOrigin::~MediaDeviceSaltAndOrigin() = default;
  
  MediaDeviceSaltAndOrigin MediaDeviceSaltAndOrigin::Empty() {
@@ -266,7 +282,7 @@
  }
  
  void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
-@@ -133,7 +154,7 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
+@@ -134,7 +155,7 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    RenderFrameHostImpl* frame_host =
        RenderFrameHostImpl::FromID(render_frame_host_id);
@@ -275,9 +291,9 @@
      std::move(callback).Run(MediaDeviceSaltAndOrigin::Empty());
      return;
    }
-@@ -153,18 +174,45 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
-   bool is_background = web_contents && web_contents->IsNeverComposited();
-   std::string frame_salt = frame_host->GetMediaDeviceIDSaltBase();
+@@ -159,18 +180,44 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
+   // destroy `frame_host`, invalidating a reference into `frame_host`.
+   blink::StorageKey storage_key = frame_host->GetStorageKey();
  
 +  std::optional<alloy::site_records::RecordCapability> admission;
 +  if (!alloy::site_records::RequestContextPolicy::IsStateless(
@@ -309,11 +325,11 @@
 +                                                        std::string());
 +  }
    GetContentClient()->browser()->GetMediaDeviceIDSalt(
-       frame_host, site_for_cookies, frame_host->GetStorageKey(),
+-      frame_host, site_for_cookies, storage_key,
 -      base::BindOnce(&GotSalt, std::move(frame_salt), std::move(origin),
 -                     has_focus, is_background, std::move(source_id),
 -                     std::move(callback)));
-+      std::move(reply));
++      frame_host, site_for_cookies, storage_key, std::move(reply));
  }
  
  blink::WebMediaDeviceInfo TranslateMediaDeviceInfo(
@@ -325,7 +341,7 @@
      return blink::WebMediaDeviceInfo(
          GetHMACForRawMediaDeviceID(salt_and_origin, device_info.device_id),
          device_info.label,
-@@ -184,6 +232,7 @@ blink::WebMediaDeviceInfoArray TranslateMediaDeviceInfoArray(
+@@ -190,6 +237,7 @@ blink::WebMediaDeviceInfoArray TranslateMediaDeviceInfoArray(
      bool has_permission,
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const blink::WebMediaDeviceInfoArray& device_infos) {
@@ -333,7 +349,7 @@
    blink::WebMediaDeviceInfoArray result;
    for (const auto& device_info : device_infos) {
      result.push_back(
-@@ -240,6 +289,8 @@ std::string GetHMACForRawMediaDeviceID(
+@@ -246,6 +294,8 @@ std::string GetHMACForRawMediaDeviceID(
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const std::string& raw_device_id,
      bool use_group_salt) {
@@ -342,7 +358,7 @@
    if (raw_device_id.empty() ||
        raw_device_id == media::AudioDeviceDescription::kDefaultDeviceId ||
        raw_device_id == media::AudioDeviceDescription::kCommunicationsDeviceId) {
-@@ -261,6 +312,8 @@ bool DoesRawMediaDeviceIDMatchHMAC(
+@@ -267,6 +317,8 @@ bool DoesRawMediaDeviceIDMatchHMAC(
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const std::string& hmac_device_id,
      const std::string& raw_device_id) {
@@ -351,7 +367,7 @@
    return GetHMACForRawMediaDeviceID(salt_and_origin, raw_device_id) ==
           hmac_device_id;
  }
-@@ -288,6 +341,11 @@ void GetRawDeviceIDForMediaDeviceHMAC(
+@@ -294,6 +346,11 @@ void GetRawDeviceIDForMediaDeviceHMAC(
      scoped_refptr<base::SequencedTaskRunner> task_runner,
      OptionalDeviceIdCallback callback) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M160);

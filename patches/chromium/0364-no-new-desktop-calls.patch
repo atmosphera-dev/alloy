@@ -1,0 +1,75 @@
+diff --git a/chrome/browser/lifetime/session_end_listener_linux.cc b/chrome/browser/lifetime/session_end_listener_linux.cc
+--- a/chrome/browser/lifetime/session_end_listener_linux.cc
++++ b/chrome/browser/lifetime/session_end_listener_linux.cc
+@@ -19,8 +19,10 @@
+ #include "dbus/object_path.h"
+ #include "dbus/object_proxy.h"
+ 
++// Alloy: off. logind and the GNOME session manager report the end of a session,
++// and no portal session is opened at every start.
+ BASE_FEATURE(kLinuxInhibitPortalSessionMonitor,
+-             base::FEATURE_ENABLED_BY_DEFAULT);
++             base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ const char SessionEndListenerLinux::kLogindServiceName[] =
+     "org.freedesktop.login1";
+diff --git a/chrome/browser/notifications/notification_platform_bridge_linux.cc b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+--- a/chrome/browser/notifications/notification_platform_bridge_linux.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+@@ -877,9 +877,6 @@ class NotificationPlatformBridgeLinuxImpl : public NotificationPlatformBridge {
+       server_name_ = std::move(server_name);
+       server_version_ = base::Version(std::move(server_version));
+     }
+-    if (server_name_ == kGnomeShellServerName) {
+-      WatchGnomeShowBanners();
+-    }
+ 
+     connected_signals_barrier_ = base::BarrierClosure(
+         4, base::BindOnce(&NotificationPlatformBridgeLinuxImpl::
+@@ -1837,8 +1834,9 @@ class NotificationPlatformBridgeLinuxImpl : public NotificationPlatformBridge {
+     if (success) {
+       available_callbacks_.Notify();
+     } else {
++      // Alloy does not wait on the session bus for a notification server that
++      // starts later.
+       ResetConnection();
+-      WatchForServer();
+     }
+   }
+ 
+diff --git a/components/dbus/xdg/systemd.cc b/components/dbus/xdg/systemd.cc
+--- a/components/dbus/xdg/systemd.cc
++++ b/components/dbus/xdg/systemd.cc
+@@ -64,6 +64,10 @@ constexpr char kModeReplace[] = "replace";
+ // still outside of the new scope.
+ constexpr int kMaxMigrationPasses = 3;
+ 
++// Alloy: the descendants of this process are not only Chromium's. An app that
++// embeds Alloy has its own, and those stay where the app put them.
++constexpr bool kMigrateDescendants = false;
++
+ // Watches the object to become active and fires callbacks.
+ // The callbacks are fired whenever a response with the
+ // state being "active" or "failed" (or similar) comes.
+@@ -272,7 +276,7 @@ void OnUnitActive(scoped_refptr<dbus::Bus> bus,
+                   std::string unit_name,
+                   SystemdUnitCallback callback,
+                   SystemdUnitStatus status) {
+-  if (status == SystemdUnitStatus::kUnitStarted) {
++  if (kMigrateDescendants && status == SystemdUnitStatus::kUnitStarted) {
+     MigrateDescendantsToUnit(std::move(bus), std::move(proc_dir),
+                              std::move(unit_name), kMaxMigrationPasses);
+   }
+diff --git a/services/device/public/cpp/device_features.cc b/services/device/public/cpp/device_features.cc
+--- a/services/device/public/cpp/device_features.cc
++++ b/services/device/public/cpp/device_features.cc
+@@ -248,7 +248,8 @@ BASE_FEATURE(kProductNameOverHidName, base::FEATURE_ENABLED_BY_DEFAULT);
+ // When running in a Flatpak or Snap sandbox, acquire wake locks through the
+ // org.freedesktop.portal.Inhibit portal before falling back to the session bus
+ // APIs. Can be disabled as a kill switch if needed.
+-BASE_FEATURE(kWakeLockInhibitPortal, base::FEATURE_ENABLED_BY_DEFAULT);
++// Alloy: off. The session bus APIs do this without another process in between.
++BASE_FEATURE(kWakeLockInhibitPortal, base::FEATURE_DISABLED_BY_DEFAULT);
+ #endif  // BUILDFLAG(IS_LINUX)
+ 
+ #if !BUILDFLAG(IS_WIN)

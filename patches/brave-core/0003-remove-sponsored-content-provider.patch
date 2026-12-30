@@ -1,3 +1,55 @@
+--- a/browser/brave_browser_process_impl.cc
++++ b/browser/brave_browser_process_impl.cc
+@@ -38,7 +38,6 @@
+ #include "brave/components/https_upgrade_exceptions/browser/https_upgrade_exceptions_service.h"
+ #include "brave/components/local_ai/buildflags/buildflags.h"
+ #include "brave/components/ntp_background_images/browser/ntp_background_images_service.h"
+-#include "brave/components/sponsored_content/sponsored_content_service.h"
+ #include "brave/components/webcompat/content/browser/webcompat_exceptions_service.h"
+ #include "brave/components/webcompat/core/common/features.h"
+ #include "brave/services/network/public/cpp/system_request_handler.h"
+@@ -230,12 +229,6 @@ void BraveBrowserProcessImpl::StartTearDown() {
+ #if BUILDFLAG(ENABLE_BRAVE_STATS_UPDATER)
+   brave_stats_updater_.reset();
+ #endif
+-  if (sponsored_content_service_) {
+-    // Must run before `BrowserProcessImpl::StartTearDown()` below resets
+-    // `metrics_services_manager_`, which owns `VariationsService`, so the
+-    // raw pointer to it cannot dangle.
+-    sponsored_content_service_->StartTearDown();
+-  }
+   if (ntp_background_images_service_) {
+     ntp_background_images_service_->StartTearDown();
+   }
+@@ -354,13 +347,8 @@ BraveBrowserProcessImpl::ntp_background_images_service() {
+ 
+ sponsored_content::SponsoredContentService*
+ BraveBrowserProcessImpl::sponsored_content_service() {
+-  if (!sponsored_content_service_) {
+-    sponsored_content_service_ =
+-        std::make_unique<sponsored_content::SponsoredContentService>(
+-            variations_service(), component_updater());
+-  }
+-
+-  return sponsored_content_service_.get();
++  // Alloy has no sponsored content and never asks for updates of it.
++  return nullptr;
+ }
+ 
+ https_upgrade_exceptions::HttpsUpgradeExceptionsService*
+--- a/browser/brave_browser_process_impl.h
++++ b/browser/brave_browser_process_impl.h
+@@ -198,10 +198,6 @@ class BraveBrowserProcessImpl : public BraveBrowserProcess,
+   std::unique_ptr<tor::BraveTorPluggableTransportUpdater>
+       tor_pluggable_transport_updater_;
+ #endif
+-  // Declared before, so destroyed after, `ntp_background_images_service_`,
+-  // which observes it and must not outlive it.
+-  std::unique_ptr<sponsored_content::SponsoredContentService>
+-      sponsored_content_service_;
+   std::unique_ptr<ntp_background_images::NTPBackgroundImagesService>
+       ntp_background_images_service_;
+ 
 --- a/components/ntp_background_images/browser/BUILD.gn
 +++ b/components/ntp_background_images/browser/BUILD.gn
 @@ -18,8 +18,6 @@ static_library("browser") {
@@ -20,7 +72,7 @@
      "switches.h",
 --- a/components/ntp_background_images/browser/ntp_background_images_service.cc
 +++ b/components/ntp_background_images/browser/ntp_background_images_service.cc
-@@ -26,10 +26,8 @@
+@@ -27,10 +27,8 @@
  #include "brave/components/ntp_background_images/browser/features.h"
  #include "brave/components/ntp_background_images/browser/ntp_background_images_component_installer.h"
  #include "brave/components/ntp_background_images/browser/ntp_background_images_data.h"
@@ -31,7 +83,7 @@
  #include "brave/components/ntp_background_images/browser/sponsored_content/site/ntp_sponsored_sites_data.h"
  #include "brave/components/ntp_background_images/browser/switches.h"
  #include "brave/components/ntp_background_images/browser/url_constants.h"
-@@ -143,26 +141,7 @@ NTPBackgroundImagesService::NTPBackgroundImagesService(
+@@ -144,26 +142,7 @@ NTPBackgroundImagesService::NTPBackgroundImagesService(
  NTPBackgroundImagesService::~NTPBackgroundImagesService() = default;
  
  void NTPBackgroundImagesService::Init() {
@@ -59,7 +111,7 @@
  }
  
  void NTPBackgroundImagesService::StartTearDown() {
-@@ -172,53 +151,13 @@ void NTPBackgroundImagesService::StartTearDown() {
+@@ -173,53 +152,13 @@ void NTPBackgroundImagesService::StartTearDown() {
    pref_change_registrar_.RemoveAll();
  }
  
@@ -113,7 +165,7 @@
  
  void NTPBackgroundImagesService::ResetSponsoredContentData() {
    sponsored_content_data_.reset();
-@@ -241,109 +180,15 @@ std::string NTPBackgroundImagesService::GetCountryCode() const {
+@@ -242,109 +181,15 @@ std::string NTPBackgroundImagesService::GetCountryCode() const {
    return GetVariationsCountryCode(variations_service_);
  }
  
@@ -244,7 +296,7 @@
  
   private:
    friend class FakeNTPBackgroundImagesService;
-@@ -163,10 +157,7 @@ class NTPBackgroundImagesService {
+@@ -149,10 +143,7 @@ class NTPBackgroundImagesService {
        std::optional<NTPSponsoredSitesData> sites_data);
    void OnComponentReady(const base::FilePath& installed_dir);
    void OnGetComponentJsonData(const std::string& json_string);
@@ -255,7 +307,7 @@
    void ResetSponsoredContentData();
  
    // virtual for test.
-@@ -176,7 +167,6 @@ class NTPBackgroundImagesService {
+@@ -162,7 +153,6 @@ class NTPBackgroundImagesService {
    virtual void OnHandledSponsoredComponentData(
        std::optional<base::DictValue> dict);
  
@@ -263,7 +315,7 @@
  
    // `variations` can be null in test.
    raw_ptr<variations::VariationsService> variations_service_ =
-@@ -191,8 +181,6 @@ class NTPBackgroundImagesService {
+@@ -177,8 +167,6 @@ class NTPBackgroundImagesService {
    base::FilePath background_images_installed_dir_;
    std::unique_ptr<NTPBackgroundImagesData> background_images_data_;
  
@@ -272,7 +324,7 @@
    std::optional<std::string> sponsored_images_component_id_;
    std::optional<base::FilePath> sponsored_content_installed_dir_;
    std::unique_ptr<NTPSponsoredContentData> sponsored_content_data_;
-@@ -200,7 +188,6 @@ class NTPBackgroundImagesService {
+@@ -186,7 +174,6 @@ class NTPBackgroundImagesService {
        sponsored_content_data_excluding_dynamic_;
    std::unique_ptr<NTPSponsoredSitesData> sponsored_sites_data_;
  
@@ -296,7 +348,7 @@
  
    void RegisterBackgroundImagesComponent() override {
      background_images_component_started = true;
-@@ -623,134 +618,7 @@ TEST_F(NTPBackgroundImagesServiceTest, BasicTest) {
+@@ -623,148 +618,7 @@ TEST_F(NTPBackgroundImagesServiceTest, BasicTest) {
    EXPECT_TRUE(service_->background_images_component_started);
  }
  
@@ -313,7 +365,7 @@
 -  service_->background_images_data_.reset();
 -  service_->OnGetComponentJsonData("{}");
 -  EXPECT_FALSE(service_->GetBackgroundImagesData());
- 
+-
 -  // Check with json file with empty object.
 -  observer_.sponsored_content_data = nullptr;
 -  service_->sponsored_content_data_.reset();
@@ -322,6 +374,7 @@
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
 -              ::testing::IsEmpty());
 -  observer_.background_images_data = nullptr;
@@ -332,41 +385,49 @@
 -      service_->GetBackgroundImagesData();
 -  EXPECT_FALSE(background_images_data);
 -  EXPECT_TRUE(observer_.on_background_images_updated);
+-  ASSERT_TRUE(observer_.background_images_data);
 -  EXPECT_FALSE(observer_.background_images_data->IsValid());
--
+ 
 -  observer_.sponsored_content_data = nullptr;
 -  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->HandleSponsoredComponentData(install_dir_, kTestSponsoredImages);
 -  NTPSponsoredContentData* const sponsored_content_data =
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true);
--  EXPECT_TRUE(sponsored_content_data);
+-  ASSERT_TRUE(sponsored_content_data);
 -  EXPECT_TRUE(sponsored_content_data->IsValid());
 -  // Above json data has 3 wallpapers.
--  EXPECT_THAT(sponsored_content_data->campaigns, ::testing::SizeIs(1));
+-  ASSERT_THAT(sponsored_content_data->campaigns, ::testing::SizeIs(1));
 -  const Campaign campaign = sponsored_content_data->campaigns[0];
--  EXPECT_THAT(campaign.campaign_id, ::testing::Not(::testing::IsEmpty()));
--  EXPECT_THAT(campaign.creatives, ::testing::SizeIs(1));
+-  EXPECT_THAT(campaign.id, ::testing::Not(::testing::IsEmpty()));
+-  ASSERT_THAT(campaign.creatives, ::testing::SizeIs(1));
 -  EXPECT_EQ(25, campaign.creatives[0].focal_point.x());
 -  EXPECT_EQ(base::FilePath::FromUTF8Unsafe("background.jpg"),
 -            campaign.creatives[0].file_path.BaseName());
 -  EXPECT_EQ(campaign.creatives[0].creative_instance_id,
 -            "3b36d1b7-5c9b-4625-9227-7c8e9fe6e0b4");
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
+-  ASSERT_THAT(observer_.sponsored_content_data->campaigns,
+-              ::testing::SizeIs(1));
+-  ASSERT_THAT(observer_.sponsored_content_data->campaigns[0].creatives,
+-              ::testing::SizeIs(1));
 -  EXPECT_THAT(
 -      observer_.sponsored_content_data->campaigns[0].creatives[0].logo.alt_text,
 -      ::testing::Not(::testing::IsEmpty()));
--  EXPECT_TRUE(sponsored_content_data->MaybeGetBackgroundAt(0, 0)->FindBool(
--      kIsSponsoredKey));
--  EXPECT_FALSE(sponsored_content_data->MaybeGetBackgroundAt(0, 0)
--                   ->FindBool(kIsBackgroundKey)
--                   .value());
+-  const std::optional<base::DictValue> sponsored_background =
+-      sponsored_content_data->MaybeGetBackgroundAt(0, 0);
+-  ASSERT_TRUE(sponsored_background);
+-  EXPECT_EQ(sponsored_background->FindBool(kIsSponsoredKey), true);
+-  EXPECT_EQ(sponsored_background->FindBool(kIsBackgroundKey), false);
 -
+-  const std::string* const logo_image_path =
+-      sponsored_background->FindStringByDottedPath(kLogoImagePath);
+-  ASSERT_TRUE(logo_image_path);
 -  EXPECT_EQ(install_dir_.AppendASCII("3b36d1b7-5c9b-4625-9227-7c8e9fe6e0b4")
 -                .AppendASCII("button.png")
 -                .AsUTF8Unsafe(),
--            *sponsored_content_data->MaybeGetBackgroundAt(0, 0)
--                 ->FindStringByDottedPath(kLogoImagePath));
+-            *logo_image_path);
 -
 -  // Test sponsored backgrounds data loading.
 -  observer_.background_images_data = nullptr;
@@ -374,28 +435,33 @@
 -  observer_.on_background_images_updated = false;
 -  service_->OnGetComponentJsonData(kTestBackgroundImages);
 -  background_images_data = service_->GetBackgroundImagesData();
--  EXPECT_TRUE(background_images_data);
+-  ASSERT_TRUE(background_images_data);
 -  EXPECT_TRUE(background_images_data->IsValid());
 -  // Above json data has 2 wallpapers.
--  EXPECT_THAT(background_images_data->backgrounds, ::testing::SizeIs(2));
+-  ASSERT_THAT(background_images_data->backgrounds, ::testing::SizeIs(2));
 -  // Check values are loaded correctly
 -  EXPECT_EQ("Brave Software", background_images_data->backgrounds[0].author);
 -  EXPECT_EQ("https://brave.com/", background_images_data->backgrounds[0].link);
 -  EXPECT_TRUE(observer_.on_background_images_updated);
--  EXPECT_TRUE(
--      *background_images_data->GetBackgroundAt(0).FindBool(kIsBackgroundKey));
--  EXPECT_EQ(
--      "chrome://background-wallpaper/background-image-source.webp",
--      *background_images_data->GetBackgroundAt(0).FindString(kWallpaperURLKey));
--  EXPECT_EQ("background-image-source.webp",
--            *background_images_data->GetBackgroundAt(0).FindString(
--                kWallpaperFilePathKey));
--  EXPECT_EQ(
--      "chrome://background-wallpaper/background-image-source.avif",
--      *background_images_data->GetBackgroundAt(1).FindString(kWallpaperURLKey));
--  EXPECT_EQ("background-image-source.avif",
--            *background_images_data->GetBackgroundAt(1).FindString(
--                kWallpaperFilePathKey));
+-  const base::DictValue background_0 =
+-      background_images_data->GetBackgroundAt(0);
+-  EXPECT_EQ(background_0.FindBool(kIsBackgroundKey), true);
+-  EXPECT_THAT(background_0, base::test::DictionaryHasValue(
+-                                kWallpaperURLKey,
+-                                base::Value("chrome://background-wallpaper/"
+-                                            "background-image-source.webp")));
+-  EXPECT_THAT(background_0, base::test::DictionaryHasValue(
+-                                kWallpaperFilePathKey,
+-                                base::Value("background-image-source.webp")));
+-  const base::DictValue background_1 =
+-      background_images_data->GetBackgroundAt(1);
+-  EXPECT_THAT(background_1, base::test::DictionaryHasValue(
+-                                kWallpaperURLKey,
+-                                base::Value("chrome://background-wallpaper/"
+-                                            "background-image-source.avif")));
+-  EXPECT_THAT(background_1, base::test::DictionaryHasValue(
+-                                kWallpaperFilePathKey,
+-                                base::Value("background-image-source.avif")));
 -
 -  // Invalid schema version
 -  const std::string test_json_string_higher_schema = R"(
@@ -431,7 +497,7 @@
                ]
              }
            ]
-@@ -787,171 +655,21 @@ TEST_F(NTPBackgroundImagesServiceTest, InternalDataTest) {
+@@ -801,161 +655,21 @@ TEST_F(NTPBackgroundImagesServiceTest, InternalDataTest) {
    EXPECT_FALSE(background_images_data);
  }
  
@@ -446,12 +512,12 @@
 -      install_dir_, kTestSponsoredImagesWithMultipleCampaigns);
 -  const NTPSponsoredContentData* const sponsored_content_data =
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true);
--  EXPECT_TRUE(sponsored_content_data);
+-  ASSERT_TRUE(sponsored_content_data);
 -  EXPECT_TRUE(sponsored_content_data->IsValid());
--  EXPECT_THAT(sponsored_content_data->campaigns, ::testing::SizeIs(2));
+-  ASSERT_THAT(sponsored_content_data->campaigns, ::testing::SizeIs(2));
 -  const Campaign campaign_0 = sponsored_content_data->campaigns[0];
--  EXPECT_THAT(campaign_0.campaign_id, ::testing::Not(::testing::IsEmpty()));
--  EXPECT_THAT(campaign_0.creatives, ::testing::SizeIs(1));
+-  EXPECT_THAT(campaign_0.id, ::testing::Not(::testing::IsEmpty()));
+-  ASSERT_THAT(campaign_0.creatives, ::testing::SizeIs(1));
 -  EXPECT_THAT(campaign_0.creatives[0].creative_instance_id,
 -              ::testing::Not(::testing::IsEmpty()));
 -  EXPECT_EQ(base::FilePath::FromUTF8Unsafe("background.jpg"),
@@ -460,8 +526,8 @@
 -            campaign_0.creatives[0].logo.image_file.BaseName());
 -
 -  const Campaign campaign_1 = sponsored_content_data->campaigns[1];
--  EXPECT_THAT(campaign_1.campaign_id, ::testing::Not(::testing::IsEmpty()));
--  EXPECT_THAT(campaign_1.creatives, ::testing::SizeIs(1));
+-  EXPECT_THAT(campaign_1.id, ::testing::Not(::testing::IsEmpty()));
+-  ASSERT_THAT(campaign_1.creatives, ::testing::SizeIs(1));
 -  EXPECT_THAT(campaign_1.creatives[0].creative_instance_id,
 -              ::testing::Not(::testing::IsEmpty()));
 -  EXPECT_EQ(base::FilePath::FromUTF8Unsafe("index.html"),
@@ -474,7 +540,6 @@
 -  Init();
  
 -  observer_.sponsored_content_data = nullptr;
--  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->SetSponsoredImagesLoadedForTesting(
@@ -483,9 +548,8 @@
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
--              ::testing::IsEmpty());
--  EXPECT_THAT(service_->sponsored_content_data_->campaigns,
 -              ::testing::IsEmpty());
 -}
  #endif  // BUILDFLAG(ENABLE_BRAVE_ADS)
@@ -493,53 +557,48 @@
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       DoNotGetSponsoredImageContentIfWallpaperUrlReferencesParent) {
 -  Init();
--
+ 
 -  observer_.sponsored_content_data = nullptr;
--  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->HandleSponsoredComponentData(
 -      install_dir_,
 -      kSponsoredImageContentWithWallpaperRelativeUrlReferencingParent);
--
+ 
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
 -              ::testing::IsEmpty());
--  EXPECT_THAT(service_->sponsored_content_data_->campaigns,
--              ::testing::IsEmpty());
 -}
--
+ 
 -TEST_F(
 -    NTPBackgroundImagesServiceTest,
 -    DoNotGetSponsoredImageContentIfWallpaperButtonImageRelativeUrlReferencesParent) {
 -  Init();
--
+ 
 -  observer_.sponsored_content_data = nullptr;
--  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->HandleSponsoredComponentData(
 -      install_dir_,
 -      kSponsoredImageContentWithWallpaperButtonImageRelativeUrlReferencingParent);
--
+ 
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
 -              ::testing::IsEmpty());
--  EXPECT_THAT(service_->sponsored_content_data_->campaigns,
--              ::testing::IsEmpty());
 -}
--
+ 
 -TEST_F(
 -    NTPBackgroundImagesServiceTest,
 -    DoNotGetSponsoredRichMediaContentIfWallpaperRelativeUrlReferencesParent) {
 -  Init();
  
 -  observer_.sponsored_content_data = nullptr;
--  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->HandleSponsoredComponentData(
@@ -549,52 +608,49 @@
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
 -              ::testing::IsEmpty());
--  EXPECT_THAT(service_->sponsored_content_data_->campaigns,
--              ::testing::IsEmpty());
 -}
- 
+-
 -TEST_F(NTPBackgroundImagesServiceTest, SponsoredImageWithMissingImageUrlTest) {
 -  Init();
- 
+-
 -  observer_.sponsored_content_data = nullptr;
--  service_->sponsored_content_data_.reset();
 -  observer_.on_sponsored_content_updated = false;
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->HandleSponsoredComponentData(
 -      install_dir_, kTestSponsoredImagesWithMissingImageUrl);
- 
+-
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
+-  ASSERT_TRUE(observer_.sponsored_content_data);
 -  EXPECT_THAT(observer_.sponsored_content_data->campaigns,
 -              ::testing::IsEmpty());
--  EXPECT_THAT(service_->sponsored_content_data_->campaigns,
--              ::testing::IsEmpty());
 -}
- 
+-
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       ReplaysNotificationForProfilesOpenedAfterInitialLoad) {
 -  Init();
- 
+-
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->SetSponsoredImagesLoadedForTesting(install_dir_,
 -                                               kTestSponsoredImages);
 -  ASSERT_TRUE(observer_.on_sponsored_content_updated);
- 
+-
 -  // Simulate a second profile opening after the component was already loaded.
 -  ObserverMock second_observer;
 -  service_->AddObserver(&second_observer);
 -  ASSERT_FALSE(second_observer.on_sponsored_content_updated);
- 
+-
 -  service_->RegisterSponsoredImagesComponent();
 -  EXPECT_TRUE(service_->sponsored_images_component_ready());
 -
 -  ASSERT_TRUE(base::test::RunUntil([this]() {
 -    return service_->on_handled_sponsored_component_data_called();
 -  }));
--
+ 
 -  EXPECT_TRUE(second_observer.on_sponsored_content_updated);
 -  EXPECT_TRUE(second_observer.sponsored_content_data);
 -
@@ -603,41 +659,41 @@
  
  TEST_F(NTPBackgroundImagesServiceTest,
         GetsSponsoredSitesDataAndNotifiesObserverWhenValid) {
-@@ -1084,249 +802,24 @@ TEST_F(
+@@ -1088,249 +802,24 @@ TEST_F(
        base::FilePath::FromUTF8Unsafe("tiles/image.webp")));
  }
  
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       SponsoredSiteDataResetWhenCountryChangesAndNewComponentNotYetLoaded) {
 -  Init();
- 
+-
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -  SetUpSponsoredSiteWithImage();
 -  service_->SetSponsoredImagesInstalledDirForTesting(installed_dir_.GetPath());
 -  EXPECT_TRUE(service_->GetSponsoredSitesData());
 -  observer_.Reset();
- 
+-
 -  service_->SetCountryCode("GB");
 -  service_->RegisterSponsoredImagesComponent();
- 
+-
 -  EXPECT_TRUE(observer_.on_sponsored_sites_data_updated);
 -  EXPECT_FALSE(service_->GetSponsoredSitesData());
 -}
- 
+-
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       SponsoredComponentInvalidJsonClearsData) {
 -  Init();
- 
+-
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->SetSponsoredImagesLoadedForTesting(install_dir_,
 -                                               kTestSponsoredImages);
 -  ASSERT_TRUE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  observer_.Reset();
- 
+-
 -  service_->HandleSponsoredComponentData(install_dir_, "MALFORMED_JSON");
- 
+-
 -  EXPECT_FALSE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
@@ -645,41 +701,41 @@
 -  EXPECT_THAT(observer_.sponsored_content_dict(),
 -              testing::Optional(::testing::IsEmpty()));
 -}
- 
+-
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       ReregisterSponsoredImagesComponentWhenCountryChanges) {
 -  Init();
- 
+-
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("US"),
 -                                                kTestSponsoredImages);
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("GB"),
 -                                                kTestRichMedia);
- 
+-
 -  EXPECT_CALL(component_update_service(),
 -              UnregisterComponent(GetComponentId("US")));
- 
+-
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -  ASSERT_TRUE(base::test::RunUntil([this]() {
 -    return service_->on_handled_sponsored_component_data_called();
 -  }));
 -  observer_.Reset();
- 
+-
 -  service_->SetCountryCode("GB");
 -  service_->RegisterSponsoredImagesComponent();
 -  ASSERT_TRUE(base::test::RunUntil([this]() {
 -    return service_->on_handled_sponsored_component_data_called();
 -  }));
- 
+-
 -  EXPECT_TRUE(
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
 -  EXPECT_TRUE(observer_.sponsored_content_data);
--  EXPECT_EQ(observer_.sponsored_content_dict(),
--            base::JSONReader::ReadDict(kTestRichMedia,
--                                       base::JSON_PARSE_CHROMIUM_EXTENSIONS));
+-  EXPECT_THAT(observer_.sponsored_content_dict(),
+-              ::testing::Optional(base::test::IsJson(
+-                  base::test::ParseJsonDict(kTestRichMedia))));
 -}
- 
+-
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       SponsoredImagesDataResetWhenCountryChangesAndNewComponentNotYetLoaded) {
 -  Init();
@@ -704,64 +760,64 @@
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       ReplaySponsoredImagesDataAfterComponentLoaded) {
 -  Init();
--
+ 
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->SetSponsoredImagesLoadedForTesting(install_dir_,
 -                                               kTestSponsoredImages);
--
+ 
 -  observer_.Reset();
 -  service_->RegisterSponsoredImagesComponent();
 -  EXPECT_TRUE(service_->sponsored_images_component_ready());
--
+ 
 -  ASSERT_TRUE(base::test::RunUntil([this]() {
 -    return service_->on_handled_sponsored_component_data_called();
 -  }));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
 -}
--
+ 
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       DoNotReplaySponsoredImagesDataBeforeComponentLoaded) {
 -  Init();
--
+ 
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -  observer_.Reset();
--
+ 
 -  service_->RegisterSponsoredImagesComponent();
 -  EXPECT_FALSE(service_->sponsored_images_component_ready());
 -}
--
+ 
 -TEST_F(
 -    NTPBackgroundImagesServiceTest,
 -    DoNotReplaySponsoredImagesDataBeforeNewComponentLoadedAfterCountryChange) {
 -  Init();
--
+ 
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -  service_->SetSponsoredImagesLoadedForTesting(install_dir_,
 -                                               kTestSponsoredImages);
--
+ 
 -  service_->SetCountryCode("GB");
 -  service_->RegisterSponsoredImagesComponent();
 -  observer_.Reset();
--
+ 
 -  service_->RegisterSponsoredImagesComponent();
 -  EXPECT_FALSE(service_->sponsored_images_component_ready());
 -}
--
+ 
 -TEST_F(NTPBackgroundImagesServiceTest,
 -       StaleCallbackFromPreviousComponentIsDiscardedWhenCountryChanges) {
 -  Init();
- 
+-
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("US"),
 -                                                kTestSponsoredImages);
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("GB"),
 -                                                kTestRichMedia);
--
+ 
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
--
+ 
 -  service_->SetCountryCode("GB");
 -  service_->RegisterSponsoredImagesComponent();
 -
@@ -773,21 +829,21 @@
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
 -  EXPECT_TRUE(observer_.sponsored_content_data);
--  EXPECT_EQ(observer_.sponsored_content_dict(),
--            base::JSONReader::ReadDict(kTestRichMedia,
--                                       base::JSON_PARSE_CHROMIUM_EXTENSIONS));
+-  EXPECT_THAT(observer_.sponsored_content_dict(),
+-              ::testing::Optional(base::test::IsJson(
+-                  base::test::ParseJsonDict(kTestRichMedia))));
 -}
 -
 -TEST_F(
 -    NTPBackgroundImagesServiceTest,
 -    StaleCallbackFromPreviousComponentsAreDiscardedWhenCountryChangesBackToOriginal) {
 -  Init();
--
+ 
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("US"),
 -                                                kTestSponsoredImages);
 -  service_->SetSponsoredComponentJsonForTesting(GetComponentId("GB"),
 -                                                kTestRichMedia);
--
+ 
 -  service_->SetCountryCode("US");
 -  service_->RegisterSponsoredImagesComponent();
 -
@@ -804,9 +860,9 @@
 -      service_->GetNewTabTakeover(/*supports_dynamic_new_tab_takeover=*/true));
 -  EXPECT_TRUE(observer_.on_sponsored_content_updated);
 -  EXPECT_TRUE(observer_.sponsored_content_data);
--  EXPECT_EQ(observer_.sponsored_content_dict(),
--            base::JSONReader::ReadDict(kTestSponsoredImages,
--                                       base::JSON_PARSE_CHROMIUM_EXTENSIONS));
+-  EXPECT_THAT(observer_.sponsored_content_dict(),
+-              ::testing::Optional(base::test::IsJson(
+-                  base::test::ParseJsonDict(kTestSponsoredImages))));
 -}
 -
 -TEST_F(NTPBackgroundImagesServiceTest,
@@ -1291,7 +1347,7 @@
      base::OnceCallback<void(std::optional<base::DictValue>)> callback,
 --- a/components/ntp_background_images/browser/view_counter_service.h
 +++ b/components/ntp_background_images/browser/view_counter_service.h
-@@ -128,8 +128,6 @@ class ViewCounterService : public KeyedService,
+@@ -127,8 +127,6 @@ class ViewCounterService : public KeyedService,
    void OnPreferenceChanged(const std::string& pref_name);
  
    // brave_ads::AdsServiceObserver:
@@ -1300,7 +1356,7 @@
  
    // content_settings::Observer:
    void OnContentSettingChanged(
-@@ -156,7 +154,6 @@ class ViewCounterService : public KeyedService,
+@@ -155,7 +153,6 @@ class ViewCounterService : public KeyedService,
    // component with `background_images_service_` based on the current opt-in
    // prefs, tracking `is_sponsored_images_component_registered_` so the
    // registration count stays balanced.
@@ -1308,7 +1364,7 @@
  
    // Do we have a sponsored or referral wallpaper to show and has the user
    // opted-in to showing it at some time.
-@@ -199,7 +196,6 @@ class ViewCounterService : public KeyedService,
+@@ -198,7 +195,6 @@ class ViewCounterService : public KeyedService,
    const raw_ptr<PrefService> prefs_ = nullptr;
    const raw_ptr<PrefService> local_state_ = nullptr;
    bool is_supported_locale_ = false;
@@ -1318,7 +1374,7 @@
    base::WallClockTimer p3a_update_timer_;
 --- a/components/ntp_background_images/browser/view_counter_service_unittest.cc
 +++ b/components/ntp_background_images/browser/view_counter_service_unittest.cc
-@@ -610,60 +610,14 @@ TEST_F(ViewCounterServiceTest, NewTabsCreatedDailyHistogram) {
+@@ -635,60 +635,14 @@ TEST_F(ViewCounterServiceTest, NewTabsCreatedDailyHistogram) {
    histogram_tester_.ExpectTotalCount(kNewTabsCreatedDailyHistogramName, 25);
  }
  

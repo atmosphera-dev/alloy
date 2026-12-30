@@ -1,27 +1,15 @@
---- a/net/http/http_stream_pool.h
-+++ b/net/http/http_stream_pool.h
-@@ -251,6 +251,9 @@
-                       StreamSocketCloseReason attempt_cancel_reason,
-                       std::string_view net_log_close_reason_utf8);
- 
-+  void RetireMatchingStreams(
-+      const base::RepeatingCallback<bool(const HttpStreamKey&)>& matches,
-+      base::OnceClosure done);
-   void CloseIdleStreams(std::string_view net_log_close_reason_utf8);
- 
-   bool ReachedMaxStreamLimit() const;
 --- a/net/http/http_stream_pool.cc
 +++ b/net/http/http_stream_pool.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "net/http/http_stream_pool.h"
-+
-+#include "base/barrier_closure.h"
  
++#include "base/barrier_closure.h"
++
  #include <algorithm>
  #include <map>
-@@ -389,6 +391,39 @@
+ #include <memory>
+@@ -389,6 +391,39 @@ void HttpStreamPool::FlushWithError(
    ResetExpandability();
  }
  
@@ -61,55 +49,21 @@
  void HttpStreamPool::CloseIdleStreams(
      std::string_view net_log_close_reason_utf8) {
    for (auto& group : groups_) {
---- a/net/http/http_stream_pool_group.h
-+++ b/net/http/http_stream_pool_group.h
-@@ -6,11 +6,13 @@
- #define NET_HTTP_HTTP_STREAM_POOL_GROUP_H_
+--- a/net/http/http_stream_pool.h
++++ b/net/http/http_stream_pool.h
+@@ -251,6 +251,9 @@ class NET_EXPORT_PRIVATE HttpStreamPool
+                       StreamSocketCloseReason attempt_cancel_reason,
+                       std::string_view net_log_close_reason_utf8);
  
- #include <list>
-+#include <map>
- #include <memory>
- #include <string_view>
- #include <vector>
- 
- #include "base/containers/unique_ptr_adapters.h"
-+#include "base/functional/callback_helpers.h"
- #include "base/memory/raw_ptr.h"
- #include "base/memory/weak_ptr.h"
- #include "base/time/time.h"
-@@ -143,7 +145,7 @@
-   bool CloseOneIdleStreamSocket();
- 
-   // Returns the number of handed out streams.
--  size_t HandedOutStreamSocketCount() const { return handed_out_stream_count_; }
-+  size_t HandedOutStreamSocketCount() const { return handed_out_sockets_.size(); }
- 
-   // Returns the number of idle streams.
-   size_t IdleStreamSocketCount() const { return idle_stream_sockets_.size(); }
-@@ -172,6 +174,10 @@
-   void Refresh(std::string_view net_log_close_reason_utf8,
-                StreamSocketCloseReason cancel_reason);
- 
-+  size_t NativeRetirementCount() const { return handed_out_sockets_.size(); }
-+  base::WeakPtr<Group> GetWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
-+  void PrepareNetworkRetirement(const base::RepeatingClosure& drained);
-+  void RevokeNetworkState();
++  void RetireMatchingStreams(
++      const base::RepeatingCallback<bool(const HttpStreamKey&)>& matches,
++      base::OnceClosure done);
    void CloseIdleStreams(std::string_view net_log_close_reason_utf8);
  
-   // Cancels all on-going jobs.
-@@ -239,7 +245,8 @@
-   const perfetto::NamedTrack track_;
-   const perfetto::Flow flow_;
- 
--  size_t handed_out_stream_count_ = 0;
-+  std::map<raw_ptr<StreamSocket, CtnExperimental>,
-+           std::vector<base::ScopedClosureRunner>> handed_out_sockets_;
-   int64_t generation_ = 0;
-   std::list<IdleStreamSocket> idle_stream_sockets_;
- 
+   bool ReachedMaxStreamLimit() const;
 --- a/net/http/http_stream_pool_group.cc
 +++ b/net/http/http_stream_pool_group.cc
-@@ -121,12 +121,12 @@
+@@ -121,12 +121,12 @@ std::unique_ptr<HttpStreamPoolHandle> HttpStreamPool::Group::CreateHandle(
      std::unique_ptr<StreamSocket> socket,
      StreamSocketHandle::SocketReuseType reuse_type,
      LoadTimingInfo::ConnectTiming connect_timing) {
@@ -124,7 +78,7 @@
    net_log_.AddEvent(NetLogEventType::HTTP_STREAM_POOL_GROUP_HANDLE_CREATED,
                      [&] {
                        base::DictValue dict;
-@@ -156,8 +156,7 @@
+@@ -156,8 +156,7 @@ std::unique_ptr<HttpStream> HttpStreamPool::Group::CreateTextBasedStream(
  void HttpStreamPool::Group::ReleaseStreamSocket(
      std::unique_ptr<StreamSocket> socket,
      int64_t generation) {
@@ -134,7 +88,7 @@
    pool_->DecrementTotalHandedOutStreamCount();
  
    bool reusable = false;
-@@ -176,7 +175,7 @@
+@@ -176,7 +175,7 @@ void HttpStreamPool::Group::ReleaseStreamSocket(
  
    TRACE_EVENT_INSTANT("net.stream", "Group::ReleaseStreamSocket", track_, flow_,
                        "reusable", reusable, "handed_out_stream_count",
@@ -143,7 +97,7 @@
  
    if (reusable) {
      AddIdleStreamSocket(std::move(socket));
-@@ -280,7 +279,7 @@
+@@ -280,7 +279,7 @@ size_t HttpStreamPool::Group::ConnectingStreamSocketCount() const {
  }
  
  size_t HttpStreamPool::Group::ActiveStreamSocketCount() const {
@@ -152,12 +106,10 @@
           ConnectingStreamSocketCount();
  }
  
-@@ -317,6 +316,24 @@
-     attempt_manager_->CancelTcpBasedAttempts(cancel_reason);
-   }
+@@ -319,6 +318,24 @@ void HttpStreamPool::Group::Refresh(std::string_view net_log_close_reason_utf8,
    CleanupIdleStreamSockets(CleanupMode::kForce, net_log_close_reason_utf8);
-+}
-+
+ }
+ 
 +void HttpStreamPool::Group::PrepareNetworkRetirement(
 +    const base::RepeatingClosure& drained) {
 +  ++generation_;
@@ -174,45 +126,60 @@
 +  if (alt_svc_quic_preconnect_attempt_manager_)
 +    alt_svc_quic_preconnect_attempt_manager_->CancelJobs(
 +        ERR_ABORTED, StreamSocketCloseReason::kAbort);
- }
- 
++}
++
  void HttpStreamPool::Group::CloseIdleStreams(
---- a/net/http/http_stream_pool_job_controller.h
-+++ b/net/http/http_stream_pool_job_controller.h
-@@ -9,6 +9,7 @@
- #include <optional>
+     std::string_view net_log_close_reason_utf8) {
+   CleanupIdleStreamSockets(CleanupMode::kForce, net_log_close_reason_utf8);
+--- a/net/http/http_stream_pool_group.h
++++ b/net/http/http_stream_pool_group.h
+@@ -6,11 +6,13 @@
+ #define NET_HTTP_HTTP_STREAM_POOL_GROUP_H_
+ 
+ #include <list>
++#include <map>
+ #include <memory>
+ #include <string_view>
  #include <vector>
  
+ #include "base/containers/unique_ptr_adapters.h"
 +#include "base/functional/callback_helpers.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/weak_ptr.h"
  #include "base/time/time.h"
-@@ -93,6 +94,11 @@
-   int RestartTunnelWithProxyAuth() override;
-   void SetPriority(RequestPriority priority) override;
+@@ -143,7 +145,7 @@ class HttpStreamPool::Group {
+   bool CloseOneIdleStreamSocket();
  
-+  bool MatchesNetworkRecord(
-+      const base::RepeatingCallback<bool(const HttpStreamKey&)>& matches) const;
-+  base::WeakPtr<JobController> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& drained);
+   // Returns the number of handed out streams.
+-  size_t HandedOutStreamSocketCount() const { return handed_out_stream_count_; }
++  size_t HandedOutStreamSocketCount() const { return handed_out_sockets_.size(); }
+ 
+   // Returns the number of idle streams.
+   size_t IdleStreamSocketCount() const { return idle_stream_sockets_.size(); }
+@@ -172,6 +174,10 @@ class HttpStreamPool::Group {
+   void Refresh(std::string_view net_log_close_reason_utf8,
+                StreamSocketCloseReason cancel_reason);
+ 
++  size_t NativeRetirementCount() const { return handed_out_sockets_.size(); }
++  base::WeakPtr<Group> GetWeakPtr() { return weak_ptr_factory_.GetWeakPtr(); }
++  void PrepareNetworkRetirement(const base::RepeatingClosure& drained);
 +  void RevokeNetworkState();
-   base::DictValue GetInfoAsValue() const;
+   void CloseIdleStreams(std::string_view net_log_close_reason_utf8);
  
-  private:
-@@ -199,6 +205,10 @@
-   // error.
-   void MaybeMarkAlternativeServiceBroken();
+   // Cancels all on-going jobs.
+@@ -239,7 +245,8 @@ class HttpStreamPool::Group {
+   const perfetto::NamedTrack track_;
+   const perfetto::Flow flow_;
  
-+  // Last to drain, after jobs/pending streams and weak native callbacks die.
-+  std::vector<base::ScopedClosureRunner> network_retirement_;
-+  bool network_retired_ = false;
-+  bool network_retirement_started_ = false;
-   const raw_ptr<HttpStreamPool> pool_;
-   RequestPriority priority_;
-   const std::vector<SSLConfig::CertAndStatus> allowed_bad_certs_;
+-  size_t handed_out_stream_count_ = 0;
++  std::map<raw_ptr<StreamSocket>,
++           std::vector<base::ScopedClosureRunner>> handed_out_sockets_;
+   int64_t generation_ = 0;
+   std::list<IdleStreamSocket> idle_stream_sockets_;
+ 
 --- a/net/http/http_stream_pool_job_controller.cc
 +++ b/net/http/http_stream_pool_job_controller.cc
-@@ -203,6 +203,46 @@
+@@ -203,6 +203,46 @@ HttpStreamPool::JobController::~JobController() {
    TRACE_EVENT("net.stream", "JobController::~JobController", flow_);
  }
  
@@ -259,7 +226,7 @@
  void HttpStreamPool::JobController::HandleStreamRequest(
      HttpStreamRequest* stream_request,
      HttpStreamRequest::Delegate* delegate) {
-@@ -372,6 +412,7 @@
+@@ -372,6 +412,7 @@ void HttpStreamPool::JobController::OnStreamReady(
      std::optional<SessionSource> session_source) {
    TRACE_EVENT("net.stream", "JobController::OnStreamReady", flow_);
  
@@ -267,7 +234,7 @@
    SetJobResult(job, OK);
  
    // If there's already a `pending_stream_` or the callback has already been
-@@ -402,6 +443,7 @@
+@@ -402,6 +443,7 @@ void HttpStreamPool::JobController::OnStreamFailed(
    TRACE_EVENT("net.stream", "JobController::OnStreamFailed", flow_, "result",
                status);
  
@@ -275,7 +242,7 @@
    stream_request_->AddConnectionAttempts(job->connection_attempts());
    SetJobResult(job, status);
    if (AllJobsFinished()) {
-@@ -420,6 +462,7 @@
+@@ -420,6 +462,7 @@ void HttpStreamPool::JobController::OnCertificateError(
      Job* job,
      int status,
      const SSLInfo& ssl_info) {
@@ -283,7 +250,7 @@
    TRACE_EVENT("net.stream", "JobController::OnCertificateError", flow_,
                "result", status);
  
-@@ -437,6 +480,7 @@
+@@ -437,6 +480,7 @@ void HttpStreamPool::JobController::OnCertificateError(
  void HttpStreamPool::JobController::OnNeedsClientAuth(
      Job* job,
      SSLCertRequestInfo* cert_info) {
@@ -291,7 +258,7 @@
    TRACE_EVENT("net.stream", "JobController::OnNeedsClientAuth", flow_);
  
    stream_request_->AddConnectionAttempts(job->connection_attempts());
-@@ -451,6 +495,7 @@
+@@ -451,6 +495,7 @@ void HttpStreamPool::JobController::OnNeedsClientAuth(
  }
  
  void HttpStreamPool::JobController::OnPreconnectComplete(Job* job, int status) {
@@ -299,7 +266,7 @@
    TRACE_EVENT("net.stream", "JobController::OnPreconnectComplete", flow_,
                "result", status);
    TaskRunner(priority_)->PostTask(
-@@ -745,6 +790,7 @@
+@@ -745,6 +790,7 @@ bool HttpStreamPool::JobController::AllJobsFinished() {
  }
  
  void HttpStreamPool::JobController::MaybeMarkAlternativeServiceBroken() {
@@ -307,37 +274,42 @@
    // If alternative job succeeds or not completed, no brokenness to report.
    if (!alternative_job_result_.has_value() || *alternative_job_result_ == OK) {
      return;
---- a/net/spdy/spdy_session.h
-+++ b/net/spdy/spdy_session.h
-@@ -18,6 +18,7 @@
+--- a/net/http/http_stream_pool_job_controller.h
++++ b/net/http/http_stream_pool_job_controller.h
+@@ -9,6 +9,7 @@
+ #include <optional>
  #include <vector>
  
- #include "base/containers/circular_deque.h"
 +#include "base/functional/callback_helpers.h"
  #include "base/memory/raw_ptr.h"
- #include "base/memory/ref_counted.h"
- #include "base/memory/scoped_refptr.h"
-@@ -538,6 +539,8 @@
-   // called on error.
-   // `description` indicates the reason for the error.
-   // `force_send_go_away` forces sending GOAWAY.
-+  void PrepareNetworkRetirement(const base::RepeatingClosure& drained);
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+@@ -93,6 +94,11 @@ class HttpStreamPool::JobController : public HttpStreamPool::Job::Delegate,
+   int RestartTunnelWithProxyAuth() override;
+   void SetPriority(RequestPriority priority) override;
+ 
++  bool MatchesNetworkRecord(
++      const base::RepeatingCallback<bool(const HttpStreamKey&)>& matches) const;
++  base::WeakPtr<JobController> PrepareNetworkRetirement(
++      const base::RepeatingClosure& drained);
 +  void RevokeNetworkState();
-   void CloseSessionOnError(Error err,
-                            const std::string& description,
-                            bool force_send_go_away = false);
-@@ -1060,6 +1063,8 @@
-   bool in_io_loop_ = false;
+   base::DictValue GetInfoAsValue() const;
  
-   // The key used to identify this session.
-+  // Destroy after the native socket handle/streams, not after scheduling close.
+  private:
+@@ -199,6 +205,10 @@ class HttpStreamPool::JobController : public HttpStreamPool::Job::Delegate,
+   // error.
+   void MaybeMarkAlternativeServiceBroken();
+ 
++  // Last to drain, after jobs/pending streams and weak native callbacks die.
 +  std::vector<base::ScopedClosureRunner> network_retirement_;
-   SpdySessionKey spdy_session_key_;
- 
-   // Set set of SpdySessionKeys for which this session has serviced
++  bool network_retired_ = false;
++  bool network_retirement_started_ = false;
+   const raw_ptr<HttpStreamPool> pool_;
+   RequestPriority priority_;
+   const std::vector<SSLConfig::CertAndStatus> allowed_bad_certs_;
 --- a/net/spdy/spdy_session.cc
 +++ b/net/spdy/spdy_session.cc
-@@ -1347,6 +1347,28 @@
+@@ -1411,6 +1411,28 @@ void SpdySession::SendStreamWindowUpdate(spdy::SpdyStreamId stream_id,
    SendWindowUpdateFrame(stream_id, delta_window_size, it->second->priority());
  }
  
@@ -366,30 +338,46 @@
  void SpdySession::CloseSessionOnError(Error err,
                                        const std::string& description,
                                        bool force_send_go_away) {
---- a/net/spdy/spdy_session_pool.h
-+++ b/net/spdy/spdy_session_pool.h
-@@ -319,6 +319,9 @@
-   // Let any new ones created while this method is running continue to
-   // live.
-   void CloseCurrentSessions(Error error);
-+  void RetireMatchingSessions(
-+      const base::RepeatingCallback<bool(const SpdySessionKey&)>& matches,
-+      base::OnceClosure done);
+--- a/net/spdy/spdy_session.h
++++ b/net/spdy/spdy_session.h
+@@ -20,6 +20,7 @@
+ #include "base/containers/circular_deque.h"
+ #include "base/containers/linked_list.h"
+ #include "base/feature.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -581,6 +582,8 @@ class NET_EXPORT SpdySession
+   // called on error.
+   // `description` indicates the reason for the error.
+   // `force_send_go_away` forces sending GOAWAY.
++  void PrepareNetworkRetirement(const base::RepeatingClosure& drained);
++  void RevokeNetworkState();
+   void CloseSessionOnError(Error err,
+                            const std::string& description,
+                            bool force_send_go_away = false);
+@@ -1125,6 +1128,8 @@ class NET_EXPORT SpdySession
+   bool in_io_loop_ = false;
  
-   // Close only the currently existing SpdySessions that are idle.
-   // Let any new ones created while this method is running continue to
+   // The key used to identify this session.
++  // Destroy after the native socket handle/streams, not after scheduling close.
++  std::vector<base::ScopedClosureRunner> network_retirement_;
+   SpdySessionKey spdy_session_key_;
+ 
+   // Set set of SpdySessionKeys for which this session has serviced
 --- a/net/spdy/spdy_session_pool.cc
 +++ b/net/spdy/spdy_session_pool.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "net/spdy/spdy_session_pool.h"
-+
-+#include "base/barrier_closure.h"
  
++#include "base/barrier_closure.h"
++
  #include <algorithm>
  #include <set>
-@@ -407,6 +409,28 @@
+ #include <utility>
+@@ -487,6 +489,28 @@ void SpdySessionPool::RemoveUnavailableSession(
  // handlers, it doesn't suffice to simply increment the iterator
  // before closing.
  
@@ -418,3 +406,15 @@
  void SpdySessionPool::CloseCurrentSessions(Error error) {
    CloseCurrentSessionsHelper(error, "Closing current sessions.",
                               false /* idle_only */);
+--- a/net/spdy/spdy_session_pool.h
++++ b/net/spdy/spdy_session_pool.h
+@@ -320,6 +320,9 @@ class NET_EXPORT SpdySessionPool
+   // Let any new ones created while this method is running continue to
+   // live.
+   void CloseCurrentSessions(Error error);
++  void RetireMatchingSessions(
++      const base::RepeatingCallback<bool(const SpdySessionKey&)>& matches,
++      base::OnceClosure done);
+ 
+   // Close only the currently existing SpdySessions that are idle.
+   // Let any new ones created while this method is running continue to

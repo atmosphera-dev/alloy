@@ -7,7 +7,7 @@
 #include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
-#include "brave/components/brave_shields/content/browser/ad_block_engine_wrapper.h"
+#include "brave/components/brave_shields/core/browser/ad_block_engine_wrapper.h"
 #include "brave/components/brave_shields/core/browser/ad_block_custom_resource_provider.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
 #include "brave/components/brave_shields/core/common/features.h"
@@ -45,7 +45,7 @@ std::unique_ptr<rust::Box<adblock::FilterSet>> Filters(const std::string& text) 
 }
 bool Blocked(Wrapper& wrapper,const char* host) {
   return wrapper.ShouldStartRequest(GURL(std::string("https://")+host+"/image.png"),
-      blink::mojom::ResourceType::kImage,url::Origin::Create(GURL("https://page.invalid")),
+      brave_shields::AdBlockRequestType::kImage,url::Origin::Create(GURL("https://page.invalid")),
       "GET",true,false,false,false).matched;
 }
 class AdBlockGenerationTest:public ChromeRenderViewHostTestHarness {};

@@ -1,25 +1,27 @@
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1163,6 +1163,7 @@
+@@ -1201,6 +1201,7 @@ source_set("libcef_static") {
+   deps += [ "//brave/alloy/site_records:capabilities" ]
    sources += [ "libcef/browser/alloy/profile_store.cc" ]
    deps += [
 +    "//brave/browser/brave_shields",
      "//brave/alloy/site_records:pref_files",
      "//brave/alloy/site_records:site_profile_configuration",
      "//brave/alloy/site_records:profile_filter_preferences",
-     "//brave/alloy/site_records:profiles",
 --- a/libcef/browser/request_context_impl.cc
 +++ b/libcef/browser/request_context_impl.cc
-@@ -8,4 +8,8 @@
+@@ -6,6 +6,10 @@
+ #include "base/alloy/storage_policy.h"
+ 
  #include "cef/include/alloy/alloy_request_context.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
 +#include "brave/browser/brave_shields/profile_adblock_service_factory.h"
-+#include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
-+#include "brave/components/brave_shields/content/browser/ad_block_service.h"
++#include "brave/components/brave_shields/core/browser/ad_block_custom_filters_provider.h"
++#include "brave/components/brave_shields/core/browser/ad_block_service.h"
  #include "cef/libcef/browser/alloy/profile_settings.h"
  #include "base/atomic_sequence_num.h"
  #include "base/logging.h"
-@@ -351,5 +355,48 @@
+@@ -268,6 +272,49 @@ bool AlloyCreateEncryptedRequestContext(CefRefPtr<AlloyProfile> profile,
    return true;
  }
  
@@ -68,3 +70,4 @@
 +
  CefRequestContextImpl::~CefRequestContextImpl() {
    CEF_REQUIRE_UIT();
+ 

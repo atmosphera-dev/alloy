@@ -1,6 +1,6 @@
 --- a/chrome/browser/profiles/BUILD.gn
 +++ b/chrome/browser/profiles/BUILD.gn
-@@ -61,6 +61,7 @@ source_set("misc") {
+@@ -65,6 +65,7 @@ source_set("misc") {
    public_deps = [ ":profiles" ]
  
    deps = [
@@ -39,9 +39,9 @@
  #include "chrome/browser/client_hints/client_hints_factory.h"
 +#include "chrome/browser/content_settings/cookie_settings_factory.h"
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
- #include "chrome/browser/dom_distiller/profile_utils.h"
  #include "chrome/browser/download/chrome_download_manager_delegate.h"
-@@ -44,11 +43,18 @@
+ #include "chrome/browser/download/download_core_service.h"
+@@ -43,11 +42,18 @@
  #include "chrome/browser/notifications/platform_notification_service_impl.h"
  #include "chrome/browser/origin_trials/origin_trials_factory.h"
  #include "chrome/browser/permissions/permission_manager_factory.h"
@@ -59,8 +59,8 @@
 +#include "chrome/browser/profiles/profile_impl.h"
  #include "chrome/browser/profiles/profile_key.h"
  #include "chrome/browser/profiles/profile_metrics.h"
- #include "chrome/browser/reduce_accept_language/reduce_accept_language_factory.h"
-@@ -67,6 +73,7 @@
+ #include "chrome/browser/reader_mode/profile_utils.h"
+@@ -66,6 +72,7 @@
  #include "chrome/common/chrome_constants.h"
  #include "chrome/common/chrome_paths.h"
  #include "chrome/common/chrome_switches.h"
@@ -68,7 +68,7 @@
  #include "components/background_sync/background_sync_controller_impl.h"
  #include "components/content_settings/core/browser/host_content_settings_map.h"
  #include "components/guest_view/buildflags/buildflags.h"
-@@ -77,9 +84,13 @@
+@@ -76,9 +83,13 @@
  #include "components/keyed_service/core/simple_keyed_service_factory.h"
  #include "components/permissions/permission_manager.h"
  #include "components/policy/core/common/policy_pref_names.h"
@@ -82,8 +82,8 @@
  #include "components/sync_preferences/pref_service_syncable.h"
  #include "components/user_prefs/user_prefs.h"
  #include "components/zoom/zoom_event_manager.h"
-@@ -172,8 +183,12 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
-     : Profile(&otr_profile_id),
+@@ -169,8 +180,12 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
+     : Profile(real_profile->GetPath(), &otr_profile_id),
        profile_(real_profile),
        start_time_(base::Time::Now()),
 -      key_(std::make_unique<ProfileKey>(profile_->GetPath(),
@@ -97,7 +97,7 @@
    // It's OK to delete a System Profile, even if it still has an active OTR
    // Profile.
    if (!real_profile->IsSystemProfile()) {
-@@ -184,12 +199,22 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
+@@ -181,12 +196,22 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
    if (auto network_state = otr_profile_id.GetAlloyStatelessNetworkState()) {
      alloy::site_records::RequestContextPolicy::AttachStateless(
          *this, *network_state);
@@ -126,7 +126,7 @@
    } else if (otr_profile_id.IsDevTools()) {
      prefs_ =
          CreateAutomationPrefService(PrefServiceSyncableFromProfile(profile_),
-@@ -237,9 +262,15 @@ void OffTheRecordProfileImpl::Init() {
+@@ -234,9 +259,15 @@ void OffTheRecordProfileImpl::Init() {
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
    // Make the chrome//extension-icon/ resource available.
    content::URLDataSource::Add(
@@ -144,7 +144,7 @@
  
    // ProcessManagerFactory does not override
    // ServiceIsCreatedWithBrowserContext(), and previously IncognitoProcessManager
-@@ -312,10 +343,15 @@ OffTheRecordProfileImpl::~OffTheRecordProfileImpl() {
+@@ -308,10 +339,15 @@ OffTheRecordProfileImpl::~OffTheRecordProfileImpl() {
        SimpleDependencyManager::GetInstance(), key_.get());
  
    SimpleKeyMap::GetInstance()->Dissociate(this);
@@ -162,7 +162,7 @@
  #endif
  
    // This must be called before ProfileIOData::ShutdownOnUIThread but after
-@@ -401,6 +437,9 @@ Profile* OffTheRecordProfileImpl::GetOffTheRecordProfile(
+@@ -393,6 +429,9 @@ Profile* OffTheRecordProfileImpl::GetOffTheRecordProfile(
  }
  
  std::vector<Profile*> OffTheRecordProfileImpl::GetAllOffTheRecordProfiles() {
@@ -172,7 +172,7 @@
    return profile_->GetAllOffTheRecordProfiles();
  }
  
-@@ -433,10 +472,24 @@ const Profile* OffTheRecordProfileImpl::GetOriginalProfile() const {
+@@ -425,10 +464,24 @@ const Profile* OffTheRecordProfileImpl::GetOriginalProfile() const {
  
  ExtensionSpecialStoragePolicy*
  OffTheRecordProfileImpl::GetExtensionSpecialStoragePolicy() {
@@ -197,7 +197,7 @@
    return profile_->IsChild();
  }
  
-@@ -455,25 +508,37 @@ DownloadManagerDelegate* OffTheRecordProfileImpl::GetDownloadManagerDelegate() {
+@@ -447,25 +500,37 @@ DownloadManagerDelegate* OffTheRecordProfileImpl::GetDownloadManagerDelegate() {
  
  policy::SchemaRegistryService*
  OffTheRecordProfileImpl::GetPolicySchemaRegistryService() {
@@ -236,7 +236,7 @@
    return GetOriginalProfile()->GetCloudPolicyManager();
  }
  
-@@ -586,16 +651,25 @@ ProfileKey* OffTheRecordProfileImpl::GetProfileKey() const {
+@@ -573,16 +638,25 @@ ProfileKey* OffTheRecordProfileImpl::GetProfileKey() const {
  
  policy::ProfilePolicyConnector*
  OffTheRecordProfileImpl::GetProfilePolicyConnector() {
@@ -262,7 +262,7 @@
    if (directory.empty()) {
      return profile_->last_selected_directory();
    }
-@@ -604,7 +678,9 @@ base::FilePath OffTheRecordProfileImpl::last_selected_directory() {
+@@ -591,7 +665,9 @@ base::FilePath OffTheRecordProfileImpl::last_selected_directory() {
  
  void OffTheRecordProfileImpl::set_last_selected_directory(
      const base::FilePath& path) {
@@ -273,7 +273,7 @@
  }
  
  bool OffTheRecordProfileImpl::WasCreatedByVersionOrLater(
-@@ -630,6 +706,9 @@ bool OffTheRecordProfileImpl::IsNewProfile() const {
+@@ -617,6 +693,9 @@ bool OffTheRecordProfileImpl::IsNewProfile() const {
  }
  
  GURL OffTheRecordProfileImpl::GetHomePage() {
@@ -301,7 +301,7 @@
  
  namespace sync_preferences {
  class PrefServiceSyncable;
-@@ -145,7 +147,14 @@ class OffTheRecordProfileImpl : public Profile {
+@@ -142,7 +144,14 @@ class OffTheRecordProfileImpl : public Profile {
    // Prevent |profile_| from being destroyed first.
    std::unique_ptr<ScopedProfileKeepAlive> profile_keep_alive_;
  
@@ -318,7 +318,7 @@
    base::CallbackListSubscription parent_default_zoom_level_subscription_;
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
-@@ -1790,6 +1790,10 @@ bool ProfileImpl::IsSignedIn() {
+@@ -1737,6 +1737,10 @@ bool ProfileImpl::IsSignedIn() {
  }
  
  GURL ProfileImpl::GetHomePage() {
@@ -329,7 +329,7 @@
    // --homepage overrides any preferences.
    const base::CommandLine& command_line =
        *base::CommandLine::ForCurrentProcess();
-@@ -1808,10 +1812,10 @@ GURL ProfileImpl::GetHomePage() {
+@@ -1755,10 +1759,10 @@ GURL ProfileImpl::GetHomePage() {
        return home_page;
    }
  
@@ -345,7 +345,7 @@
    return home_page;
 --- a/chrome/browser/profiles/profile_impl.h
 +++ b/chrome/browser/profiles/profile_impl.h
-@@ -154,6 +154,9 @@ class ProfileImpl : public Profile {
+@@ -151,6 +151,9 @@ class ProfileImpl : public Profile {
    base::FilePath last_selected_directory() override;
    void set_last_selected_directory(const base::FilePath& path) override;
    GURL GetHomePage() override;

@@ -1,6 +1,18 @@
+--- a/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.cc
+@@ -396,7 +396,8 @@ void WebDevToolsAgentImpl::AttachSession(DevToolsSession* session,
+   // during remote->local transition we cannot access mainFrameImpl() yet, so
+   // we have to store the frame which will become the main frame later.
+   session->CreateAndAppend<InspectorEmulationAgent>(web_local_frame_impl_.Get(),
+-                                                    *virtual_time_controller);
++                                                    *virtual_time_controller,
++                                                    session->client_is_trusted());
+ 
+   session->CreateAndAppend<InspectorPerformanceTimelineAgent>(inspected_frames);
+ 
 --- a/third_party/blink/renderer/core/inspector/DEPS
 +++ b/third_party/blink/renderer/core/inspector/DEPS
-@@ -4,6 +4,7 @@
+@@ -4,6 +4,7 @@ include_rules = [
      "+base/profiler/module_cache.h",
      "+base/sampling_heap_profiler/poisson_allocation_sampler.h",
      "+base/sampling_heap_profiler/sampling_heap_profiler.h",
@@ -10,43 +22,71 @@
      "+base/process/process_handle.h",
 --- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
 +++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
-@@ -7,6 +7,7 @@
- #include <cmath>
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/core/inspector/inspector_emulation_agent.h"
  
  #include "base/feature_list.h"
 +#include "base/process/alloy_guest_runtime.h"
  #include "third_party/blink/public/common/buildflags.h"
  #include "third_party/blink/public/common/features.h"
- #include "third_party/blink/public/common/input/web_touch_event.h"
-@@ -1051,9 +1052,15 @@
+ #include "third_party/blink/public/common/loader/network_utils.h"
+@@ -99,8 +100,10 @@ perfetto::NamedTrack GetTracingTrack(InspectorEmulationAgent* ptr) {
+ 
+ InspectorEmulationAgent::InspectorEmulationAgent(
+     WebLocalFrameImpl* web_local_frame_impl,
+-    VirtualTimeController& virtual_time_controller)
+-    : web_local_frame_(web_local_frame_impl),
++    VirtualTimeController& virtual_time_controller,
++    bool client_is_trusted)
++    : client_is_trusted_(client_is_trusted),
++      web_local_frame_(web_local_frame_impl),
+       virtual_time_controller_(virtual_time_controller),
+       default_background_color_override_rgba_(&agent_state_,
+                                               /*default_value=*/{}),
+@@ -948,8 +951,18 @@ protocol::Response InspectorEmulationAgent::setUserAgentOverride(
    return protocol::Response::Success();
  }
  
 +bool InspectorEmulationAgent::MayOverrideProcess() const {
 +  // Time zone and locale belong to the whole renderer. All pages of a guest's
 +  // renderers belong to the app that sends the command.
-+  return IsTrustedClient() || alloy_guest_is_runtime();
++  return client_is_trusted_ || alloy_guest_is_runtime();
 +}
 +
  protocol::Response InspectorEmulationAgent::setLocaleOverride(
      std::optional<String> maybe_locale) {
--  if (!IsTrustedClient()) {
 +  if (!MayOverrideProcess()) {
-     return protocol::Response::ServerError(
-         "Locale override is only available to trusted clients");
-   }
-@@ -1068,7 +1075,7 @@
++    return protocol::Response::ServerError(
++        "Locale override is only available to trusted clients");
++  }
+   String locale = maybe_locale.value_or(String());
+   String error = LocaleController::instance().SetLocaleOverride(
+       locale, locale_override_.Get().empty());
+@@ -961,6 +974,10 @@ protocol::Response InspectorEmulationAgent::setLocaleOverride(
  
  protocol::Response InspectorEmulationAgent::setTimezoneOverride(
      const String& timezone_id) {
--  if (!IsTrustedClient()) {
 +  if (!MayOverrideProcess()) {
-     return protocol::Response::ServerError(
-         "Timezone override is only available to trusted clients");
-   }
++    return protocol::Response::ServerError(
++        "Timezone override is only available to trusted clients");
++  }
+   if (timezone_id.empty()) {
+     timezone_override_.reset();
+   } else {
 --- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.h
 +++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.h
-@@ -146,6 +146,7 @@
+@@ -38,7 +38,9 @@ class RGBA;
+ class CORE_EXPORT InspectorEmulationAgent final
+     : public InspectorBaseAgent<protocol::Emulation::Metainfo> {
+  public:
+-  InspectorEmulationAgent(WebLocalFrameImpl*, VirtualTimeController&);
++  InspectorEmulationAgent(WebLocalFrameImpl*,
++                          VirtualTimeController&,
++                          bool client_is_trusted = false);
+   InspectorEmulationAgent(const InspectorEmulationAgent&) = delete;
+   InspectorEmulationAgent& operator=(const InspectorEmulationAgent&) = delete;
+   ~InspectorEmulationAgent() override;
+@@ -144,10 +146,12 @@ class CORE_EXPORT InspectorEmulationAgent final
   private:
    WebViewImpl* GetWebViewImpl();
    protocol::Response AssertPage();
@@ -54,3 +94,21 @@
    void VirtualTimeBudgetExpired();
    void InnerEnable();
    void SetSystemThemeState();
+ 
++  const bool client_is_trusted_;
+   Member<WebLocalFrameImpl> web_local_frame_;
+   const raw_ref<VirtualTimeController, UnprotectedInRelease | DanglingUntriaged>
+       virtual_time_controller_;
+--- a/third_party/blink/renderer/core/inspector/worker_inspector_controller.cc
++++ b/third_party/blink/renderer/core/inspector/worker_inspector_controller.cc
+@@ -138,8 +138,8 @@ void WorkerInspectorController::AttachSession(DevToolsSession* session,
+     auto* virtual_time_controller =
+         thread_->GetScheduler()->GetVirtualTimeController();
+     DCHECK(virtual_time_controller);
+-    session->CreateAndAppend<InspectorEmulationAgent>(nullptr,
+-                                                      *virtual_time_controller);
++    session->CreateAndAppend<InspectorEmulationAgent>(
++        nullptr, *virtual_time_controller, session->client_is_trusted());
+     session->CreateAndAppend<InspectorMediaAgent>(inspected_frames_.Get(),
+                                                   worker_global_scope);
+     CoreInitializer::GetInstance().InitWorkerInspectorAgentSession(

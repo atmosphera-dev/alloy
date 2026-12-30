@@ -1,6 +1,6 @@
 --- a/chrome/test/base/BUILD.gn
 +++ b/chrome/test/base/BUILD.gn
-@@ -333,6 +333,7 @@ source_set("testing_profile_impl") {
+@@ -363,6 +363,7 @@ source_set("testing_profile_impl") {
    ]
    public_deps = [ ":testing_profile" ]
    deps = [
@@ -8,7 +8,7 @@
      ":testing_browser_process",
      "//chrome/browser:browser_features",
      "//chrome/browser:chrome_content_browser_client",
-@@ -345,6 +346,7 @@ source_set("testing_profile_impl") {
+@@ -375,6 +376,7 @@ source_set("testing_profile_impl") {
      "//chrome/browser/enterprise/isolated_mode",
      "//chrome/browser/history",
      "//chrome/browser/origin_trials",
@@ -16,7 +16,7 @@
      "//chrome/browser/policy",
      "//chrome/browser/prefs",
      "//chrome/browser/prefs:util",
-@@ -363,6 +365,7 @@ source_set("testing_profile_impl") {
+@@ -393,6 +395,7 @@ source_set("testing_profile_impl") {
      "//components/device_reauth",
      "//components/guest_view/buildflags",
      "//components/history/core/test",
@@ -50,7 +50,7 @@
  #include "components/policy/core/common/cloud/cloud_external_data_manager.h"
  #include "components/policy/core/common/cloud/mock_user_cloud_policy_store.h"
  #include "components/policy/core/common/cloud/profile_cloud_policy_manager.h"
-@@ -349,6 +352,11 @@ TestingProfile::TestingProfile(
+@@ -352,6 +355,11 @@ TestingProfile::TestingProfile(
  }
  
  void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
@@ -62,7 +62,7 @@
    if (!g_browser_process) {
      // This is intentionally not a CHECK because that would exonerate any
      // EXPECT_CHECK_DEATH()s for the wrong reason by printing "Check failed" to
-@@ -401,20 +409,23 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
+@@ -404,14 +412,16 @@ void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
  
    if (prefs_.get()) {
      user_prefs::UserPrefs::Set(this, prefs_.get());
@@ -81,15 +81,7 @@
  
    key_->SetPrefs(prefs_.get());
    SimpleKeyMap::GetInstance()->Associate(this, key_.get());
- 
--  if (!base::PathExists(profile_path_))
-+  if (!base::PathExists(profile_path_)) {
-     base::CreateDirectory(profile_path_);
-+  }
- 
- #if BUILDFLAG(IS_CHROMEOS)
-   // Initialize |account_manager::AccountManager|.
-@@ -570,8 +581,12 @@ void TestingProfile::FinishInit(CreateMode create_mode) {
+@@ -574,8 +584,12 @@ void TestingProfile::FinishInit(CreateMode create_mode) {
  }
  
  TestingProfile::~TestingProfile() {
@@ -103,7 +95,7 @@
  
    // If this profile owns OffTheRecord profiles, tear them down first.
    otr_profiles_.clear();
-@@ -778,14 +793,22 @@ TestingProfile::GetExtensionSpecialStoragePolicy() {
+@@ -778,14 +792,22 @@ TestingProfile::GetExtensionSpecialStoragePolicy() {
  void TestingProfile::CreateTestingPrefService() {
    DCHECK(!prefs_.get());
  
@@ -130,7 +122,7 @@
        /*extension_prefs=*/base::MakeRefCounted<TestingPrefStore>(),
        /*user_prefs=*/base::MakeRefCounted<TestingPrefStore>(),
        /*recommended_prefs=*/base::MakeRefCounted<TestingPrefStore>(),
-@@ -1017,8 +1040,16 @@ content::SSLHostStateDelegate* TestingProfile::GetSSLHostStateDelegate() {
+@@ -1014,8 +1036,16 @@ content::SSLHostStateDelegate* TestingProfile::GetSSLHostStateDelegate() {
  
  content::PermissionControllerDelegate*
  TestingProfile::GetPermissionControllerDelegate() {

@@ -153,7 +153,9 @@ arrive faster than the stream's frame rate, so pace them at that rate.
   again.
 - `stream->SetMuted(bool)`: a hardware mute or privacy shutter. The page's
   `onmute` and `onunmute` fire at once, without a restart. Media submitted
-  while muted is dropped and counted. Chromium's no-frame heuristics don't
+  while muted is dropped and counted. No byte of a picture written while muted
+  leaves the app. A frame that the app holds when the mute comes is wiped and
+  dropped, also when the mute ends before its `Submit`. Chromium's no-frame heuristics don't
   override the app's mute.
 - `OnRefreshRequested(stream_id)`: display only; the page needs a frame of
   a static source, so submit the current picture.

@@ -6,8 +6,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <memory>
 #include <vector>
 
+#include "base/check.h"
+#include "base/check_op.h"
+#include "base/compiler_specific.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
@@ -147,6 +151,100 @@ TEST(VideoFramePoolTest, DropsAndCountsMutedSubmissionsWithoutHoldingCredit) {
 
   pool->Retire();
   EXPECT_FALSE(pool->SetMuted(true));
+}
+
+// What a receiver sees in a slot that it was given once and kept mapped.
+class KeptMapping {
+ public:
+  explicit KeptMapping(base::ScopedFD fd) {
+    void* bytes = mmap(nullptr, kBytes, PROT_READ, MAP_SHARED, fd.get(), 0);
+    CHECK_NE(MAP_FAILED, bytes);
+    bytes_ = static_cast<const uint8_t*>(bytes);
+  }
+  ~KeptMapping() { munmap(const_cast<uint8_t*>(bytes_), kBytes); }
+  std::vector<uint8_t> Now() const {
+    // SAFETY: the constructor mapped kBytes.
+    const auto bytes = UNSAFE_BUFFERS(base::span(bytes_, kBytes));
+    return std::vector<uint8_t>(bytes.begin(), bytes.end());
+  }
+  static constexpr size_t kBytes = 32;
+
+ private:
+  const uint8_t* bytes_;
+};
+
+class MutedFramePoolTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    pool_ = VideoFramePool::Create(kOwner, 2, kFormats);
+    ASSERT_TRUE(pool_);
+    const auto first = Acquire();
+    ASSERT_TRUE(Write(first, 0x11));
+    ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted, pool_->Submit(first));
+    kept_ = std::make_unique<KeptMapping>(pool_->DuplicateHandle(first));
+    ASSERT_TRUE(pool_->Release(first));
+    ASSERT_EQ(Picture(0x11), kept_->Now());
+  }
+  // The next frame uses the slot that the receiver still sees.
+  VideoFrameCredit Acquire() {
+    const auto slot = pool_->Acquire(kArgb);
+    CHECK(slot);
+    EXPECT_EQ(0u, slot->credit.slot);
+    return slot->credit;
+  }
+  static std::vector<uint8_t> Picture(uint8_t value) {
+    return std::vector<uint8_t>(KeptMapping::kBytes, value);
+  }
+  bool Write(VideoFrameCredit credit, uint8_t value) {
+    return pool_->WritePlane(credit, 0, Picture(value), 16, 16, 2);
+  }
+  void ExpectDropped(VideoFrameCredit credit) {
+    const auto dropped = pool_->dropped();
+    EXPECT_EQ(VideoFramePool::SubmitResult::kAccepted, pool_->Submit(credit));
+    EXPECT_EQ(dropped + 1, pool_->dropped());
+    EXPECT_TRUE(pool_->Read(credit).empty());
+    EXPECT_FALSE(pool_->DuplicateHandle(credit).is_valid());
+  }
+  std::unique_ptr<VideoFramePool> pool_;
+  std::unique_ptr<KeptMapping> kept_;
+};
+
+TEST_F(MutedFramePoolTest, NoByteWrittenWhileMutedReachesAKeptMapping) {
+  ASSERT_TRUE(pool_->SetMuted(true));
+  const auto muted = Acquire();
+  EXPECT_FALSE(pool_->WritePlane(muted, 0, Picture(0x22), 16, 15, 2));
+  EXPECT_TRUE(Write(muted, 0x22));
+  EXPECT_EQ(Picture(0x11), kept_->Now());
+  ExpectDropped(muted);
+  EXPECT_EQ(Picture(0x11), kept_->Now());
+}
+
+TEST_F(MutedFramePoolTest, AMuteWipesAndDropsTheFrameThatWasBegunBefore) {
+  const auto begun = Acquire();
+  ASSERT_TRUE(Write(begun, 0x22));
+  ASSERT_EQ(Picture(0x22), kept_->Now());
+  ASSERT_TRUE(pool_->SetMuted(true));
+  EXPECT_EQ(Picture(0), kept_->Now());
+  ASSERT_TRUE(pool_->SetMuted(false));
+  EXPECT_TRUE(Write(begun, 0x33));
+  EXPECT_EQ(Picture(0), kept_->Now());
+  ExpectDropped(begun);
+}
+
+TEST_F(MutedFramePoolTest, AFrameWrittenDuringAMuteStaysDroppedAfterIt) {
+  ASSERT_TRUE(pool_->SetMuted(true));
+  const auto written = Acquire();
+  const auto untouched = pool_->Acquire(kArgb);
+  ASSERT_TRUE(untouched);
+  EXPECT_TRUE(Write(written, 0x22));
+  ASSERT_TRUE(pool_->SetMuted(false));
+  ExpectDropped(written);
+  EXPECT_EQ(Picture(0x11), kept_->Now());
+  // Nothing of this one was written before the mute ended.
+  EXPECT_TRUE(Write(untouched->credit, 0x33));
+  EXPECT_EQ(VideoFramePool::SubmitResult::kAccepted,
+            pool_->Submit(untouched->credit));
+  EXPECT_EQ(base::span(Picture(0x33)), pool_->Read(untouched->credit));
 }
 
 TEST(VideoFramePoolTest, DisplayFramesChangeSizeAndFormatPerFrame) {

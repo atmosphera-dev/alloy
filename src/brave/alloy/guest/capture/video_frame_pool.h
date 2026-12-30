@@ -79,12 +79,16 @@ class VideoFramePool {
                   size_t src_stride,
                   size_t row_bytes,
                   size_t rows);
+  // A receiver can keep its mapping of a slot, so the bytes themselves stay out
+  // of the slot while muted. A frame that a mute found or that was written during
+  // one is dropped, also when the mute ends before its submission.
   // A valid submission while muted is accepted and counted as dropped. It
   // releases its slot immediately and neither Read nor DuplicateHandle will
   // expose that lease to a consumer.
   SubmitResult Submit(VideoFrameCredit credit);
   // Returns true only for a live state change. The transport publishes that
-  // change on the same ordered path as frames.
+  // change on the same ordered path as frames. A mute wipes the frames that the
+  // app holds at that moment.
   bool SetMuted(bool muted);
   // Regular and guest transport read only submitted leases. A lease may be
   // retained across retirement, but consumer delivery must stop immediately.
@@ -104,6 +108,7 @@ class VideoFramePool {
                  bool any_format);
   const Slot* Find(VideoFrameCredit credit) const;
   Slot* Find(VideoFrameCredit credit);
+  void WithholdHeldFrames();
 
   const guest::Owner owner_;
   const std::vector<VideoFrameFormat> formats_;

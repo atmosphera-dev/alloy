@@ -10,7 +10,44 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_test_support.recording.verify_overlay import verify_gaps, verify_timeline
-from guest_test_support.recording import verify_overlay
+from guest_test_support.media import client as media_client
+from guest_test_support.recording import run, verify_overlay
+
+
+class PageMarkerTest(unittest.TestCase):
+    # Numbers of real pictures: unpainted, before and after the first effect.
+    BLANK, READY, STARTED = 16777215, 3655, 224839
+
+    def test_only_pictures_with_the_marker_count(self):
+        self.assertFalse(run.shows_marker(self.BLANK))
+        self.assertFalse(run.shows_marker(0))
+        self.assertTrue(run.shows_marker(self.READY))
+        self.assertTrue(run.shows_marker(self.STARTED))
+
+    def scenario(self, *arrivals):
+        """A driver whose consumer sends one more event each time it is asked."""
+        client = object.__new__(media_client.Client)
+        client.events = []
+        arrivals = iter(arrivals)
+        client.pump = lambda timeout: client.events.extend([event] if (event := next(arrivals, None)) else [])
+        return run.Scenario(client)
+
+    def picture(self, number):
+        return dict(event='recorded-picture', number=number)
+
+    def test_the_driver_waits_past_blank_pictures(self):
+        ready = dict(event='title', title='ready')
+        for arrivals in ([self.picture(self.BLANK), ready, self.picture(self.BLANK), self.picture(self.READY)],
+                         [self.picture(self.BLANK), self.picture(self.READY), ready]):
+            scenario = self.scenario(*arrivals, dict(event='later'))
+            scenario.wait_for_page()
+            self.assertEqual(scenario.client.events, arrivals)
+
+    def test_a_page_that_stays_blank_is_named(self):
+        scenario = self.scenario(dict(event='title', title='ready'), *[self.picture(self.BLANK)] * 5)
+        with patch.object(media_client.time, 'monotonic', side_effect=range(200)), \
+             self.assertRaisesRegex(AssertionError, 'the page stays blank'):
+            scenario.wait_for_page()
 
 
 class OverlayDecodeTest(unittest.TestCase):

@@ -17,6 +17,7 @@ import sys
 SCHEMA = 'alloy-t1000-overlay-v1'
 RATE = 48_000
 CHANNELS = 2
+MARKER = 0xd3
 MARKER_STRIDE = 6 * 8 * 4
 FRAMES_PER_SECOND = 60  # The consumer's pictures and the page's animation frames.
 MAX_OFFSET_US = 40_000
@@ -99,7 +100,7 @@ def marker(pixels):
     values = []
     for byte in range(6):
         values.append(sum((pixels[4 * (8 * byte + bit) + 2] > 127) << bit for bit in range(8)))
-    return (tuple(values[1:5]), values[5]) if values[0] == 0xd3 else None
+    return (tuple(values[1:5]), values[5]) if values[0] == MARKER else None
 
 
 def decode_media(recording):

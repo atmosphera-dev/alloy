@@ -8,12 +8,11 @@
 #include "base/test/bind.h"
 #include "base/test/scoped_feature_list.h"
 #include "base/test/test_future.h"
-#include "brave/components/brave_shields/content/browser/ad_block_engine.h"
+#include "brave/components/brave_shields/core/browser/ad_block_engine.h"
 #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
 #include "brave/components/brave_shields/core/common/features.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "testing/gtest/include/gtest/gtest.h"
-#include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 
 namespace alloy::site_records {
 namespace {
@@ -124,10 +123,10 @@ TEST_F(ProfileFilterStorageTest, NativeCacheColdReadUsesOwnEncryptedProfile) {
   brave_shields::AdBlockEngine native(false);
   ASSERT_TRUE(native.Load(true, *restored.second, *resources));
   EXPECT_TRUE(native.ShouldStartRequest(GURL(std::string("https://")+kPrivateHost+"/image.png"),
-      blink::mojom::ResourceType::kImage, url::Origin::Create(GURL("https://owner.invalid")),
+      brave_shields::AdBlockRequestType::kImage, url::Origin::Create(GURL("https://owner.invalid")),
       "GET", false, false, false).matched);
   EXPECT_FALSE(native.ShouldStartRequest(GURL("https://unrelated.invalid/image.png"),
-      blink::mojom::ResourceType::kImage, url::Origin::Create(GURL("https://owner.invalid")),
+      brave_shields::AdBlockRequestType::kImage, url::Origin::Create(GURL("https://owner.invalid")),
       "GET", false, false, false).matched);
   std::shared_ptr<RecordFileSystem> peer;
   ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(temp_.GetPath().AppendASCII("peer"), FilterKey(), {}, &peer));

@@ -393,13 +393,19 @@ TEST_F(FirstPartyRetirementTest, DnsRetirementUsesTopSiteAndLeavesOtherCachedAns
       std::variant<url::SchemeHostPort, net::HostPortPair>(url::SchemeHostPort(GURL("https://cdn.test/"))),
       key, std::nullopt));
   auto* cache = resolver->GetHostCache();
-  ASSERT_EQ(2u, cache->entries().size());
-  const auto originals = cache->entries();
+  ASSERT_EQ(2u, cache->size());
+  const auto* sample = cache->GetMatchingKeyForTesting("cdn.test");
+  ASSERT_TRUE(sample);
+  auto alpha = *sample, beta = *sample;
+  alpha.network_anonymization_key = ak;
+  beta.network_anonymization_key = bk;
+  ASSERT_TRUE(cache->Lookup(alpha, base::TimeTicks::Now()));
+  ASSERT_TRUE(cache->Lookup(beta, base::TimeTicks::Now()));
   base::test::TestFuture<bool> retired;
   owner.remote()->RetireAlloyRecordData("alpha.test", retired.GetCallback());
   ASSERT_TRUE(retired.Get());
-  for (const auto& [key, value] : originals) EXPECT_EQ(key.network_anonymization_key == bk,
-      cache->Lookup(key, base::TimeTicks::Now()) != nullptr);
+  EXPECT_FALSE(cache->Lookup(alpha, base::TimeTicks::Now()));
+  EXPECT_TRUE(cache->Lookup(beta, base::TimeTicks::Now()));
 }
 
 TEST_F(FirstPartyRetirementTest, NoVarySearchRetiresCdnMappingByNativeTopSite) {

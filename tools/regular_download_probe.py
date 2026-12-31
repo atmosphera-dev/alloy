@@ -812,6 +812,8 @@ def lost_while_asked(case, app, kind):
 
 
 # Row 3: what a page asks the user goes to the app, on every platform.
+# Brave hides the screens of the machine from pages unless an app starts with this.
+SCREENS = '--enable-features=BraveWindowManagement'
 QUESTIONS = dict(location=1 << 8, notifications=1 << 15, clipboard=1 << 4, windows=1 << 23)
 SEVERAL_DOWNLOADS = 1 << 14
 
@@ -828,7 +830,8 @@ def page_asks(app, what):
 
 
 def permission_question(how):
-    def run(case, app):
+    def run(case, _app):
+        app = case.start(switches=[SCREENS])
         case.context(app)
         case.view(app, 'ask')
         app.ask('policy', 'view', 'policy', allowed=True, answer='save', questions=how)
@@ -850,7 +853,23 @@ def permission_question(how):
         app.answers('view')
         app.quit()
         return told
+    run.starts_itself = True
     return run
+
+
+def screens_stay_hidden(case, app):
+    """A page is not told how many screens there are, and cannot ask for them."""
+    case.context(app)
+    case.view(app)
+    app.ask('policy', 'view', 'policy', allowed=True, answer='save', questions='accept')
+    after = len(app.events)
+    app.send('script', 'view', code="""navigator.permissions.query({name: 'window-management'}).then(
+        () => 'known', error => error.name).then(asked => console.log('screens ' + [typeof getScreenDetails,
+        'isExtended' in screen, 'onchange' in screen, asked]))""")
+    row = app.wait('console', 'view', lambda row: row['text'].startswith('screens '), after)
+    assert row['text'] == 'screens undefined,false,false,TypeError', row
+    assert not app.seen('question', 'view')
+    app.quit()
 
 
 def several_downloads(how):
@@ -1642,6 +1661,7 @@ CASES = {
         ('server-lost', server_lost)) for suffix, run in both_requests(check).items()},
     **{f'several-downloads-{how}': several_downloads(how) for how in ('accept', 'deny', 'decline', 'none')},
     **{f'permission-question-{how}': permission_question(how) for how in ('accept', 'deny', 'decline', 'none')},
+    'screens-stay-hidden': screens_stay_hidden,
     **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
     'pause-while-asked': pause_while_asked,
     'pause-taken-back': pause_taken_back,

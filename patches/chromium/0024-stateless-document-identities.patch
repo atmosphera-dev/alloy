@@ -1,6 +1,6 @@
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -53,6 +53,7 @@
+@@ -55,6 +55,7 @@
  #include "base/types/expected_macros.h"
  #include "base/types/optional_ref.h"
  #include "base/values.h"
@@ -8,21 +8,21 @@
  #include "build/android_buildflags.h"
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
-@@ -8157,6 +8158,14 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
-   url::Origin top_frame_origin = rfh->GetMainFrame()->GetLastCommittedOrigin();
-   content::BrowserContext* browser_context = rfh->GetBrowserContext();
+@@ -8390,6 +8391,14 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
+     return;
+   }
  
 +  // Stateless IDs use the native frame salt, regenerated at document commit.
 +  // Do not consult a parent settings provider or open a per-origin salt store.
 +  if (alloy::site_records::RequestContextPolicy::IsStateless(
 +          *browser_context)) {
-+    std::move(callback).Run(false, browser_context->UniqueId());
++    std::move(callback).Run(false, ephemeral_salt);
 +    return;
 +  }
 +
-   // Persistent MediaDevice IDs are allowed iff cookies are allowed.
-   scoped_refptr<content_settings::CookieSettings> cookie_settings =
-       CookieSettingsFactory::GetForProfile(
+   GURL url = rfh->GetLastCommittedURL();
+   url::Origin top_frame_origin = rfh->GetMainFrame()->GetLastCommittedOrigin();
+   const blink::StorageKey rfh_storage_key = rfh->GetStorageKey();
 --- a/chrome/browser/content_settings/host_content_settings_map_factory.cc
 +++ b/chrome/browser/content_settings/host_content_settings_map_factory.cc
 @@ -7,6 +7,7 @@
@@ -95,7 +95,7 @@
    supervised_user::FamilyLinkSettingsService* family_link_settings_service =
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3667,6 +3667,8 @@ source_set("browser") {
+@@ -3665,6 +3665,8 @@ source_set("browser") {
  
    sources += [ "alloy_network_generation.cc", "alloy_network_generation.h" ]
  
@@ -112,9 +112,9 @@
  #include "content/public/browser/active_url_message_filter.h"
 +#include "content/public/browser/alloy_document_identity.h"
  #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
  #include "content/public/browser/child_process_termination_info.h"
- #include "content/public/browser/clipboard_types.h"
-@@ -16955,6 +16956,7 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
+@@ -17320,6 +17321,7 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
          navigation_request->network_restrictions_id());
      SetAlloyNetworkGenerationForDocument(
          this, navigation_request->GetAlloyNetworkGeneration());
@@ -124,7 +124,7 @@
      // DevTools tries to intercepts requests.
 --- a/content/public/browser/BUILD.gn
 +++ b/content/public/browser/BUILD.gn
-@@ -32,6 +32,7 @@ source_set("browser_sources") {
+@@ -33,6 +33,7 @@ source_set("browser_sources") {
      "active_url_message_filter.h",
      "allow_service_worker_result.cc",
      "allow_service_worker_result.h",

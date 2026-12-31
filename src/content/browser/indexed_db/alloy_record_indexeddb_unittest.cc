@@ -198,6 +198,7 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
     bucket_ = context;
     return Opened(*context);
   }
+  static scoped_refptr<AlloyRecordDatabases> RecordsOf(BucketContext& context) { return context.alloy_records_; }
   static BackingStore* Opened(BucketContext& context) {
     if (!context.backing_store()) {
       const auto status = std::get<0>(context.InitBackingStore(/*create_if_missing=*/true));
@@ -318,10 +319,22 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
     context_->DeleteBucketData(bucket.ToBucketLocator(), status.GetCallback());
     return status.Get();
   }
+  // A site whose pages are done with its data. Chromium closes the database after
+  // two seconds and keeps the rest, with the lease on the record, for minutes.
+  void StoreAndLeave(const storage::BucketInfo& bucket) {
+    ASSERT_TRUE(Create(Store(bucket), u"db", "value", "blob"));
+    bucket_ = nullptr;
+    factory_remote_.reset();
+    task_environment_.FastForwardBy(sqlite::DatabaseConnection::GetDestructionGracePeriodForTesting() +
+                                    base::Seconds(1));
+    task_environment_.RunUntilIdle();
+    ASSERT_TRUE(GetBucketContext(bucket.id));
+    ASSERT_TRUE(stores_->HasOpenStoresForTesting());
+  }
   void CloseIdle() {
     bucket_ = nullptr;
     task_environment_.FastForwardBy(sqlite::DatabaseConnection::GetDestructionGracePeriodForTesting() +
-                                    BucketContext::GetBackingStoreGracePeriodForTesting() + base::Seconds(1));
+                                    BucketContext::GetBackingStoreGracePeriodForTesting(/*use_sqlite=*/true) + base::Seconds(1));
     task_environment_.RunUntilIdle();
   }
 
@@ -513,6 +526,64 @@ TEST_F(AlloyRecordIndexedDbTest, LockClosesOpenTransactionsAndKeepsWhatWasCommit
   EXPECT_TRUE(errors_.empty());
 }
 
+// None of these waits for the minutes of Chromium: no time passes in
+// RunUntilIdle().
+TEST_F(AlloyRecordIndexedDbTest, LockEndsTheLeaseOfDataNoPageUses) {
+  const auto bucket = Bucket("https://alpha.test");
+  StoreAndLeave(bucket);
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(base::Seconds(2), closed.GetCallback());
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(closed.IsReady());
+  EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(stores_->HasOpenStoresForTesting());
+  EXPECT_FALSE(GetBucketContext(bucket.id));
+  EXPECT_EQ(sr::FileStatus::kOk, files_->Lock());
+}
+TEST_F(AlloyRecordIndexedDbTest, QuitEndsTheLeaseOfDataNoPageUses) {
+  const auto bucket = Bucket("https://alpha.test");
+  StoreAndLeave(bucket);
+  context_.reset();
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(stores_->HasOpenStoresForTesting());
+  Restart();
+  EXPECT_EQ("value|blob", Read(*Open(Store(bucket), u"db")));
+}
+// Also the way of a record that decays.
+TEST_F(AlloyRecordIndexedDbTest, DeletionEndsTheLeaseOfDataNoPageUses) {
+  const auto bucket = Bucket("https://alpha.test"), other = Bucket("https://beta.test");
+  StoreAndLeave(other);
+  StoreAndLeave(bucket);
+  const GURL url("https://alpha.test");
+  sr::RecordInfo record;
+  ASSERT_EQ(sr::FileStatus::kOk, files_->ResolveRecord(url, url::Origin::Create(url), false, &record));
+  sr::RecordDeletion result;
+  ASSERT_EQ(sr::FileStatus::kOk, files_->DeleteRecord(record.id, [] {}, &result));
+  base::test::TestFuture<bool> retired;
+  stores_->Retire(url, url::Origin::Create(url), retired.GetCallback());
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(retired.IsReady());
+  EXPECT_TRUE(retired.Get());
+  EXPECT_FALSE(GetBucketContext(bucket.id));
+  EXPECT_TRUE(GetBucketContext(other.id));
+}
+// The owner of the profile hears of the damage and asks all stores of the site to close:
+// SiteStoreLifecycleTest.DamageAsksEveryStoreOfItsSiteToCloseAtOnce.
+TEST_F(AlloyRecordIndexedDbTest, DamageEndsTheLeaseOfDataNoPageUses) {
+  const auto bucket = Bucket("https://alpha.test");
+  StoreAndLeave(bucket);
+  RecordsOf(*GetBucketContext(bucket.id))->ReportDamage();
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  const GURL url("https://alpha.test");
+  base::test::TestFuture<bool> closed;
+  stores_->Retire(url, url::Origin::Create(url), closed.GetCallback());
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(closed.IsReady());
+  EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(GetBucketContext(bucket.id));
+  EXPECT_FALSE(stores_->HasOpenStoresForTesting());
+}
 TEST_F(AlloyRecordIndexedDbTest, NothingComesBackAfterTheSiteWasDeleted) {
   const auto bucket = Bucket("https://alpha.test");
   auto database = Create(Store(bucket), u"db", "value", "blob");

@@ -78,6 +78,15 @@ class Screen(dbus.service.Object):
     def GetActive(self):
         return False
 
+    @dbus.service.method('org.freedesktop.ScreenSaver', in_signature='ss', out_signature='u')
+    def Inhibit(self, app, reason):
+        print('INHIBIT', app, reason, flush=True)
+        return dbus.UInt32(7)
+
+    @dbus.service.method('org.freedesktop.ScreenSaver', in_signature='u', out_signature='')
+    def UnInhibit(self, cookie):
+        print('UNINHIBIT', int(cookie), flush=True)
+
     @dbus.service.signal('org.freedesktop.ScreenSaver', signature='b')
     def ActiveChanged(self, active):
         pass

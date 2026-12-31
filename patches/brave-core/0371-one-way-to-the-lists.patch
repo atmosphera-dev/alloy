@@ -1,5 +1,5 @@
---- a/components/brave_shields/content/browser/ad_block_service.cc
-+++ b/components/brave_shields/content/browser/ad_block_service.cc
+--- a/components/brave_shields/core/browser/ad_block_service.cc
++++ b/components/brave_shields/core/browser/ad_block_service.cc
 @@ -20,6 +20,7 @@
  #include "base/json/json_writer.h"
  #include "base/no_destructor.h"
@@ -205,8 +205,8 @@
  void RegisterPrefsForAdBlockServiceForMigration(PrefRegistrySimple* registry) {
    registry->RegisterBooleanPref(prefs::kAdBlockCookieListOptInShown, false);
    // Added 05/2026
---- a/components/brave_shields/content/browser/ad_block_service.h
-+++ b/components/brave_shields/content/browser/ad_block_service.h
+--- a/components/brave_shields/core/browser/ad_block_service.h
++++ b/components/brave_shields/core/browser/ad_block_service.h
 @@ -115,16 +115,17 @@ class AdBlockService {
      }
      void OnChanged(bool is_default_engine) override;

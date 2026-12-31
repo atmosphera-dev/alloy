@@ -1,16 +1,16 @@
 diff --git a/chrome/browser/download/download_request_limiter.cc b/chrome/browser/download/download_request_limiter.cc
-index 8521380..4f20e33 100644
+index 35240e0..53d29be 100644
 --- a/chrome/browser/download/download_request_limiter.cc
 +++ b/chrome/browser/download/download_request_limiter.cc
-@@ -10,6 +10,7 @@
- 
+@@ -12,6 +12,7 @@
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
 +#include "base/process/alloy_guest_runtime.h"
  #include "build/build_config.h"
  #include "chrome/browser/content_settings/chrome_content_settings_utils.h"
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
-@@ -89,6 +90,12 @@ DownloadRequestLimiter::DownloadUiStatus GetUiStatusFromDownloadStatus(
+@@ -91,6 +92,12 @@ DownloadRequestLimiter::DownloadUiStatus GetUiStatusFromDownloadStatus(
    NOTREACHED();
  }
  
@@ -23,7 +23,7 @@ index 8521380..4f20e33 100644
  }  // namespace
  
  // TabDownloadState ------------------------------------------------------------
-@@ -626,7 +633,7 @@ void DownloadRequestLimiter::CanDownloadImpl(
+@@ -660,7 +667,7 @@ void DownloadRequestLimiter::CanDownloadImpl(
  
    // Always allow download resulted from a cross-origin redirect from a previous
    // download attempt, and there's no need to update any state.
@@ -33,18 +33,18 @@ index 8521380..4f20e33 100644
      if (!on_can_download_decided_callback_.is_null())
        on_can_download_decided_callback_.Run(true);
 diff --git a/components/permissions/permission_request_manager.cc b/components/permissions/permission_request_manager.cc
-index 6da8a8a..89334c8 100644
+index 7763995..e40b149 100644
 --- a/components/permissions/permission_request_manager.cc
 +++ b/components/permissions/permission_request_manager.cc
-@@ -61,7 +61,6 @@
- #include "content/public/browser/web_contents.h"
+@@ -63,7 +63,6 @@
  #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
+ #include "ui/base/mojom/window_open_disposition.mojom.h"
  #include "ui/base/window_open_disposition_utils.h"
 -#include "ui/display/screen.h"
  #include "ui/display/types/display_constants.h"
  #include "ui/events/event.h"
  #include "url/gurl.h"
-@@ -189,6 +188,8 @@ tabs::TabInterface* GetTabInterface(content::WebContents* web_contents) {
+@@ -191,6 +190,8 @@ tabs::TabInterface* GetTabInterface(content::WebContents* web_contents) {
  #endif  // BUILDFLAG(IS_ANDROID)
  }
  
@@ -53,7 +53,7 @@ index 6da8a8a..89334c8 100644
  }  // namespace
  
  // PermissionRequestManager ----------------------------------------------------
-@@ -216,6 +217,17 @@ PermissionRequestManager::~PermissionRequestManager() {
+@@ -218,6 +219,17 @@ PermissionRequestManager::~PermissionRequestManager() {
    tab_subscriptions_.clear();
  }
  
@@ -71,7 +71,7 @@ index 6da8a8a..89334c8 100644
  void PermissionRequestManager::AddRequest(
      content::RenderFrameHost* source_frame,
      std::unique_ptr<PermissionRequest> request) {
-@@ -229,8 +241,10 @@ void PermissionRequestManager::AddRequest(
+@@ -231,8 +243,10 @@ void PermissionRequestManager::AddRequest(
      return;
    }
  
@@ -85,7 +85,7 @@ index 6da8a8a..89334c8 100644
    }
  
 diff --git a/components/permissions/permission_request_manager.h b/components/permissions/permission_request_manager.h
-index 0b4b3ba..fca0eb9 100644
+index 4449e09..f14c143 100644
 --- a/components/permissions/permission_request_manager.h
 +++ b/components/permissions/permission_request_manager.h
 @@ -133,6 +133,13 @@ class PermissionRequestManager
@@ -103,10 +103,10 @@ index 0b4b3ba..fca0eb9 100644
    // PermissionRequestManager will destroy the request after handling it.
    // If a bubble is visible when this call is made, the request will be queued
 diff --git a/components/permissions/permission_request_manager_unittest.cc b/components/permissions/permission_request_manager_unittest.cc
-index 17007d1..4b57d75 100644
+index d7367d5..a50263c 100644
 --- a/components/permissions/permission_request_manager_unittest.cc
 +++ b/components/permissions/permission_request_manager_unittest.cc
-@@ -54,6 +54,8 @@
+@@ -63,6 +63,8 @@
  #include "testing/gmock/include/gmock/gmock.h"
  #include "testing/gtest/include/gtest/gtest.h"
  #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
@@ -115,7 +115,7 @@ index 17007d1..4b57d75 100644
  #include "ui/events/base_event_utils.h"
  #include "ui/events/event.h"
  #include "url/gurl.h"
-@@ -309,6 +311,66 @@ TEST_F(PermissionRequestManagerTest, SingleRequest) {
+@@ -308,6 +310,66 @@ TEST_F(PermissionRequestManagerTest, SingleRequest) {
    EXPECT_TRUE(request1_state.granted);
  }
  

@@ -1,8 +1,8 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index 46c1d58..15c941b 100644
+index 0a201b1..0dbb123 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -645,10 +645,6 @@ source_set("libcef_static") {
+@@ -647,10 +647,6 @@ source_set("libcef_static") {
      "libcef/browser/chrome/views/chrome_child_window.h",
      "libcef/browser/chrome/views/chrome_views_util.cc",
      "libcef/browser/chrome/views/chrome_views_util.h",
@@ -13,7 +13,7 @@ index 46c1d58..15c941b 100644
      "libcef/browser/context.cc",
      "libcef/browser/context.h",
      "libcef/browser/context_menu_params_impl.cc",
-@@ -707,8 +703,6 @@ source_set("libcef_static") {
+@@ -709,8 +705,6 @@ source_set("libcef_static") {
      "libcef/browser/net/crlset_file_util_impl.cc",
      "libcef/browser/net/throttle_handler.cc",
      "libcef/browser/net/throttle_handler.h",
@@ -22,7 +22,7 @@ index 46c1d58..15c941b 100644
      "libcef/browser/net_service/cookie_helper.cc",
      "libcef/browser/net_service/cookie_helper.h",
      "libcef/browser/net_service/cookie_manager_impl.cc",
-@@ -773,8 +767,6 @@ source_set("libcef_static") {
+@@ -775,8 +769,6 @@ source_set("libcef_static") {
      "libcef/browser/request_context_impl.cc",
      "libcef/browser/request_context_impl.h",
      "libcef/browser/scheme_impl.cc",
@@ -31,7 +31,7 @@ index 46c1d58..15c941b 100644
      "libcef/browser/setting_helper.cc",
      "libcef/browser/setting_helper.h",
      "libcef/browser/simple_menu_model_impl.cc",
-@@ -931,7 +923,6 @@ source_set("libcef_static") {
+@@ -933,7 +925,6 @@ source_set("libcef_static") {
      "libcef/common/time_util.h",
      "libcef/common/tracker.cc",
      "libcef/common/tracker.h",
@@ -40,7 +40,7 @@ index 46c1d58..15c941b 100644
      "libcef/common/value_base.h",
      "libcef/common/values_impl.cc",
 diff --git a/cef_paths2.gypi b/cef_paths2.gypi
-index 74a7857..172436d 100644
+index e2ee1b4..b9d82a4 100644
 --- a/cef_paths2.gypi
 +++ b/cef_paths2.gypi
 @@ -320,15 +320,11 @@
@@ -71,7 +71,7 @@ index 74a7857..172436d 100644
        'tests/cefclient/resources/window.html',
        'tests/cefclient/resources/xmlhttprequest.html',
      ],
-@@ -642,7 +635,6 @@
+@@ -643,7 +636,6 @@
        'tests/ceftests/run_all_unittests.cc',
        'tests/ceftests/scheme_handler_unittest.cc',
        'tests/ceftests/scoped_temp_dir_unittest.cc',
@@ -79,7 +79,7 @@ index 74a7857..172436d 100644
        'tests/ceftests/send_shared_process_message_unittest.cc',
        "tests/ceftests/shared_process_message_unittest.cc",
        'tests/ceftests/stream_unittest.cc',
-@@ -663,7 +655,6 @@
+@@ -667,7 +659,6 @@
        'tests/ceftests/test_server_manager.cc',
        'tests/ceftests/test_server_runner.h',
        'tests/ceftests/test_server_runner.cc',
@@ -87,7 +87,7 @@ index 74a7857..172436d 100644
        'tests/ceftests/test_server_runner_test.cc',
        'tests/ceftests/test_server_unittest.cc',
        'tests/ceftests/test_suite.cc',
-@@ -678,7 +669,6 @@
+@@ -682,7 +673,6 @@
        'tests/ceftests/tracing_unittest.cc',
        'tests/ceftests/track_callback.h',
        'tests/ceftests/translator_unittest.cc',
@@ -95,15 +95,15 @@ index 74a7857..172436d 100644
        'tests/ceftests/v8_unittest.cc',
        'tests/ceftests/values_unittest.cc',
        'tests/ceftests/version_unittest.cc',
-@@ -767,7 +757,6 @@
+@@ -771,7 +761,6 @@
        'tests/ceftests/scheme_handler_unittest.cc',
        'tests/ceftests/send_shared_process_message_unittest.cc',
        "tests/ceftests/shared_process_message_unittest.cc",
 -      'tests/ceftests/urlrequest_unittest.cc',
+       'tests/ceftests/test_application.h',
+       'tests/ceftests/test_browser.cc',
        'tests/ceftests/test_handler.cc',
-       'tests/ceftests/test_handler.h',
-       'tests/ceftests/test_request.cc',
-@@ -780,7 +769,6 @@
+@@ -786,7 +775,6 @@
        'tests/ceftests/test_server_manager.cc',
        'tests/ceftests/test_server_runner.h',
        'tests/ceftests/test_server_runner.cc',
@@ -1435,7 +1435,7 @@ index 77a82a6..0000000
 -
 -#endif  // CEF_INCLUDE_CEF_URLREQUEST_H_
 diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
-index 8e0e80d..d858a6f 100644
+index c2dd6ec..1b827f2 100644
 --- a/include/internal/cef_types.h
 +++ b/include/internal/cef_types.h
 @@ -1656,7 +1656,8 @@ typedef enum {
@@ -1576,7 +1576,7 @@ index 05d0eff..b8664b1 100644
    // CefBrowserHostBase methods:
    bool IsWindowless() const override;
 diff --git a/libcef/browser/browser_host_base.cc b/libcef/browser/browser_host_base.cc
-index 9733d6c..af4765b 100644
+index ae39638..beaae2a 100644
 --- a/libcef/browser/browser_host_base.cc
 +++ b/libcef/browser/browser_host_base.cc
 @@ -31,8 +31,6 @@
@@ -1628,7 +1628,7 @@ index 9733d6c..af4765b 100644
  void CefBrowserHostBase::DownloadImage(
      const CefString& image_url,
      bool is_favicon,
-@@ -677,22 +642,6 @@ void CefBrowserHostBase::StopFinding(bool clearSelection) {
+@@ -678,22 +643,6 @@ void CefBrowserHostBase::StopFinding(bool clearSelection) {
                                     : find_in_page::SelectionAction::kKeep);
  }
  
@@ -1651,7 +1651,7 @@ index 9733d6c..af4765b 100644
  void CefBrowserHostBase::CloseDevTools() {
    if (!CEF_CURRENTLY_ON_UIT()) {
      CEF_POST_TASK(CEF_UIT,
-@@ -1525,12 +1474,6 @@ bool CefBrowserHostBase::Navigate(const content::OpenURLParams& params) {
+@@ -1526,12 +1475,6 @@ bool CefBrowserHostBase::Navigate(const content::OpenURLParams& params) {
    return true;
  }
  
@@ -1983,10 +1983,10 @@ index 63d3bdc..c5d6c2a 100644
    Browser* browser() const { return browser_; }
  
 diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.cc b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-index 1e824da..54d7217 100644
+index 7a91881..2b4e6d0 100644
 --- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
 +++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-@@ -788,12 +788,12 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
+@@ -786,12 +786,12 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
      bool do_not_prompt_for_login,
      content::GuestPageHolder* guest,
      content::LoginDelegate::LoginAuthRequiredCallback auth_required_callback) {
@@ -2445,7 +2445,7 @@ index bef6178..54f8e92 100644
                            CefRefPtr<CefProcessMessage> message) override;
  
 diff --git a/libcef/browser/global_preference_manager_impl.cc b/libcef/browser/global_preference_manager_impl.cc
-index 21186c6..d45bc36 100644
+index 2c48358..d45bc36 100644
 --- a/libcef/browser/global_preference_manager_impl.cc
 +++ b/libcef/browser/global_preference_manager_impl.cc
 @@ -4,28 +4,11 @@
@@ -2477,7 +2477,7 @@ index 21186c6..d45bc36 100644
  
  bool CefGlobalPreferenceManagerImpl::HasPreference(const CefString& name) {
    CEF_REQUIRE_UIT_RETURN(false);
-@@ -67,68 +50,6 @@ CefGlobalPreferenceManagerImpl::AddPreferenceObserver(
+@@ -67,69 +50,6 @@ CefGlobalPreferenceManagerImpl::AddPreferenceObserver(
    return CefContext::Get()->GetPrefRegistrar()->AddObserver(name, observer);
  }
  
@@ -2499,8 +2499,9 @@ index 21186c6..d45bc36 100644
 -  flags_ui::PrefServiceFlagsStorage flags_storage(
 -      g_browser_process->local_state());
 -  base::CommandLine command_line(base::CommandLine::NO_PROGRAM);
--  about_flags::ConvertFlagsToSwitches(&flags_storage, &command_line,
--                                      flags_ui::kNoSentinels);
+-  about_flags::GetCurrentFlagsState()->ConvertFlagsToSwitches(
+-      &flags_storage, &command_line, flags_ui::kNoSentinels, "enable-features",
+-      "disable-features");
 -
 -  for (const auto& arg : command_line.argv()) {
 -    if (!arg.empty()) {
@@ -9522,10 +9523,10 @@ index 66346d8..d209fe7 100644
  // Define the tests.
 diff --git a/tests/ceftests/urlrequest_unittest.cc b/tests/ceftests/urlrequest_unittest.cc
 deleted file mode 100644
-index e674cb4..0000000
+index 41f0ef3..0000000
 --- a/tests/ceftests/urlrequest_unittest.cc
 +++ /dev/null
-@@ -1,3271 +0,0 @@
+@@ -1,3265 +0,0 @@
 -// Copyright (c) 2012 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that
 -// can be found in the LICENSE file.
@@ -10028,13 +10029,7 @@ index e674cb4..0000000
 -  // ComputeAcceptLanguageFromPref.
 -  const std::string& accept_language =
 -      GetHeaderValue(headerMap, "accept-language");
--  if (CefIsFeatureEnabledForTests("ReduceAcceptLanguage")) {
--    EXPECT_TRUE(accept_language == "en-GB" ||
--                accept_language == "en-GB,en;q=0.9")
--        << accept_language;
--  } else {
--    EXPECT_STREQ("en-GB,en;q=0.9", accept_language.data());
--  }
+-  EXPECT_STREQ("en-GB,en;q=0.9", accept_language.data());
 -
 -  if (server_backend) {
 -    EXPECT_FALSE(GetHeaderValue(headerMap, "accept-encoding").empty());

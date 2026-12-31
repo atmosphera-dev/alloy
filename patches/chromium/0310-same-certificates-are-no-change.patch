@@ -1,6 +1,6 @@
 --- a/services/cert_verifier/cert_verifier_service.cc
 +++ b/services/cert_verifier/cert_verifier_service.cc
-@@ -148,6 +148,12 @@
+@@ -153,6 +153,12 @@ void CertVerifierServiceImpl::EnableNetworkAccess(
  
  void CertVerifierServiceImpl::UpdateAdditionalCertificates(
      mojom::AdditionalCertificatesPtr additional_certificates) {
@@ -11,9 +11,9 @@
 +    return;
 +  }
    UpdateCertVerifierInstanceParams(additional_certificates, &instance_params_);
-   // TODO(hchao, mattm): figure out what to do if the CertVerifierServiceFactory
-   // is destroyed before the CertVerifierService (or if this is not possible in
-@@ -170,6 +176,17 @@
+   waiting_for_additional_certificates_ = false;
+   pending_verifier_data_update_ = true;
+@@ -163,6 +169,17 @@ void CertVerifierServiceImpl::UpdateAdditionalCertificates(
    }
  }
  
@@ -33,7 +33,7 @@
    update_complete_callback_ = std::move(callback);
 --- a/services/cert_verifier/cert_verifier_service.h
 +++ b/services/cert_verifier/cert_verifier_service.h
-@@ -114,7 +114,16 @@
+@@ -135,7 +135,16 @@ class CertVerifierServiceImpl : public mojom::CertVerifierService,
        const net::NetLogSource& net_log_source,
        mojo::PendingRemote<mojom::CertVerifierRequest> cert_verifier_request);
  

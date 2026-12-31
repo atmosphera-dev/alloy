@@ -46,7 +46,7 @@
    std::optional<float> majority_damaged_pixel_min_ratio_;
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-@@ -421,6 +421,12 @@ void FrameSinkVideoCapturerImpl::SetIsSecure(bool is_secure) {
+@@ -424,6 +424,12 @@ void FrameSinkVideoCapturerImpl::SetIsSecure(bool is_secure) {
    is_secure_ = is_secure;
  }
  
@@ -59,7 +59,7 @@
  void FrameSinkVideoCapturerImpl::ChangeTarget(
      const std::optional<VideoCaptureTarget>& target,
      uint32_t sub_capture_version) {
-@@ -1441,11 +1447,12 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+@@ -1458,11 +1464,12 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
        if (result->IsEmpty()) {
  #if BUILDFLAG(IS_LINUX)
          // A generic empty result can be normal same-source coalescing. Only
@@ -78,7 +78,7 @@
          }
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
-@@ -124,6 +124,7 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+@@ -137,6 +137,7 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
    void SetAnimationFpsLockIn(bool enabled,
                               float majority_damaged_pixel_min_ratio) final;
    void SetIsSecure(bool is_secure) final;
@@ -86,7 +86,7 @@
    void ChangeTarget(const std::optional<VideoCaptureTarget>& target,
                      uint32_t sub_capture_target_version) final;
    void Start(mojo::PendingRemote<mojom::FrameSinkVideoConsumer> consumer,
-@@ -446,6 +447,10 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+@@ -460,6 +461,10 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
    // content or by enterprise policy.
    bool is_secure_ = false;
  
@@ -99,8 +99,8 @@
    std::optional<VideoCaptureTarget> target_;
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
-@@ -520,6 +520,11 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
-         NOTREACHED();
+@@ -535,6 +535,11 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+         }
        }
      }
 +    if (copy_error_) {
@@ -111,7 +111,7 @@
      results_.push_back(base::BindOnce(
          [](std::unique_ptr<CopyOutputRequest> request,
             std::unique_ptr<CopyOutputResult> result) {
-@@ -558,6 +563,12 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+@@ -573,6 +578,12 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
  
    void SetCopyOutputColor(SkColor color) { color_ = color; }
  
@@ -121,36 +121,18 @@
 +    copy_error_ = error;
 +  }
 +
-   // Returns number of copy output result callbacks that have been prepared to
-   // be sent back to the capturer. A new result callback is inserted every
-   // time a new CopyOutputRequest arrives and does not correspond to the
-@@ -613,6 +624,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+   void set_send_empty_copy_result(bool send_empty) {
+     send_empty_copy_result_ = send_empty;
+   }
+@@ -632,6 +643,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
    gfx::Rect crop_bounds_;
    gfx::Rect capture_bounds_;
    std::vector<base::OnceClosure> results_;
 +  std::optional<CopyOutputResult::Error> copy_error_;
    bool last_copy_request_is_secure_ = false;
+   bool send_empty_copy_result_ = false;
  };
- 
-@@ -1621,7 +1633,7 @@ TEST_P(FrameSinkVideoCapturerTest, RefreshRecoversAfterCaptureVersionChange) {
-   frame_sink_.SendCopyOutputResult(1);
-   ASSERT_EQ(1, consumer.num_frames_received());
-   EXPECT_EQ(media::CaptureVersion(kSourceId, 1),
--            consumer.TakeFrame(0)->metadata().capture_version);
-+            consumer.TakeFrame(0)->metadata().capture.version);
-   EXPECT_FALSE(IsRefreshRetryTimerRunning());
-   consumer.SendDoneNotification(0);
- 
-@@ -1631,7 +1643,7 @@ TEST_P(FrameSinkVideoCapturerTest, RefreshRecoversAfterCaptureVersionChange) {
-   EXPECT_EQ(2, frame_sink_.num_copy_results());
-   ASSERT_EQ(2, consumer.num_frames_received());
-   EXPECT_EQ(media::CaptureVersion(kSourceId, 1),
--            consumer.TakeFrame(1)->metadata().capture_version);
-+            consumer.TakeFrame(1)->metadata().capture.version);
-   consumer.SendDoneNotification(1);
-   StopCapture();
- }
-@@ -2724,4 +2736,92 @@ INSTANTIATE_TEST_SUITE_P(
+@@ -3128,6 +3140,94 @@ INSTANTIATE_TEST_SUITE_P(
      FrameSinkVideoCapturerTest,
      testing::ValuesIn(GetFrameSinkVideoCapturerTestParams()));
  
@@ -242,7 +224,9 @@
 +        media::PIXEL_FORMAT_ARGB)));
 +#endif
 +
- }  // namespace viz
+ // Regression test for https://crbug.com/326509139. When the capture size has
+ // an odd dimension, AdjustSizeForPixelFormat() rounds the I420/NV12 frame size
+ // down to even. The source then no longer fits the frame exactly, and the
 --- a/content/browser/devtools/devtools_video_consumer_unittest.cc
 +++ b/content/browser/devtools/devtools_video_consumer_unittest.cc
 @@ -87,6 +87,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
@@ -255,7 +239,7 @@
      frame_sink_id_ = target ? target->frame_sink_id : viz::FrameSinkId();
 --- a/content/browser/gpu/gpu_process_host.cc
 +++ b/content/browser/gpu/gpu_process_host.cc
-@@ -379,9 +379,17 @@ enum GPUProcessLifetimeEvent {
+@@ -374,9 +374,17 @@ enum GPUProcessLifetimeEvent {
  std::array<GpuProcessHost*, GPU_PROCESS_KIND_COUNT> g_gpu_process_hosts;
  
  #if BUILDFLAG(IS_LINUX)
@@ -276,7 +260,7 @@
  }
  #endif
  
-@@ -772,9 +780,17 @@ GpuProcessHost::AlloyGuestService GpuProcessHost::GetAlloyGuestService() {
+@@ -766,9 +774,17 @@ GpuProcessHost::AlloyGuestService GpuProcessHost::GetAlloyGuestService() {
            host->GetFallbackCrashLimit(), base::Minutes(GetForgiveMinutes(mode))};
  }
  
@@ -295,7 +279,7 @@
  }
  #endif
  
-@@ -1548,11 +1564,10 @@ void GpuProcessHost::RecordProcessCrash() {
+@@ -1583,11 +1599,10 @@ void GpuProcessHost::RecordProcessCrash() {
    IncrementCrashCount(mode_);
  #if BUILDFLAG(IS_LINUX)
    alloy_guest_service_initialized_ = false;

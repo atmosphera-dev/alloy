@@ -1,0 +1,51 @@
+diff --git a/content/browser/browser_main_loop.cc b/content/browser/browser_main_loop.cc
+--- a/content/browser/browser_main_loop.cc
++++ b/content/browser/browser_main_loop.cc
+@@ -1518,6 +1518,7 @@ void BrowserMainLoop::PostCreateThreadsImpl() {
+ #else
+   establish_gpu_channel = true;
+   if (parsed_command_line_->HasSwitch(switches::kDisableGpu) ||
++      parsed_command_line_->HasSwitch(switches::kDisableGpuCompositing) ||
+       parsed_command_line_->HasSwitch(switches::kDisableGpuEarlyInit)) {
+     establish_gpu_channel = always_uses_gpu = false;
+   }
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.cc b/content/browser/gpu/gpu_data_manager_impl_private.cc
+--- a/content/browser/gpu/gpu_data_manager_impl_private.cc
++++ b/content/browser/gpu/gpu_data_manager_impl_private.cc
+@@ -450,6 +450,10 @@ GpuDataManagerImplPrivate::GpuDataManagerImplPrivate(GpuDataManagerImpl* owner)
+   EnableIntelShaderCache();
+ #endif  // BUILDFLAG(IS_WIN)
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(switches::kDisableGpuCompositing)) {
++    SetGpuCompositingDisabled();
++  }
++
+   if (command_line->HasSwitch(switches::kSingleProcess) ||
+       command_line->HasSwitch(switches::kInProcessGPU)) {
+     AppendGpuCommandLine(command_line, GPU_PROCESS_KIND_SANDBOXED);
+diff --git a/content/public/common/content_switches.cc b/content/public/common/content_switches.cc
+--- a/content/public/common/content_switches.cc
++++ b/content/public/common/content_switches.cc
+@@ -133,6 +133,11 @@ const char kDisableGestureRequirementForPresentation[] =
+ // then the GPU process won't launch.
+ const char kDisableGpu[]                    = "disable-gpu";
+ 
++// Prevent the compositor from using its GPU implementation. Alloy keeps this
++// switch, which Chromium 160 removed: without a graphics card, software that
++// draws like one is several times slower than drawing directly.
++const char kDisableGpuCompositing[]         = "disable-gpu-compositing";
++
+ // Disable proactive early init of GPU process.
+ const char kDisableGpuEarlyInit[]           = "disable-gpu-early-init";
+ 
+diff --git a/content/public/common/content_switches.h b/content/public/common/content_switches.h
+--- a/content/public/common/content_switches.h
++++ b/content/public/common/content_switches.h
+@@ -51,6 +51,7 @@ CONTENT_EXPORT extern const char kDisableWebGL2[];
+ CONTENT_EXPORT extern const char kDisableFileSystem[];
+ CONTENT_EXPORT extern const char kDisableGestureRequirementForPresentation[];
+ CONTENT_EXPORT extern const char kDisableGpu[];
++CONTENT_EXPORT extern const char kDisableGpuCompositing[];
+ CONTENT_EXPORT extern const char kDisableGpuEarlyInit[];
+ CONTENT_EXPORT extern const char kDisableGpuMemoryBufferCompositorResources[];
+ CONTENT_EXPORT extern const char kDisableGpuMemoryBufferVideoFrames[];

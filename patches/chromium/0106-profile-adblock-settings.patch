@@ -1,9 +1,9 @@
 --- a/chrome/browser/ui/webui/settings/BUILD.gn
 +++ b/chrome/browser/ui/webui/settings/BUILD.gn
-@@ -183,6 +183,7 @@
- 
+@@ -204,6 +204,7 @@ source_set("impl") {
    deps = [
      ":settings",
+     "//brave/browser/profile_resetter",
 +    "//brave/browser/brave_shields",
      "//chrome/app:command_ids",
      "//chrome/app:generated_resources",

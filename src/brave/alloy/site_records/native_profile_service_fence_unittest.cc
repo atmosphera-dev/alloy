@@ -333,8 +333,15 @@ TEST_F(StatelessNativeProfileCreationTest,
 
 TEST_F(StatelessNativeProfileCreationTest,
        MemoryOwnersRetainPrivateSettingsWithoutParentServiceAccess) {
-  auto activity_factory_enabled =
-      performance_manager::SiteDataCacheFacadeFactory::EnableForTesting();
+  // A testing factory lifts the factory's "no service while testing", so that
+  // only its profile selection can refuse the service.
+  performance_manager::SiteDataCacheFacadeFactory::GetInstance()
+      ->SetTestingFactory(
+          profile(), base::BindOnce([](content::BrowserContext*)
+                                        -> std::unique_ptr<KeyedService> {
+            ADD_FAILURE() << "site data facade created";
+            return nullptr;
+          }));
   EXPECT_EQ(performance_manager::SiteDataCacheFacadeFactory::GetInstance()
                 ->GetProfileFacadeForTesting(profile()),
             nullptr);

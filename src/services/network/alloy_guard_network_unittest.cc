@@ -3,6 +3,7 @@
 #include "services/network/alloy_capability.h"
 
 #include "base/alloy/buildflags.h"
+#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "base/functional/callback_helpers.h"
@@ -33,6 +34,7 @@
 #include "net/test/embedded_test_server/http_response.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_builder.h"
+#include "net/url_request/url_request_http_transaction_factory_override.h"
 #include "net/url_request/url_request_test_util.h"
 #include "services/network/p2p/socket_manager.h"
 #include "services/network/network_context.h"
@@ -40,6 +42,7 @@
 #include "services/network/public/mojom/host_resolver.mojom.h"
 #include "services/network/public/mojom/clear_data_filter.mojom.h"
 #include "services/network/public/mojom/mdns_responder.mojom.h"
+#include "services/network/public/cpp/features.h"
 #include "services/network/public/cpp/resource_request.h"
 #include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/trust_tokens.mojom.h"
@@ -122,6 +125,33 @@ TEST_F(AlloyGuardNetworkTest, ReportingNotifiesWithoutKeepingProductReports) {
   EXPECT_EQ(observer.updated, 1);
   EXPECT_EQ(observer.last_status, net::ReportingReport::Status::DOOMED);
 #endif
+}
+
+// Sessions of their own would have sockets and a cache that neither the guard
+// nor the removal of a site reaches. An app that turns the feature on gets none.
+TEST_F(AlloyGuardNetworkTest, ThrottlingNeverMakesASessionOfItsOwn) {
+  base::test::ScopedFeatureList features(features::kSocketLayerNetworkThrottling);
+  auto notifier = net::NetworkChangeNotifier::CreateMockIfNeeded();
+  auto service = NetworkService::CreateForTesting();
+  mojo::Remote<mojom::NetworkContext> remote;
+  auto params = CreateNetworkContextParamsForTesting();
+  params->cert_verifier_params =
+      FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
+#if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
+  base::ScopedTempDir log_dir;
+  ASSERT_TRUE(log_dir.CreateUniqueTempDir());
+  params->alloy_guard_log = base::File(log_dir.GetPath().AppendASCII("alloy-guard.log"),
+      base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_APPEND);
+#endif
+  auto context = NetworkContext::CreateForTesting(
+      service.get(), remote.BindNewPipeAndPassReceiver(), std::move(params), {});
+  const auto profile = base::UnguessableToken::Create();
+  context->SetSocketLayerNetworkConditions(
+      profile, base::UnguessableToken::Create(), /*client_order=*/0,
+      base::Milliseconds(100), 1000, 1000);
+  EXPECT_FALSE(context->GetIsolatedTransactionFactory(
+      profile, GURL("https://throttled.test/")));
+  EXPECT_EQ(context->GetRetiredIsolatedSessionCountForTesting(), 0u);
 }
 
 TEST_F(AlloyGuardNetworkTest, SctDiagnosticStorageCannotBeReenabledInProduct) {

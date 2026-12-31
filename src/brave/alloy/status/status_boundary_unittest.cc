@@ -12,6 +12,7 @@
 #include "base/test/allow_check_is_test_for_testing.h"
 #include "base/test/scoped_run_loop_timeout.h"
 #include "brave/alloy/bundled_data.h"
+#include "brave/browser/brave_shields/brave_shields_tab_helper.h"
 #include "cef/include/alloy/alloy_status.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_app.h"
@@ -20,11 +21,19 @@
 #include "cef/include/cef_request_context_handler.h"
 #include "cef/include/cef_values.h"
 #include "cef/libcef/browser/browser_host_base.h"
+#include "chrome/browser/browser_process.h"
+#include "chrome/browser/policy/chrome_browser_policy_connector.h"
 #include "chrome/browser/ui/search_engines/search_engine_tab_helper.h"
 #include "chrome/browser/ui/tabs/public/tab_features.h"
+#include "components/policy/core/common/cloud/device_management_service.h"
 #include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/network_service_util.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/widevine/cdm/buildflags.h"
+
+#if BUILDFLAG(ENABLE_WIDEVINE)
+#include "brave/browser/widevine/brave_drm_tab_helper.h"
+#endif
 
 namespace {
 
@@ -249,6 +258,15 @@ class WindowlessClient final : public CefClient,
   IMPLEMENT_REFCOUNTING(WindowlessClient);
 };
 
+// Chromium reads the name of the Wi-Fi network at start since 160, for reports
+// that Alloy does not send.
+TEST(StartupLookups, NameOfTheNetworkIsNotRead) {
+  auto* reports =
+      g_browser_process->browser_policy_connector()->device_management_service();
+  ASSERT_TRUE(reports);
+  EXPECT_FALSE(reports->network_name_cache());
+}
+
 // Chromium shares its tab helpers with Alloy-style browsers since 158. The ones
 // that contact servers, change per-site state or record metrics must stay out.
 TEST(AlloyStyleTab, HasNoChromeWindowHelpers) {
@@ -269,6 +287,11 @@ TEST(AlloyStyleTab, HasNoChromeWindowHelpers) {
     EXPECT_FALSE(tab->GetTabFeatures() &&
                  tab->GetTabFeatures()->HasChromeWindowHelpersForTesting());
     EXPECT_TRUE(SearchEngineTabHelper::From(tab));
+    // Brave creates these only for Chrome windows since 160; Alloy adds them.
+    EXPECT_TRUE(brave_shields::BraveShieldsTabHelper::From(tab));
+#if BUILDFLAG(ENABLE_WIDEVINE)
+    EXPECT_TRUE(BraveDrmTabHelper::From(tab));
+#endif
   }
   browser->GetHost()->CloseBrowser(true);
   client->closed.Run();

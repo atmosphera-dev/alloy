@@ -21,7 +21,7 @@
  
 --- a/chrome/browser/extensions/api/preference/preference_api.cc
 +++ b/chrome/browser/extensions/api/preference/preference_api.cc
-@@ -83,8 +83,14 @@ PreferenceEventRouter::PreferenceEventRouter(Profile* profile)
+@@ -141,8 +141,14 @@ PreferenceEventRouter::PreferenceEventRouter(Profile* profile)
          base::BindRepeating(&PreferenceEventRouter::OnPrefChanged,
                              base::Unretained(this), registrar_.prefs()));
    }
@@ -37,7 +37,7 @@
    if (profile->HasPrimaryOTRProfile()) {
      OnOffTheRecordProfileCreated(
          profile->GetPrimaryOTRProfile(/*create_if_needed=*/true));
-@@ -151,7 +157,7 @@ void PreferenceEventRouter::OnOffTheRecordProfileCreated(
+@@ -237,7 +243,7 @@ void PreferenceEventRouter::OnOffTheRecordProfileCreated(
  
  void PreferenceEventRouter::OnProfileWillBeDestroyed(Profile* profile) {
    observed_profiles_.RemoveObservation(profile);
@@ -56,7 +56,7 @@
  #include "extensions/buildflags/buildflags.h"
  #include "extensions/common/constants.h"
  #include "extensions/common/event_args.h"
-@@ -168,7 +169,9 @@ WindowsEventRouter::WindowsEventRouter(Profile* profile)
+@@ -175,7 +176,9 @@ WindowsEventRouter::WindowsEventRouter(Profile* profile)
                                base::Unretained(this))),
  #endif
        focused_window_id_(extension_misc::kUnknownWindowId) {
@@ -88,7 +88,7 @@
        ObserveOffTheRecordProfile(
            *profile.GetPrimaryOTRProfile(/*create_if_needed=*/false));
      }
-@@ -119,7 +122,8 @@ void ChromeBrowserContextLifetimeTracker::StartObserving(
+@@ -120,7 +123,8 @@ void ChromeBrowserContextLifetimeTracker::StartObserving(
    // sensibly. Guest profiles are fine: the original guest profile is passed
    // in and its primary OTR profile (where guest browsing happens) is reported
    // as the related off-the-record context.
@@ -138,7 +138,7 @@
  }
 --- a/chrome/browser/extensions/chrome_extensions_browser_client.cc
 +++ b/chrome/browser/extensions/chrome_extensions_browser_client.cc
-@@ -318,8 +318,8 @@ bool ChromeExtensionsBrowserClient::IsValidContext(void* context) {
+@@ -331,8 +331,8 @@ bool ChromeExtensionsBrowserClient::IsValidContext(void* context) {
  bool ChromeExtensionsBrowserClient::IsSameContext(
      content::BrowserContext* first,
      content::BrowserContext* second) {
@@ -149,7 +149,7 @@
      return first == second;
    }
  
-@@ -330,7 +330,7 @@ bool ChromeExtensionsBrowserClient::IsSameContext(
+@@ -343,7 +343,7 @@ bool ChromeExtensionsBrowserClient::IsSameContext(
  
  bool ChromeExtensionsBrowserClient::HasOffTheRecordContext(
      content::BrowserContext* context) {
@@ -158,7 +158,7 @@
      return true;
    }
  
-@@ -340,7 +340,7 @@ bool ChromeExtensionsBrowserClient::HasOffTheRecordContext(
+@@ -353,7 +353,7 @@ bool ChromeExtensionsBrowserClient::HasOffTheRecordContext(
  content::BrowserContext* ChromeExtensionsBrowserClient::GetOffTheRecordContext(
      content::BrowserContext* context) {
    // The stateless runtime's native namespace is this context, never its parent.
@@ -167,7 +167,7 @@
      return context;
    }
  
-@@ -351,7 +351,7 @@ content::BrowserContext* ChromeExtensionsBrowserClient::GetOffTheRecordContext(
+@@ -364,7 +364,7 @@ content::BrowserContext* ChromeExtensionsBrowserClient::GetOffTheRecordContext(
  content::BrowserContext* ChromeExtensionsBrowserClient::GetOriginalContext(
      content::BrowserContext* context) {
    // The stateless runtime's native namespace is this context, never its parent.
@@ -176,7 +176,7 @@
      return context;
    }
  
-@@ -363,7 +363,7 @@ content::BrowserContext*
+@@ -376,7 +376,7 @@ content::BrowserContext*
  ChromeExtensionsBrowserClient::GetContextRedirectedToOriginal(
      content::BrowserContext* context) {
    // The stateless runtime's native namespace is this context, never its parent.
@@ -185,7 +185,7 @@
      return context;
    }
  
-@@ -381,7 +381,7 @@ content::BrowserContext* ChromeExtensionsBrowserClient::
+@@ -394,7 +394,7 @@ content::BrowserContext* ChromeExtensionsBrowserClient::
      GetContextRedirectedToOriginalWithoutAshInternals(
          content::BrowserContext* context) {
    // The stateless runtime's native namespace is this context, never its parent.
@@ -194,7 +194,7 @@
      return context;
    }
  
-@@ -408,7 +408,7 @@ content::BrowserContext*
+@@ -421,7 +421,7 @@ content::BrowserContext*
  ChromeExtensionsBrowserClient::GetContextForOriginalOnly(
      content::BrowserContext* context) {
    // The stateless runtime's native namespace is this context, never its parent.
@@ -323,7 +323,7 @@
    const Profile* profile = Profile::FromBrowserContext(
 --- a/chrome/browser/profiles/off_the_record_profile_impl.cc
 +++ b/chrome/browser/profiles/off_the_record_profile_impl.cc
-@@ -186,8 +186,9 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
+@@ -183,8 +183,9 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
        key_(std::make_unique<ProfileKey>(
            profile_->GetPath(),
            profile_->GetProfileKey(),
@@ -335,7 +335,7 @@
                : std::nullopt)) {
    // It's OK to delete a System Profile, even if it still has an active OTR
    // Profile.
-@@ -196,9 +197,14 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
+@@ -193,9 +194,14 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
          profile_, ProfileKeepAliveOrigin::kOffTheRecordProfile);
    }
  
@@ -353,7 +353,7 @@
      auto* connector = g_browser_process->browser_policy_connector();
      CHECK(connector);
      alloy_schema_registry_service_ = policy::BuildSchemaRegistryService(
-@@ -263,11 +269,11 @@ void OffTheRecordProfileImpl::Init() {
+@@ -260,11 +266,11 @@ void OffTheRecordProfileImpl::Init() {
    // Make the chrome//extension-icon/ resource available.
    content::URLDataSource::Add(
        this, std::make_unique<extensions::ExtensionIconSource>(
@@ -367,7 +367,7 @@
      extensions::WebRequestEventRouter::OnOTRBrowserContextCreated(profile_,
                                                                    this);
    }
-@@ -348,7 +354,7 @@ OffTheRecordProfileImpl::~OffTheRecordProfileImpl() {
+@@ -344,7 +350,7 @@ OffTheRecordProfileImpl::~OffTheRecordProfileImpl() {
    }
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -376,7 +376,7 @@
      extensions::WebRequestEventRouter::OnOTRBrowserContextDestroyed(profile_,
                                                                      this);
    }
-@@ -437,7 +443,7 @@ Profile* OffTheRecordProfileImpl::GetOffTheRecordProfile(
+@@ -429,7 +435,7 @@ Profile* OffTheRecordProfileImpl::GetOffTheRecordProfile(
  }
  
  std::vector<Profile*> OffTheRecordProfileImpl::GetAllOffTheRecordProfiles() {
@@ -385,7 +385,7 @@
      return {this};
    }
    return profile_->GetAllOffTheRecordProfiles();
-@@ -473,7 +479,7 @@ const Profile* OffTheRecordProfileImpl::GetOriginalProfile() const {
+@@ -465,7 +471,7 @@ const Profile* OffTheRecordProfileImpl::GetOriginalProfile() const {
  ExtensionSpecialStoragePolicy*
  OffTheRecordProfileImpl::GetExtensionSpecialStoragePolicy() {
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -394,7 +394,7 @@
      if (!alloy_special_storage_policy_) {
        alloy_special_storage_policy_ =
            base::MakeRefCounted<ExtensionSpecialStoragePolicy>(
-@@ -486,7 +492,7 @@ OffTheRecordProfileImpl::GetExtensionSpecialStoragePolicy() {
+@@ -478,7 +484,7 @@ OffTheRecordProfileImpl::GetExtensionSpecialStoragePolicy() {
  }
  
  bool OffTheRecordProfileImpl::IsChild() const {
@@ -403,7 +403,7 @@
      return GetPrefs()->GetString(prefs::kSupervisedUserId) ==
             supervised_user::kChildAccountSUID;
    }
-@@ -514,7 +520,7 @@ OffTheRecordProfileImpl::GetPolicySchemaRegistryService() {
+@@ -506,7 +512,7 @@ OffTheRecordProfileImpl::GetPolicySchemaRegistryService() {
  #if BUILDFLAG(IS_CHROMEOS)
  policy::UserCloudPolicyManagerAsh*
  OffTheRecordProfileImpl::GetUserCloudPolicyManagerAsh() {
@@ -412,7 +412,7 @@
      return nullptr;
    }
    return GetOriginalProfile()->GetUserCloudPolicyManagerAsh();
-@@ -522,21 +528,21 @@ OffTheRecordProfileImpl::GetUserCloudPolicyManagerAsh() {
+@@ -514,21 +520,21 @@ OffTheRecordProfileImpl::GetUserCloudPolicyManagerAsh() {
  #else
  policy::UserCloudPolicyManager*
  OffTheRecordProfileImpl::GetUserCloudPolicyManager() {
@@ -437,7 +437,7 @@
      return nullptr;
    }
    return GetOriginalProfile()->GetCloudPolicyManager();
-@@ -651,7 +657,7 @@ ProfileKey* OffTheRecordProfileImpl::GetProfileKey() const {
+@@ -638,7 +644,7 @@ ProfileKey* OffTheRecordProfileImpl::GetProfileKey() const {
  
  policy::ProfilePolicyConnector*
  OffTheRecordProfileImpl::GetProfilePolicyConnector() {
@@ -446,7 +446,7 @@
      return alloy_policy_connector_.get();
    }
    return profile_->GetProfilePolicyConnector();
-@@ -659,7 +665,7 @@ OffTheRecordProfileImpl::GetProfilePolicyConnector() {
+@@ -646,7 +652,7 @@ OffTheRecordProfileImpl::GetProfilePolicyConnector() {
  
  const policy::ProfilePolicyConnector*
  OffTheRecordProfileImpl::GetProfilePolicyConnector() const {
@@ -455,7 +455,7 @@
      return alloy_policy_connector_.get();
    }
    return profile_->GetProfilePolicyConnector();
-@@ -670,6 +676,9 @@ base::FilePath OffTheRecordProfileImpl::last_selected_directory() {
+@@ -657,6 +663,9 @@ base::FilePath OffTheRecordProfileImpl::last_selected_directory() {
    if (alloy::site_records::RequestContextPolicy::IsStateless(*this)) {
      return base::FilePath();
    }
@@ -465,7 +465,7 @@
    if (directory.empty()) {
      return profile_->last_selected_directory();
    }
-@@ -706,7 +715,7 @@ bool OffTheRecordProfileImpl::IsNewProfile() const {
+@@ -693,7 +702,7 @@ bool OffTheRecordProfileImpl::IsNewProfile() const {
  }
  
  GURL OffTheRecordProfileImpl::GetHomePage() {
@@ -476,7 +476,7 @@
    return profile_->GetHomePage();
 --- a/chrome/browser/profiles/profile.cc
 +++ b/chrome/browser/profiles/profile.cc
-@@ -176,8 +176,15 @@ Profile::OTRProfileID Profile::OTRProfileID::CreateUniqueForCEF() {
+@@ -185,8 +185,15 @@ Profile::OTRProfileID Profile::OTRProfileID::CreateUniqueForCEF() {
  // static
  Profile::OTRProfileID Profile::OTRProfileID::CreateUniqueForAlloyStateless(
      alloy::site_records::NetworkState network_state) {
@@ -510,7 +510,7 @@
      bool IsUniqueForCEF() const;
  
      // Creates a unique OTR profile id to be used for DevTools browser contexts.
-@@ -176,7 +180,7 @@ class Profile : public content::BrowserContext {
+@@ -182,7 +186,7 @@ class Profile : public content::BrowserContext {
      const std::string& ToString() const;
  
      const std::string profile_id_;
@@ -571,7 +571,7 @@
  }  // namespace supervised_user
 --- a/chrome/browser/themes/theme_service.cc
 +++ b/chrome/browser/themes/theme_service.cc
-@@ -335,9 +335,8 @@ void ThemeService::RegisterProfilePrefs(
+@@ -326,9 +326,8 @@ void ThemeService::RegisterProfilePrefs(
  
  ThemeService::ThemeService(Profile* profile, const ThemeHelper& theme_helper)
      : profile_(profile),
@@ -583,7 +583,7 @@
        theme_helper_(theme_helper),
        original_theme_provider_(*theme_helper_, false, this),
        incognito_theme_provider_(*theme_helper_, true, this),
-@@ -352,7 +351,7 @@ void ThemeService::Init() {
+@@ -395,7 +394,7 @@ void ThemeService::Init() {
  
    InitFromPrefs();
  
@@ -592,7 +592,7 @@
      // ThemeObserver should be constructed before calling
      // OnExtensionServiceReady. Otherwise, the ThemeObserver won't be
      // constructed in time to observe the corresponding events.
-@@ -449,7 +448,7 @@ void ThemeService::SetTheme(const extensions::Extension* extension) {
+@@ -495,7 +494,7 @@ void ThemeService::SetTheme(const extensions::Extension* extension) {
  }
  
  void ThemeService::RevertToExtensionTheme(const std::string& extension_id) {
@@ -601,7 +601,7 @@
      return;
    }
    const auto* extension = extensions::ExtensionRegistry::Get(profile_)
-@@ -561,7 +560,7 @@ bool ThemeService::UsingPolicyTheme() const {
+@@ -642,7 +641,7 @@ bool ThemeService::UsingPolicyTheme() const {
  
  #if BUILDFLAG(ENABLE_EXTENSIONS)
  void ThemeService::RemoveUnusedThemes() {
@@ -610,25 +610,25 @@
      return;
    }
    // We do not want to garbage collect themes on startup (|ready_| is false).
-@@ -723,7 +722,7 @@ ui::ColorProviderKey ThemeService::GetColorProviderKey(
+@@ -838,7 +837,7 @@ ui::ColorProviderKey ThemeService::GetColorProviderKey(
      const ui::ColorProviderKey& base_key,
      const Profile* profile) const {
-   DCHECK(profile);
--  DCHECK_EQ(stateless_ ? profile : profile->GetOriginalProfile(), profile_);
-+  DCHECK_EQ(no_disk_ ? profile : profile->GetOriginalProfile(), profile_);
+   CHECK(profile, base::NotFatalUntil::M163);
+-  CHECK_EQ(stateless_ ? profile : profile->GetOriginalProfile(), profile_,
++  CHECK_EQ(no_disk_ ? profile : profile->GetOriginalProfile(), profile_,
+            base::NotFatalUntil::M163);
  
    ui::ColorProviderKey key = base_key;
-   const bool is_incognito = profile->IsIncognitoProfile();
-@@ -949,7 +948,7 @@ void ThemeService::ClearThemeData(bool reset_all_settings) {
+@@ -1076,7 +1075,7 @@ void ThemeService::ClearThemeData(bool reset_all_settings) {
  
    SwapThemeSupplier(nullptr);
    ClearThemePrefs();
 -  if (reset_all_settings && !stateless_) {
 +  if (reset_all_settings && !no_disk_) {
- #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN)
-     // This toggle is currently supported on ChromeOS and Windows and we only
-     // want platforms to set the value if they have a visible toggle.
-@@ -968,7 +967,7 @@ void ThemeService::ClearThemeData(bool reset_all_settings) {
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID)
+     // Reset `kBrowserFollowsSystemThemeColors` to its platform default (`true`
+     // on ChromeOS and Android, `false` on Windows) so full resets like "Reset
+@@ -1098,7 +1097,7 @@ void ThemeService::ClearThemeData(bool reset_all_settings) {
  }
  
  void ThemeService::InitFromPrefs() {
@@ -637,7 +637,7 @@
      // Configuration has no extension-asset or migration intake in this mode.
      // Keep the native providers, readiness, observers and live policy colors.
      set_ready();
-@@ -1086,7 +1085,7 @@ void ThemeService::SwapThemeSupplier(
+@@ -1216,7 +1215,7 @@ void ThemeService::SwapThemeSupplier(
  #if BUILDFLAG(ENABLE_EXTENSIONS)
  void ThemeService::DoSetTheme(const extensions::Extension* extension,
                                bool suppress_infobar) {
@@ -645,8 +645,8 @@
 +  if (no_disk_) {
      return;
    }
-   DCHECK(extension->is_theme());
-@@ -1097,7 +1096,7 @@ void ThemeService::DoSetTheme(const extensions::Extension* extension,
+   CHECK(extension->is_theme(), base::NotFatalUntil::M163);
+@@ -1228,7 +1227,7 @@ void ThemeService::DoSetTheme(const extensions::Extension* extension,
  }
  
  void ThemeService::OnExtensionServiceReady() {
@@ -655,7 +655,7 @@
      return;
    }
    if (!ready_) {
-@@ -1115,7 +1114,7 @@ void ThemeService::OnExtensionServiceReady() {
+@@ -1246,7 +1245,7 @@ void ThemeService::OnExtensionServiceReady() {
  }
  
  void ThemeService::MigrateTheme() {
@@ -664,7 +664,7 @@
      return;
    }
    TRACE_EVENT0("browser", "ThemeService::MigrateTheme");
-@@ -1144,7 +1143,7 @@ void ThemeService::MigrateTheme() {
+@@ -1275,7 +1274,7 @@ void ThemeService::MigrateTheme() {
  }
  void ThemeService::BuildFromExtension(const extensions::Extension* extension,
                                        bool suppress_infobar) {
@@ -673,7 +673,7 @@
      return;
    }
    build_extension_task_tracker_.TryCancelAll();
-@@ -1167,7 +1166,7 @@ void ThemeService::OnThemeBuiltFromExtension(
+@@ -1298,7 +1297,7 @@ void ThemeService::OnThemeBuiltFromExtension(
      const extensions::ExtensionId& extension_id,
      scoped_refptr<BrowserThemePack> pack,
      bool suppress_infobar) {
@@ -682,7 +682,7 @@
      return;
    }
    if (UsingPolicyTheme()) {
-@@ -1326,7 +1325,7 @@ void ThemeService::SetThemePrefsForColor(SkColor color) {
+@@ -1530,7 +1529,7 @@ void ThemeService::SetThemePrefsForColor(SkColor color) {
  #if BUILDFLAG(ENABLE_EXTENSIONS)
  void ThemeService::SetThemePrefsForExtension(
      const extensions::Extension* extension) {
@@ -691,7 +691,7 @@
      return;
    }
    ClearThemePrefs();
-@@ -1346,7 +1345,7 @@ void ThemeService::SetThemePrefsForExtension(
+@@ -1550,7 +1549,7 @@ void ThemeService::SetThemePrefsForExtension(
  }
  
  bool ThemeService::DisableExtension(const std::string& extension_id) {
@@ -702,7 +702,7 @@
    auto* registry = extensions::ExtensionRegistry::Get(profile_);
 --- a/chrome/browser/themes/theme_service.h
 +++ b/chrome/browser/themes/theme_service.h
-@@ -311,7 +311,7 @@ class ThemeService : public KeyedService,
+@@ -316,7 +316,7 @@ class ThemeService : public KeyedService,
  
    Profile* profile() const { return profile_; }
  
@@ -711,7 +711,7 @@
  
    void set_ready() {
      ready_ = true;
-@@ -425,7 +425,7 @@ class ThemeService : public KeyedService,
+@@ -458,7 +458,7 @@ class ThemeService : public KeyedService,
  #endif  // BUILDFLAG(ENABLE_EXTENSIONS)
  
    raw_ptr<Profile> profile_;
@@ -719,10 +719,10 @@
 +  const bool no_disk_;
    PrefChangeRegistrar pref_change_registrar_;
  
-   const raw_ref<const ThemeHelper> theme_helper_;
+   // Cached values of hot theme preferences to avoid repeated PrefService
 --- a/chrome/test/base/testing_profile.cc
 +++ b/chrome/test/base/testing_profile.cc
-@@ -353,8 +353,13 @@ TestingProfile::TestingProfile(
+@@ -356,8 +356,13 @@ TestingProfile::TestingProfile(
  
  void TestingProfile::Init(bool is_supervised_profile, CreateMode create_mode) {
    if (IsOffTheRecord()) {
@@ -756,7 +756,7 @@
  
 --- a/components/keyed_service/content/browser_context_keyed_service_factory.cc
 +++ b/components/keyed_service/content/browser_context_keyed_service_factory.cc
-@@ -104,7 +104,13 @@ BrowserContextKeyedServiceFactory::BuildServiceInstanceFor(
+@@ -108,7 +108,13 @@ BrowserContextKeyedServiceFactory::BuildServiceInstanceFor(
  void* BrowserContextKeyedServiceFactory::GetContextToUse(void* context) const {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    AssertContextWasntDestroyed(context);
@@ -773,7 +773,7 @@
  bool BrowserContextKeyedServiceFactory::ServiceIsCreatedWithContext() const {
 --- a/components/keyed_service/content/refcounted_browser_context_keyed_service_factory.cc
 +++ b/components/keyed_service/content/refcounted_browser_context_keyed_service_factory.cc
-@@ -106,7 +106,13 @@ void* RefcountedBrowserContextKeyedServiceFactory::GetContextToUse(
+@@ -111,7 +111,13 @@ void* RefcountedBrowserContextKeyedServiceFactory::GetContextToUse(
      void* context) const {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    AssertContextWasntDestroyed(context);
@@ -834,7 +834,7 @@
        ExtensionRegistry::Get(browser_context_));
 --- a/extensions/browser/extension_registrar.cc
 +++ b/extensions/browser/extension_registrar.cc
-@@ -1398,8 +1398,7 @@ void ExtensionRegistrar::OnStartedTrackingServiceWorkerInstance(
+@@ -1438,8 +1438,7 @@ void ExtensionRegistrar::OnStartedTrackingServiceWorkerInstance(
  }
  
  bool ExtensionRegistrar::CanAddExtension(const Extension* extension) const {

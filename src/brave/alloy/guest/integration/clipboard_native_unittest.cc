@@ -201,6 +201,37 @@ TEST_F(GuestClipboardNativeTest, NativeBookmarkEncodingAndSequenceArePreserved) 
   EXPECT_NE(clipboard_->GetSequenceNumber(kBuffer), before);
 }
 
+TEST(GuestClipboardLinksTest, SeveralLinksComeBackInOrder) {
+  const std::vector<ui::ClipboardUrlInfo> links = {
+      {.url = GURL("https://one.test/"), .title = u"One\nline"},
+      {.url = GURL("https://two.test/"), .title = u""},
+      {.url = GURL("https://three.test/"), .title = u"\u4e09"}};
+  const auto read = content::AlloyGuestClipboard::DecodeLinks(
+      content::AlloyGuestClipboard::EncodeLinks(links));
+  ASSERT_EQ(read.size(), 3u);
+  EXPECT_EQ(read[0].url, links[0].url);
+  // A line break in a title must not turn into another link.
+  EXPECT_EQ(read[0].title, u"One line");
+  EXPECT_EQ(read[1].url, links[1].url);
+  EXPECT_EQ(read[1].title, u"");
+  EXPECT_EQ(read[2].url, links[2].url);
+  EXPECT_EQ(read[2].title, links[2].title);
+}
+
+TEST(GuestClipboardLinksTest, WhatIsNotALinkIsSkipped) {
+  const std::vector<ui::ClipboardUrlInfo> links = {
+      {.url = GURL(), .title = u"no address"},
+      {.url = GURL("https://two.test/"), .title = u"Two"}};
+  const auto read = content::AlloyGuestClipboard::DecodeLinks(
+      content::AlloyGuestClipboard::EncodeLinks(links));
+  ASSERT_EQ(read.size(), 1u);
+  EXPECT_EQ(read[0].title, u"Two");
+  EXPECT_TRUE(content::AlloyGuestClipboard::EncodeLinks({}).empty());
+  EXPECT_TRUE(content::AlloyGuestClipboard::DecodeLinks("").empty());
+  // Half a UTF-16 unit is not text.
+  EXPECT_TRUE(content::AlloyGuestClipboard::DecodeLinks("abc").empty());
+}
+
 TEST_F(GuestClipboardNativeTest, ReviewSequenceChangeCannotLabelNewBytesWithOldPolicyIdentity) {
   base::test::TestFuture<bool> sequence;
   clipboard_->RefreshSequence(kBuffer, sequence.GetCallback()); ASSERT_TRUE(sequence.Get());

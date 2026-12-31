@@ -1,0 +1,120 @@
+diff --git a/components/password_manager/core/browser/features/password_features.cc b/components/password_manager/core/browser/features/password_features.cc
+--- a/components/password_manager/core/browser/features/password_features.cc
++++ b/components/password_manager/core/browser/features/password_features.cc
+@@ -122,7 +122,8 @@ BASE_FEATURE(kTrustedVaultDesktopUnlock, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kMarkAllCredentialsAsLeaked, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+-BASE_FEATURE(kOtpPhishGuard, base::FEATURE_ENABLED_BY_DEFAULT);
++// Off in Alloy: it reports pages with a one-time password field to Google.
++BASE_FEATURE(kOtpPhishGuard, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kPasswordBlockInsecureContent, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+diff --git a/components/policy/core/browser/browser_policy_connector.cc b/components/policy/core/browser/browser_policy_connector.cc
+--- a/components/policy/core/browser/browser_policy_connector.cc
++++ b/components/policy/core/browser/browser_policy_connector.cc
+@@ -102,21 +102,8 @@ void BrowserPolicyConnector::InitInternal(
+           base::SingleThreadTaskRunner::GetCurrentDefault());
+   policy_statistics_collector_->Initialize();
+ 
+-  // `NetworkNameCache` creates a ThreadPool task runner in its constructor,
+-  // which DCHECKs if no `base::ThreadPoolInstance` exists. That is always the
+-  // case in the browser, but tests that call `Init()` under a
+-  // `SingleThreadTaskEnvironment` have no ThreadPool; skip the cache there.
+-  // Reporting requests then omit the network name.
+-  if (device_management_service_ &&
+-      base::FeatureList::IsEnabled(kUseCachedNetworkName)) {
+-    if (base::ThreadPoolInstance::Get()) {
+-      device_management_service_->SetNetworkNameCache(
+-          std::make_unique<NetworkNameCache>(
+-              base::PassKey<BrowserPolicyConnector>()));
+-    } else {
+-      CHECK_IS_TEST();
+-    }
+-  }
++  // Alloy creates no `NetworkNameCache`: it would read the name of the Wi-Fi
++  // network at start and at every change, for reports Alloy does not send.
+ }
+ 
+ void BrowserPolicyConnector::Shutdown() {
+diff --git a/content/browser/cross_origin_storage/cross_origin_storage_registry.cc b/content/browser/cross_origin_storage/cross_origin_storage_registry.cc
+--- a/content/browser/cross_origin_storage/cross_origin_storage_registry.cc
++++ b/content/browser/cross_origin_storage/cross_origin_storage_registry.cc
+@@ -576,6 +576,14 @@ CrossOriginStorageRegistry::GetOrCreateForBrowserContext(
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
+   CHECK(browser_context);
+ 
++  // Never in Alloy, with any feature list: one store shared by all sites, in
++  // plain files of the profile's folder, that no site record knows. Every
++  // manager for frames and workers fails without a registry.
++  constexpr bool kCrossOriginStorageAllowed = false;
++  if (!kCrossOriginStorageAllowed) {
++    return nullptr;
++  }
++
+   auto* existing = static_cast<CrossOriginStorageRegistry*>(
+       browser_context->GetUserData(kUserDataKey));
+   if (existing) {
+diff --git a/content/browser/devtools/protocol/network_handler.cc b/content/browser/devtools/protocol/network_handler.cc
+--- a/content/browser/devtools/protocol/network_handler.cc
++++ b/content/browser/devtools/protocol/network_handler.cc
+@@ -161,9 +161,10 @@ base::WeakPtr<StoragePartitionImpl> GetWeakStoragePartition(
+              : nullptr;
+ }
+ 
++// Never in Alloy, with any feature list, see
++// NetworkContext::SetSocketLayerNetworkConditions().
+ bool IsSocketLayerNetworkThrottlingEnabled() {
+-  return base::FeatureList::IsEnabled(
+-      network::features::kSocketLayerNetworkThrottling);
++  return false;
+ }
+ 
+ bool AreValidSocketLayerThrottlingValues(double latency_ms,
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -2480,6 +2480,11 @@ std::optional<uint64_t> ThroughputToBytesPerSec(double bytes_per_second) {
+                             base::saturated_cast<uint64_t>(bytes_per_second));
+ }
+ 
++// Never in Alloy, with any feature list: each isolated session has its own
++// sockets, server properties and cache, which the network guard and the removal
++// of a site do not reach. DevTools throttles requests instead.
++constexpr bool kIsolatedSessionsAllowed = false;
++
+ }  // namespace
+ 
+ void NetworkContext::SetSocketLayerNetworkConditions(
+@@ -2489,6 +2494,10 @@ void NetworkContext::SetSocketLayerNetworkConditions(
+     base::TimeDelta latency,
+     double download_throughput_bytes_per_second,
+     double upload_throughput_bytes_per_second) {
++  if (!kIsolatedSessionsAllowed) {
++    return;
++  }
++
+   // Reject nonsensical inputs up front rather than crash deeper in the
+   // stack (the delayed sockets CHECK a non-negative latency and a positive
+   // throttle byte rate). Per the mojom contract, invalid calls are ignored
+diff --git a/services/network/throttling/throttling_controller.cc b/services/network/throttling/throttling_controller.cc
+--- a/services/network/throttling/throttling_controller.cc
++++ b/services/network/throttling/throttling_controller.cc
+@@ -29,13 +29,9 @@ namespace {
+ // rule id. P2P sockets aren't throttled at the socket layer, so they still
+ // apply all of the conditions.
+ NetworkConditions GetRequestConditions(const NetworkConditions& conditions) {
+-  if (!base::FeatureList::IsEnabled(features::kSocketLayerNetworkThrottling)) {
+-    return conditions;
+-  }
+-  return NetworkConditions(conditions.offline(), /*latency=*/0,
+-                           /*download_throughput=*/0, /*upload_throughput=*/0,
+-                           /*packet_loss=*/0, /*packet_queue_length=*/0,
+-                           /*packet_reordering=*/false, conditions.rule_id());
++  // Alloy never throttles sockets, see
++  // NetworkContext::SetSocketLayerNetworkConditions().
++  return conditions;
+ }
+ 
+ }  // namespace

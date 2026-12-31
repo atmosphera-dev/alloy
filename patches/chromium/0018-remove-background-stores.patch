@@ -1,3 +1,75 @@
+diff --git a/brave/chromium_src/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/brave/chromium_src/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
+--- a/brave/chromium_src/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
++++ b/brave/chromium_src/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
+@@ -8,7 +8,6 @@
+ #include <memory>
+ #include <string>
+ #include <utility>
+-#include <vector>
+ 
+ #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -17,9 +16,6 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_key.h"
+ #include "chrome/browser/transition_manager/full_browser_transition_manager.h"
+-#include "components/image_fetcher/core/cache/image_data_store.h"
+-#include "components/image_fetcher/core/cache/image_store_types.h"
+-#include "components/image_fetcher/core/image_fetcher_types.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "services/network/public/cpp/cross_thread_pending_shared_url_loader_factory.h"
+ #include "services/network/public/cpp/resource_request.h"
+@@ -103,50 +99,6 @@ class OffTheRecordProfileURLLoaderFactory
+   base::WeakPtrFactory<OffTheRecordProfileURLLoaderFactory> weak_factory_{this};
+ };
+ 
+-// An image data store that holds nothing. An off-the-record key keeps the
+-// regular profile's path, so its disk store would read the regular profile's
+-// cached images.
+-class EmptyImageDataStore : public image_fetcher::ImageDataStore {
+- public:
+-  EmptyImageDataStore() = default;
+-  EmptyImageDataStore(const EmptyImageDataStore&) = delete;
+-  EmptyImageDataStore& operator=(const EmptyImageDataStore&) = delete;
+-  ~EmptyImageDataStore() override = default;
+-
+-  // image_fetcher::ImageDataStore:
+-  void Initialize(base::OnceClosure callback) override {
+-    initialized_ = true;
+-    std::move(callback).Run();
+-  }
+-  bool IsInitialized() override { return initialized_; }
+-  void SaveImage(const std::string& key,
+-                 image_fetcher::ImageData image_data,
+-                 bool needs_transcoding) override {}
+-  void LoadImage(const std::string& key,
+-                 bool needs_transcoding,
+-                 image_fetcher::ImageDataCallback callback) override {
+-    std::move(callback).Run(/*needs_transcoding=*/false, std::string());
+-  }
+-  void DeleteImage(const std::string& key) override {}
+-  void GetAllKeys(image_fetcher::StoreKeysCallback callback) override {
+-    std::move(callback).Run(std::vector<std::string>());
+-  }
+-
+- private:
+-  bool initialized_ = false;
+-};
+-
+-// Off-the-record keys get an image data store that holds nothing, and regular
+-// keys keep `disk_store`.
+-std::unique_ptr<image_fetcher::ImageDataStore> MaybeReplaceDataStore(
+-    SimpleFactoryKey* key,
+-    std::unique_ptr<image_fetcher::ImageDataStore> disk_store) {
+-  if (key->IsOffTheRecord()) {
+-    return std::make_unique<EmptyImageDataStore>();
+-  }
+-  return disk_store;
+-}
+-
+ // An off-the-record profile's fetches go through its own network context, so
+ // they stay in its network partition and, in a Tor window, go through Tor.
+ scoped_refptr<network::SharedURLLoaderFactory> MaybeGetOffTheRecordFactory(
 diff --git a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
 --- a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
 +++ b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
@@ -49,7 +121,7 @@ diff --git a/chrome/browser/download/background_download_service_factory.cc b/ch
 diff --git a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
 --- a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
 +++ b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
-@@ -60,14 +60,8 @@ CertificateProvisioningServiceFactory::GetForProfile(Profile* profile) {
+@@ -65,14 +65,8 @@ CertificateProvisioningServiceFactory::GetForProfile(Profile* profile) {
  }
  
  CertificateProvisioningServiceFactory::CertificateProvisioningServiceFactory()
@@ -65,7 +137,7 @@ diff --git a/chrome/browser/enterprise/client_certificates/certificate_provision
 +                                 ProfileSelections::BuildNoProfilesSelected()) {
    DependsOn(CertificateStoreFactory::GetInstance());
    DependsOn(enterprise::ProfileIdServiceFactory::GetInstance());
- }
+ #if !BUILDFLAG(IS_CHROMEOS)
 diff --git a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
 --- a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
 +++ b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
@@ -89,7 +161,7 @@ diff --git a/chrome/browser/enterprise/client_certificates/certificate_store_fac
 diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
 --- a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
 +++ b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
-@@ -50,23 +50,11 @@ ExtensionGCMAppHandler::GetFactoryInstance() {
+@@ -52,23 +52,11 @@ ExtensionGCMAppHandler::GetFactoryInstance() {
  }
  
  ExtensionGCMAppHandler::ExtensionGCMAppHandler(content::BrowserContext* context)
@@ -118,7 +190,7 @@ diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc b/ch
 diff --git a/chrome/browser/extensions/api/gcm/gcm_api.cc b/chrome/browser/extensions/api/gcm/gcm_api.cc
 --- a/chrome/browser/extensions/api/gcm/gcm_api.cc
 +++ b/chrome/browser/extensions/api/gcm/gcm_api.cc
-@@ -90,15 +90,8 @@ bool GcmApiFunction::PreRunValidation(std::string* error) {
+@@ -108,15 +108,8 @@ bool GcmApiFunction::PreRunValidation(std::string* error) {
  }
  
  bool GcmApiFunction::IsGcmApiEnabled(std::string* error) const {
@@ -155,7 +227,7 @@ diff --git a/chrome/browser/extensions/api/instance_id/instance_id_api.cc b/chro
 diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/gcm/gcm_profile_service_factory.cc
 --- a/chrome/browser/gcm/gcm_profile_service_factory.cc
 +++ b/chrome/browser/gcm/gcm_profile_service_factory.cc
-@@ -136,15 +136,9 @@ GCMProfileServiceFactory* GCMProfileServiceFactory::GetInstance() {
+@@ -123,15 +123,9 @@ GCMProfileServiceFactory* GCMProfileServiceFactory::GetInstance() {
  }
  
  GCMProfileServiceFactory::GCMProfileServiceFactory()
@@ -216,7 +288,7 @@ diff --git a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/chr
  image_fetcher::ImageFetcherService* GetImageFetcherService(
      SimpleFactoryKey* key) {
    return ImageFetcherServiceFactory::GetForKey(key);
-@@ -92,39 +85,14 @@ ImageFetcherServiceFactory::~ImageFetcherServiceFactory() = default;
+@@ -92,41 +85,15 @@ ImageFetcherServiceFactory::~ImageFetcherServiceFactory() = default;
  std::unique_ptr<KeyedService>
  ImageFetcherServiceFactory::BuildServiceInstanceFor(
      SimpleFactoryKey* key) const {
@@ -232,18 +304,20 @@ diff --git a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/chr
 -      std::make_unique<image_fetcher::ImageMetadataStoreLevelDB>(
 -          profile_key->GetProtoDatabaseProvider(), cache_path, task_runner,
 -          clock);
--  auto data_store = std::make_unique<image_fetcher::ImageDataStoreDisk>(
--      cache_path, task_runner);
+-  auto data_store = MaybeReplaceDataStore(
+-      key, std::make_unique<image_fetcher::ImageDataStoreDisk>(
+-      cache_path, task_runner));
 -
 -  scoped_refptr<image_fetcher::ImageCache> image_cache =
 -      base::MakeRefCounted<image_fetcher::ImageCache>(
 -          std::move(data_store), std::move(metadata_store),
 -          profile_key->GetPrefs(), clock, task_runner);
 -
-   scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory;
+   scoped_refptr<network::SharedURLLoaderFactory> url_loader_factory =
+       MaybeGetOffTheRecordFactory(key);
 -  // Network is null for some tests, may be removable after
 -  // https://crbug.com/40634772.
-   if (SystemNetworkContextManager::GetInstance()) {
+   if (!url_loader_factory && SystemNetworkContextManager::GetInstance()) {
      url_loader_factory =
          SystemNetworkContextManager::GetInstance()->GetSharedURLLoaderFactory();
    }
@@ -453,7 +527,7 @@ diff --git a/chrome/browser/sync/data_type_store_service_factory.cc b/chrome/bro
 diff --git a/chrome/browser/sync/sync_invalidations_service_factory.cc b/chrome/browser/sync/sync_invalidations_service_factory.cc
 --- a/chrome/browser/sync/sync_invalidations_service_factory.cc
 +++ b/chrome/browser/sync/sync_invalidations_service_factory.cc
-@@ -12,6 +12,30 @@
+@@ -12,6 +12,32 @@
  #include "components/gcm_driver/instance_id/instance_id_profile_service.h"
  #include "components/sync/invalidations/sync_invalidations_service_impl.h"
  
@@ -479,12 +553,14 @@ diff --git a/chrome/browser/sync/sync_invalidations_service_factory.cc b/chrome/
 +  void SetInterestedDataTypes(const syncer::DataTypeSet&) override {}
 +  void SetCommittedAdditionalInterestedDataTypesCallback(
 +      InterestedDataTypesAppliedCallback) override {}
++  // There is never a connection, and then no answer is due.
++  void WaitForInitialConnectionReady(base::OnceClosure) override {}
 +};
 +}  // namespace
  syncer::SyncInvalidationsService*
  SyncInvalidationsServiceFactory::GetForProfile(Profile* profile) {
    return static_cast<syncer::SyncInvalidationsService*>(
-@@ -41,13 +65,5 @@ SyncInvalidationsServiceFactory::~SyncInvalidationsServiceFactory() = default;
+@@ -41,13 +67,5 @@ SyncInvalidationsServiceFactory::~SyncInvalidationsServiceFactory() = default;
  std::unique_ptr<KeyedService>
  SyncInvalidationsServiceFactory::BuildServiceInstanceForBrowserContext(
      content::BrowserContext* context) const {
@@ -502,7 +578,7 @@ diff --git a/chrome/browser/sync/sync_invalidations_service_factory.cc b/chrome/
 diff --git a/chrome/browser/sync/sync_service_factory.cc b/chrome/browser/sync/sync_service_factory.cc
 --- a/chrome/browser/sync/sync_service_factory.cc
 +++ b/chrome/browser/sync/sync_service_factory.cc
-@@ -543,12 +543,8 @@ SyncServiceFactory::GetAsSyncServiceImplForProfileForTesting(Profile* profile) {
+@@ -539,12 +539,8 @@ SyncServiceFactory::GetAsSyncServiceImplForProfileForTesting(Profile* profile) {
  }
  
  SyncServiceFactory::SyncServiceFactory()
@@ -520,7 +596,7 @@ diff --git a/chrome/browser/sync/sync_service_factory.cc b/chrome/browser/sync/s
 diff --git a/chrome/browser/web_applications/web_app_utils.cc b/chrome/browser/web_applications/web_app_utils.cc
 --- a/chrome/browser/web_applications/web_app_utils.cc
 +++ b/chrome/browser/web_applications/web_app_utils.cc
-@@ -213,32 +213,7 @@ constexpr base::FilePath::CharType kTempDirectoryName[] =
+@@ -212,32 +212,7 @@ constexpr base::FilePath::CharType kTempDirectoryName[] =
      FILE_PATH_LITERAL("Temp");
  
  bool AreWebAppsEnabled(Profile* profile) {
@@ -627,7 +703,7 @@ diff --git a/components/update_client/crx_cache.cc b/components/update_client/cr
 diff --git a/components/value_store/value_store_factory_impl.cc b/components/value_store/value_store_factory_impl.cc
 --- a/components/value_store/value_store_factory_impl.cc
 +++ b/components/value_store/value_store_factory_impl.cc
-@@ -11,6 +11,52 @@
+@@ -11,6 +11,55 @@
  #include "components/value_store/leveldb_value_store.h"
  
  namespace value_store {
@@ -645,7 +721,7 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
 +         name == FILE_PATH_LITERAL("Sync Extension Settings") ||
 +         name == FILE_PATH_LITERAL("Managed Extension Settings");
 +}
-+class NoStoreExtensionValues final : public ValueStore {
++class NoStoreExtensionValues final : public QuotaEnforcer {
 + public:
 +  size_t GetBytesInUse(const std::string&) override { return 0; }
 +  size_t GetBytesInUse(const std::vector<std::string>&) override { return 0; }
@@ -670,6 +746,9 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
 +  }
 +  WriteResult Clear() override { return Disabled(); }
 +
++ protected:
++  bool CalculateUsage() override { return true; }
++
 + private:
 +  static WriteResult Disabled() {
 +    return WriteResult(
@@ -680,8 +759,8 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
  
  ValueStoreFactoryImpl::ValueStoreFactoryImpl(const base::FilePath& profile_path)
      : profile_path_(profile_path) {}
-@@ -26,15 +72,24 @@ base::FilePath ValueStoreFactoryImpl::GetDBPath(
- std::unique_ptr<ValueStore> ValueStoreFactoryImpl::CreateValueStore(
+@@ -26,15 +75,24 @@ base::FilePath ValueStoreFactoryImpl::GetDBPath(
+ std::unique_ptr<QuotaEnforcer> ValueStoreFactoryImpl::CreateValueStore(
      const base::FilePath& directory,
      const std::string& uma_client_name) {
 +  if (IsRemovedExtensionStore(directory)) {
@@ -708,7 +787,7 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
 diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b/content/browser/background_fetch/background_fetch_service_impl.cc
 --- a/content/browser/background_fetch/background_fetch_service_impl.cc
 +++ b/content/browser/background_fetch/background_fetch_service_impl.cc
-@@ -38,39 +38,7 @@ void BackgroundFetchServiceImpl::CreateForWorker(
+@@ -41,39 +41,7 @@ void BackgroundFetchServiceImpl::CreateForWorker(
      const net::NetworkIsolationKey& network_isolation_key,
      const ServiceWorkerVersionBaseInfo& info,
      mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
@@ -748,7 +827,7 @@ diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b
  }
  
  // static
-@@ -79,33 +47,6 @@ void BackgroundFetchServiceImpl::CreateForFrame(
+@@ -82,33 +50,6 @@ void BackgroundFetchServiceImpl::CreateForFrame(
      mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M158);
    CHECK(render_frame_host, base::NotFatalUntil::M158);
@@ -785,7 +864,7 @@ diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b
 diff --git a/content/browser/browser_context.cc b/content/browser/browser_context.cc
 --- a/content/browser/browser_context.cc
 +++ b/content/browser/browser_context.cc
-@@ -72,6 +72,25 @@
+@@ -73,6 +73,25 @@
  #include "url/gurl.h"
  
  namespace content {
@@ -811,7 +890,7 @@ diff --git a/content/browser/browser_context.cc b/content/browser/browser_contex
  
  class PrefetchService;
  class PrefetchServiceDelegate;
-@@ -469,25 +488,8 @@ variations::VariationsClient* BrowserContext::GetVariationsClient() {
+@@ -487,25 +506,8 @@ variations::VariationsClient* BrowserContext::GetVariationsClient() {
  std::unique_ptr<media::VideoDecodePerfHistory>
  BrowserContext::CreateVideoDecodePerfHistory() {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
@@ -842,7 +921,7 @@ diff --git a/content/browser/browser_context.cc b/content/browser/browser_contex
 diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
 --- a/content/browser/browser_context_impl.cc
 +++ b/content/browser/browser_context_impl.cc
-@@ -55,6 +55,29 @@
+@@ -57,6 +57,29 @@
  #endif
  
  namespace content {
@@ -872,7 +951,7 @@ diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_c
  
  namespace {
  
-@@ -244,19 +267,9 @@ media::VideoDecodePerfHistory* BrowserContextImpl::GetVideoDecodePerfHistory() {
+@@ -250,19 +273,9 @@ media::VideoDecodePerfHistory* BrowserContextImpl::GetVideoDecodePerfHistory() {
  
  std::unique_ptr<media::WebrtcVideoPerfHistory>
  BrowserContextImpl::CreateWebrtcVideoPerfHistory() {
@@ -897,7 +976,7 @@ diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_c
 diff --git a/content/browser/media/cdm_registry_impl.cc b/content/browser/media/cdm_registry_impl.cc
 --- a/content/browser/media/cdm_registry_impl.cc
 +++ b/content/browser/media/cdm_registry_impl.cc
-@@ -478,6 +478,7 @@ media::CdmCapabilityOrStatus CdmRegistryImpl::GetCapabilityOrStatus(
+@@ -447,6 +447,7 @@ media::CdmCapabilityOrStatus CdmRegistryImpl::GetCapabilityOrStatus(
    }
  
    if (capability.has_value()) {
@@ -908,7 +987,7 @@ diff --git a/content/browser/media/cdm_registry_impl.cc b/content/browser/media/
 diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/media/media_interface_proxy.cc
 --- a/content/browser/media/media_interface_proxy.cc
 +++ b/content/browser/media/media_interface_proxy.cc
-@@ -541,8 +541,10 @@ void MediaInterfaceProxy::CreateMediaFoundationRenderer(
+@@ -550,8 +550,10 @@ void MediaInterfaceProxy::CreateMediaFoundationRenderer(
  }
  #endif  // BUILDFLAG(IS_WIN)
  
@@ -923,7 +1002,7 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
 diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -1504,10 +1504,6 @@ void StoragePartitionImpl::Initialize(
+@@ -1515,10 +1515,6 @@ void StoragePartitionImpl::Initialize(
    content_index_context_ = base::MakeRefCounted<ContentIndexContextImpl>(
        browser_context_, service_worker_context_);
  
@@ -934,7 +1013,7 @@ diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage
    background_sync_context_ = base::MakeRefCounted<BackgroundSyncContextImpl>();
    background_sync_context_->Init(service_worker_context_,
                                   *devtools_background_services_context_.get());
-@@ -1595,15 +1591,7 @@ void StoragePartitionImpl::Initialize(
+@@ -1607,15 +1603,7 @@ void StoragePartitionImpl::Initialize(
    font_access_manager_ = FontAccessManager::Create();
  
  #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
@@ -968,7 +1047,66 @@ diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/sto
 diff --git a/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc b/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
 --- a/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
 +++ b/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
-@@ -115,46 +115,7 @@ DeclarativeNetRequestUpdateDynamicRulesFunction::
+@@ -83,58 +83,6 @@ void FilterRules(std::vector<dnr_api::Rule>& rules,
+   }
+ }
+ 
+-// Reads the dynamic rules from `source`, filters them with `filter`, and
+-// serializes them as a UTF-8 JSON array in a `BigBuffer` ready to be forwarded
+-// via Mojo without extra work on the UI thread. Returns `std::nullopt` on
+-// errors that should be reported to the caller. Must run on the extension file
+-// task runner.
+-std::optional<mojo_base::BigBuffer> ReadAndSerializeDynamicRules(
+-    const declarative_net_request::FileBackedRulesetSource& source,
+-    std::optional<dnr_api::GetRulesFilter> filter) {
+-  using Status = declarative_net_request::ReadJSONRulesResult::Status;
+-
+-  // TODO(crbug.com/568824848): Stream `source` one `dnr_api::Rule` at a time
+-  // directly into the `BigBuffer`, instead of holding all parsed `Rule`s and
+-  // `json` in memory before copying `json` into the `BigBuffer`.
+-  declarative_net_request::ReadJSONRulesResult read_json_result =
+-      source.ReadJSONRules();
+-  LogReadDynamicRulesStatus(read_json_result.status);
+-
+-  // Same as in OnDynamicRulesFetchedAsRuleArray(): a read error is probably
+-  // transient, whereas other errors denote corruption and produce an empty
+-  // list.
+-  if (read_json_result.status == Status::kFileReadError ||
+-      read_json_result.status == Status::kRulesetFileSizeLimitExceeded) {
+-    return std::nullopt;
+-  }
+-
+-  if (filter) {
+-    FilterRules(read_json_result.rules, *filter);
+-  }
+-
+-  // Serialize rules one at a time to avoid building a base::Value for all
+-  // rules. When unfiltered, reserve `json_file_size` (Chrome writes
+-  // `rules.json` with the same `Rule::ToValue()` + `base::WriteJson()`
+-  // encoding); skip reserving when filtering by `rule_ids` to avoid
+-  // over-allocating.
+-  std::string json;
+-  if ((!filter || !filter->rule_ids) && !read_json_result.rules.empty()) {
+-    json.reserve(read_json_result.json_file_size);
+-  }
+-  // Append directly to `json` instead of using `base::JoinString()`, which
+-  // would hold all per-rule strings in memory alongside the joined output.
+-  json += '[';
+-  for (const dnr_api::Rule& rule : read_json_result.rules) {
+-    if (json.size() > 1) {
+-      json += ',';
+-    }
+-    json += base::WriteJson(rule.ToValue()).value();
+-  }
+-  json += ']';
+-  read_json_result = {};
+-  return mojo_base::BigBuffer(base::as_byte_span(json));
+-}
+-
+ // Returns if the first action in `actions` will intercept the request (i.e.
+ // block or redirect it).
+ // Note: If `actions` contains more than one action, then it's guaranteed to be
+@@ -180,46 +128,7 @@ DeclarativeNetRequestUpdateDynamicRulesFunction::
  
  ExtensionFunction::ResponseAction
  DeclarativeNetRequestUpdateDynamicRulesFunction::Run() {
@@ -1016,7 +1154,7 @@ diff --git a/extensions/browser/api/declarative_net_request/declarative_net_requ
  }
  
  void DeclarativeNetRequestUpdateDynamicRulesFunction::OnDynamicRulesUpdated(
-@@ -175,26 +136,8 @@ DeclarativeNetRequestGetDynamicRulesFunction::
+@@ -240,37 +149,8 @@ DeclarativeNetRequestGetDynamicRulesFunction::
  
  ExtensionFunction::ResponseAction
  DeclarativeNetRequestGetDynamicRulesFunction::Run() {
@@ -1028,23 +1166,34 @@ diff --git a/extensions/browser/api/declarative_net_request/declarative_net_requ
 -  auto source = declarative_net_request::FileBackedRulesetSource::CreateDynamic(
 -      browser_context(), extension()->id());
 -
--  auto read_dynamic_rules = base::BindOnce(
--      [](const declarative_net_request::FileBackedRulesetSource& source) {
--        return source.ReadJSONRules();
--      },
--      std::move(source));
+-  if (base::FeatureList::IsEnabled(
+-          extensions_features::kExtensionGetDynamicRulesOffThread)) {
+-    GetExtensionFileTaskRunner()->PostTaskAndReplyWithResult(
+-        FROM_HERE,
+-        base::BindOnce(&ReadAndSerializeDynamicRules, std::move(source),
+-                       std::move(params->filter)),
+-        base::BindOnce(&DeclarativeNetRequestGetDynamicRulesFunction::
+-                           OnDynamicRulesFetchedAsJSONBuffer,
+-                       this));
+-  } else {
+-    auto read_dynamic_rules = base::BindOnce(
+-        [](const declarative_net_request::FileBackedRulesetSource& source) {
+-          return source.ReadJSONRules();
+-        },
+-        std::move(source));
 -
--  GetExtensionFileTaskRunner()->PostTaskAndReplyWithResult(
--      FROM_HERE, std::move(read_dynamic_rules),
--      base::BindOnce(
--          &DeclarativeNetRequestGetDynamicRulesFunction::OnDynamicRulesFetched,
--          this, std::move(params).value()));
+-    GetExtensionFileTaskRunner()->PostTaskAndReplyWithResult(
+-        FROM_HERE, std::move(read_dynamic_rules),
+-        base::BindOnce(&DeclarativeNetRequestGetDynamicRulesFunction::
+-                           OnDynamicRulesFetchedAsRuleArray,
+-                       this, std::move(params).value()));
+-  }
 -  return RespondLater();
 +  return RespondNow(
 +      ArgumentList(dnr_api::GetDynamicRules::Results::Create({})));
  }
  
- void DeclarativeNetRequestGetDynamicRulesFunction::OnDynamicRulesFetched(
+ void DeclarativeNetRequestGetDynamicRulesFunction::
 diff --git a/extensions/browser/api/declarative_net_request/prefs_helper.cc b/extensions/browser/api/declarative_net_request/prefs_helper.cc
 --- a/extensions/browser/api/declarative_net_request/prefs_helper.cc
 +++ b/extensions/browser/api/declarative_net_request/prefs_helper.cc

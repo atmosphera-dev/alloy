@@ -168,6 +168,26 @@ def expected_cef_baseline(composition, cef_only=False):
     return baseline
 
 
+def check_replaced_files(overlays, replaced, upstream_has):
+    """Refuse files in src/ that no longer sit on the upstream file they replace.
+
+    When upstream moves such a file, ours stays behind at the old path, conflicts
+    with nothing, and upstream's own version is built. `replaced_files` in
+    series.json names every file that replaces one, so a move cannot pass."""
+    if (not isinstance(replaced, list) or not all(isinstance(name, str) for name in replaced)
+            or len(set(replaced)) != len(replaced)):
+        raise RuntimeError('series.json: replaced_files must be a list of different paths')
+    faults = [f'{name}: listed, but not in src/' for name in replaced if name not in overlays]
+    for name in overlays:
+        if name in replaced and not upstream_has(name):
+            faults.append(f'{name}: upstream has no such file any more (moved or removed)')
+        elif name not in replaced and upstream_has(name):
+            faults.append(f'{name}: replaces an upstream file, but is not listed')
+    if faults:
+        raise RuntimeError('Files of src/ and upstream do not agree (replaced_files in series.json):\n  '
+                           + '\n  '.join(sorted(faults)))
+
+
 def cef_apply_totals(counts, total_cef, cef_only):
     clean_or_offset = counts.get('clean', 0) + counts.get('offset', 0)
     return dict(applied=clean_or_offset if cef_only else total_cef,
@@ -471,6 +491,9 @@ def apply(args):
                 if name not in state['baseline']:
                     state['baseline'][name] = capture(target(ROOT, name))
             atomic_json(state_path, state)
+            if overlays:
+                check_replaced_files(overlays, composition.get('replaced_files'),
+                                     lambda name: state['baseline'][name] is not None)
             with tempfile.TemporaryDirectory(prefix='render-', dir=STATE) as tmp:
                 mirror = Path(tmp)
                 for rel in sorted(repo_roots):

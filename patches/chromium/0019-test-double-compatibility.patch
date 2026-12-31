@@ -1,6 +1,6 @@
 --- a/chrome/browser/apps/platform_apps/app_browsertest.cc
 +++ b/chrome/browser/apps/platform_apps/app_browsertest.cc
-@@ -117,6 +117,8 @@
+@@ -117,6 +117,8 @@ class PlatformAppContextMenu : public RenderViewContextMenu {
    }
  
    void Show() override {}
@@ -20,7 +20,7 @@
  #include "chrome/common/chrome_paths.h"
  #include "content/public/test/browser_task_environment.h"
  #include "testing/gmock/include/gmock/gmock.h"
-@@ -64,12 +66,27 @@
+@@ -64,12 +66,27 @@ TEST_F(BrowserDMTokenStorageLinuxTest, InitEnrollmentToken) {
    base::ScopedTempDir fake_policy_dir;
  
    ASSERT_TRUE(fake_policy_dir.CreateUniqueTempDir());
@@ -52,7 +52,7 @@
  
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu_test_util.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu_test_util.cc
-@@ -114,6 +114,11 @@
+@@ -114,6 +114,11 @@ BrowserWindowInterface* TestRenderViewContextMenu::GetBrowser() const {
  void TestRenderViewContextMenu::Show() {
  }
  
@@ -66,7 +66,7 @@
      const {
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu_test_util.h
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu_test_util.h
-@@ -120,6 +120,7 @@
+@@ -120,6 +120,7 @@ class TestRenderViewContextMenu : public RenderViewContextMenu {
  
    // RenderViewContextMenu:
    void Show() override;
@@ -96,7 +96,7 @@
  }
 --- a/chrome/browser/ui/browser_window/test/mock_browser_window_interface.h
 +++ b/chrome/browser/ui/browser_window/test/mock_browser_window_interface.h
-@@ -74,6 +74,7 @@
+@@ -75,6 +75,7 @@ class MockBrowserWindowInterface : public BrowserWindowInterface {
                (tabs::TabInterface * tab_interface),
                (override));
    MOCK_METHOD(bool, IsActive, (), (const, override));
@@ -106,7 +106,7 @@
                (DidBecomeActiveCallback callback),
 --- a/chrome/test/base/BUILD.gn
 +++ b/chrome/test/base/BUILD.gn
-@@ -199,6 +199,7 @@
+@@ -238,6 +238,7 @@ source_set("test_launcher_utils") {
    ]
    public_deps = [ "//base" ]
    deps = [
@@ -125,7 +125,7 @@
  #include "chrome/common/chrome_paths.h"
  #include "chrome/common/chrome_switches.h"
  #include "chrome/common/url_constants.h"
-@@ -136,8 +138,13 @@
+@@ -136,8 +138,13 @@ bool OverrideUserDataDir(const base::FilePath& user_data_dir) {
    // Also make sure that the machine policy directory is inside the clear
    // profile. Otherwise the machine's policies could affect tests.
    base::FilePath policy_files = user_data_dir.AppendASCII("policies");
@@ -141,7 +141,7 @@
    return success;
 --- a/chrome/test/base/testing_browser_process.cc
 +++ b/chrome/test/base/testing_browser_process.cc
-@@ -422,7 +422,10 @@
+@@ -438,7 +438,10 @@ StartupData* TestingBrowserProcess::startup_data() {
  policy::ChromeBrowserPolicyConnector*
  TestingBrowserProcess::browser_policy_connector() {
    if (!browser_policy_connector_) {
@@ -155,7 +155,7 @@
      // Note that passing false as last argument to OverrideAndCreateIfNeeded
 --- a/components/viz/service/display_embedder/software_output_device_win_unittest.cc
 +++ b/components/viz/service/display_embedder/software_output_device_win_unittest.cc
-@@ -38,7 +38,10 @@
+@@ -38,7 +38,10 @@ class MockLayeredWindowUpdater : public mojom::LayeredWindowUpdater {
                (const gfx::Size& size,
                 base::UnsafeSharedMemoryRegion memory_region),
                (override));
@@ -167,7 +167,7 @@
  
   private:
    mojo::Receiver<mojom::LayeredWindowUpdater> receiver_{this};
-@@ -78,7 +81,8 @@
+@@ -78,7 +81,8 @@ TEST_F(SoftwareOutputDeviceWinProxyTest, DrawWithSwap) {
    // Verify that calling BeginPaint() then EndPaint() triggers the Draw() IPC
    // and then run the DrawCallback.
    device_.BeginPaint(gfx::Rect(kDefaultSize));
@@ -177,7 +177,7 @@
    device_.EndPaint();
    updater_.FlushForTesting();
    testing::Mock::VerifyAndClearExpectations(&updater_);
-@@ -101,7 +105,8 @@
+@@ -101,7 +105,8 @@ TEST_F(SoftwareOutputDeviceWinProxyTest, DrawNoSwap) {
    // Verify that calling BeginPaint() then EndPaint() triggers the Draw() IPC
    // and then run the DrawCallback.
    device_.BeginPaint(gfx::Rect(kDefaultSize));
@@ -189,7 +189,7 @@
    testing::Mock::VerifyAndClearExpectations(&updater_);
 --- a/components/viz/test/fake_display_client.cc
 +++ b/components/viz/test/fake_display_client.cc
-@@ -20,9 +20,9 @@
+@@ -20,9 +20,9 @@ void FakeDisplayClient::OnDisplayReceivedCALayerParams(
      gfx::CALayerParams ca_layer_params) {}
  #endif
  
@@ -202,7 +202,7 @@
  #endif
 --- a/components/viz/test/fake_display_client.h
 +++ b/components/viz/test/fake_display_client.h
-@@ -30,9 +30,9 @@
+@@ -30,9 +30,9 @@ class FakeDisplayClient : public mojom::DisplayClient {
        gfx::CALayerParams ca_layer_params) override;
  #endif
  
@@ -215,7 +215,7 @@
  
 --- a/components/viz/test/mock_display_client.h
 +++ b/components/viz/test/mock_display_client.h
-@@ -32,9 +32,9 @@
+@@ -32,9 +32,9 @@ class MockDisplayClient : public mojom::DisplayClient {
  #if BUILDFLAG(IS_APPLE)
    MOCK_METHOD1(OnDisplayReceivedCALayerParams, void(gfx::CALayerParams));
  #endif
@@ -228,7 +228,7 @@
  #if BUILDFLAG(IS_ANDROID)
 --- a/content/browser/network/renderer_accessible_http_cache_browsertest.cc
 +++ b/content/browser/network/renderer_accessible_http_cache_browsertest.cc
-@@ -123,7 +123,7 @@
+@@ -123,7 +123,7 @@ class TestContentBrowserClient : public ContentBrowserTestContentBrowserClient {
    TestContentBrowserClient() = default;
    ~TestContentBrowserClient() override = default;
  
@@ -237,7 +237,7 @@
        BrowserContext* context,
        bool in_memory,
        const base::FilePath& relative_partition_path,
-@@ -141,9 +141,10 @@
+@@ -141,9 +141,10 @@ class TestContentBrowserClient : public ContentBrowserTestContentBrowserClient {
        path = path.AppendASCII("Cache");
        network_context_params->file_paths->http_cache_directory = path;
      }
@@ -253,7 +253,7 @@
  
 --- a/content/browser/storage_partition_impl_unittest.cc
 +++ b/content/browser/storage_partition_impl_unittest.cc
-@@ -2208,7 +2208,7 @@
+@@ -2270,7 +2270,7 @@ class SharedCacheNetworkContextTestBrowserClient
        : cache_dir_(cache_dir),
          enable_encrypted_cache_(enable_encrypted_cache) {}
  
@@ -262,7 +262,7 @@
        BrowserContext* context,
        bool in_memory,
        const base::FilePath& relative_partition_path,
-@@ -2222,6 +2222,7 @@
+@@ -2284,6 +2284,7 @@ class SharedCacheNetworkContextTestBrowserClient
      }
      network_context_params->enable_encrypted_http_cache =
          enable_encrypted_cache_;
@@ -272,7 +272,7 @@
   private:
 --- a/net/cookies/cookie_store_test_helpers.cc
 +++ b/net/cookies/cookie_store_test_helpers.cc
-@@ -195,6 +195,18 @@
+@@ -195,6 +195,18 @@ void DelayedCookieMonster::SetCookieableSchemes(
    ADD_FAILURE();
  }
  
@@ -293,7 +293,7 @@
  //
 --- a/net/cookies/cookie_store_test_helpers.h
 +++ b/net/cookies/cookie_store_test_helpers.h
-@@ -104,6 +104,10 @@
+@@ -104,6 +104,10 @@ class DelayedCookieMonster : public CookieStore {
  
    void SetCookieableSchemes(std::vector<std::string> schemes,
                              SetCookieableSchemesCallback callback) override;
@@ -306,7 +306,7 @@
    // Be called immediately from CookieMonster.
 --- a/net/dns/host_resolver_dns_task_unittest.cc
 +++ b/net/dns/host_resolver_dns_task_unittest.cc
-@@ -76,7 +76,8 @@
+@@ -76,7 +76,8 @@ class MockAddressSorter : public AddressSorter {
                 const NetworkAnonymizationKey& anonymization_key,
  
                 handles::NetworkHandle target_network,
@@ -316,7 +316,7 @@
                (const, override));
  };
  
-@@ -442,11 +443,11 @@
+@@ -471,11 +472,11 @@ TEST_F(HostResolverDnsTaskTest,
      // need to ensure that HostResolverDnsTask does end up calling relying on
      // it.
      auto prefer_ipv6_address_sorter = std::make_unique<MockAddressSorter>();
@@ -330,9 +330,51 @@
            EXPECT_THAT(endpoints,
                        UnorderedElementsAre(
                            IPEndPoint(IPAddress(0x20, 0x01, 0x0d, 0xb8, 0, 0, 0,
+@@ -1931,10 +1932,11 @@ TEST_F(
+   auto client = CreateInsecureMockDnsClient(std::move(rules));
+ 
+   auto mock_sorter = std::make_unique<MockAddressSorter>();
+-  EXPECT_CALL(*mock_sorter, Sort(_, _, _, _))
++  EXPECT_CALL(*mock_sorter, Sort(_, _, _, _, _))
+       .WillOnce([](const std::vector<IPEndPoint>&,
+                    const NetworkAnonymizationKey&, handles::NetworkHandle,
+-                   AddressSorter::CallbackType callback) {
++                   AddressSorter::CallbackType callback,
++                   const SocketTag&) {
+         // Fail sort for AAAA; A does not use AddressSorter.
+         std::move(callback).Run(/*success=*/false, {});
+       });
+@@ -2130,10 +2132,11 @@ TEST_F(HostResolverDnsTaskTest,
+ 
+     auto client = CreateInsecureMockDnsClient(std::move(rules));
+     auto mock_sorter = std::make_unique<MockAddressSorter>();
+-    EXPECT_CALL(*mock_sorter, Sort(_, _, _, _))
++    EXPECT_CALL(*mock_sorter, Sort(_, _, _, _, _))
+         .WillOnce([](const std::vector<IPEndPoint>&,
+                      const NetworkAnonymizationKey&, handles::NetworkHandle,
+-                     AddressSorter::CallbackType callback) {
++                     AddressSorter::CallbackType callback,
++                   const SocketTag&) {
+           // Fail sort for AAAA, producing ERR_DNS_SORT_ERROR with a TTL.
+           std::move(callback).Run(/*success=*/false, {});
+         });
+@@ -2196,10 +2199,11 @@ TEST_F(
+   auto client = CreateInsecureMockDnsClient(std::move(rules));
+ 
+   auto mock_sorter = std::make_unique<MockAddressSorter>();
+-  EXPECT_CALL(*mock_sorter, Sort(_, _, _, _))
++  EXPECT_CALL(*mock_sorter, Sort(_, _, _, _, _))
+       .WillOnce([](const std::vector<IPEndPoint>&,
+                    const NetworkAnonymizationKey&, handles::NetworkHandle,
+-                   AddressSorter::CallbackType callback) {
++                   AddressSorter::CallbackType callback,
++                   const SocketTag&) {
+         // Prune all IPv6 addresses.
+         std::move(callback).Run(/*success=*/true, {});
+       });
 --- a/net/dns/host_resolver_manager_unittest.cc
 +++ b/net/dns/host_resolver_manager_unittest.cc
-@@ -13654,28 +13654,29 @@
+@@ -14210,28 +14210,29 @@ class MockAddressSorter : public AddressSorter {
                (const std::vector<IPEndPoint>& endpoints,
                 const NetworkAnonymizationKey& anonymization_key,
                 handles::NetworkHandle target_network,

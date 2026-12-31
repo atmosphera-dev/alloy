@@ -9,7 +9,7 @@
  
  #include <algorithm>
  #include <iterator>
-@@ -1432,6 +1434,17 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
+@@ -1526,6 +1528,17 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
      }
      request_manager = *request_manager_or_error;
  
@@ -29,7 +29,7 @@
        std::vector<FileRequestData> request_data_list =
 --- a/content/browser/file_system_access/file_system_access_handle_base.cc
 +++ b/content/browser/file_system_access/file_system_access_handle_base.cc
-@@ -94,7 +94,9 @@ FileSystemAccessHandleBase::~FileSystemAccessHandleBase() {
+@@ -253,7 +253,9 @@ FileSystemAccessHandleBase::~FileSystemAccessHandleBase() {
  FileSystemAccessHandleBase::PermissionStatus
  FileSystemAccessHandleBase::GetReadPermissionStatus() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -40,7 +40,7 @@
      return PermissionStatus::DENIED;
    }
    // In 3P contexts, user permission prompts are blocked and ambient origin
-@@ -135,7 +137,9 @@ FileSystemAccessHandleBase::CheckReadAccess() {
+@@ -294,7 +296,9 @@ FileSystemAccessHandleBase::CheckReadAccess() {
  FileSystemAccessHandleBase::PermissionStatus
  FileSystemAccessHandleBase::GetWritePermissionStatus() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -63,7 +63,7 @@
  #include "content/public/browser/render_process_host.h"
  #include "content/public/browser/browser_context.h"
  #include "brave/alloy/site_records/request_context_policy.h"
-@@ -96,6 +99,7 @@
+@@ -102,6 +105,7 @@
  #endif
  
  namespace content {
@@ -71,7 +71,7 @@
  
  using blink::mojom::FileSystemAccessStatus;
  using PermissionStatus = FileSystemAccessPermissionGrant::PermissionStatus;
-@@ -1102,6 +1106,32 @@ void FileSystemAccessManagerImpl::ResolveDataTransferToken(
+@@ -1121,6 +1125,32 @@ void FileSystemAccessManagerImpl::ResolveDataTransferToken(
    // directory and call ResolveDataTransferTokenWithFileType with the result.
    auto fs_url = CreateFileSystemURLFromPath(
        data_transfer_token_impl->second->file_path_info());
@@ -104,7 +104,7 @@
    DoFileSystemOperation(
        FROM_HERE, &storage::FileSystemOperationRunner::GetMetadata,
        base::BindOnce(&HandleTypeFromFileInfo)
-@@ -1447,6 +1477,12 @@ void FileSystemAccessManagerImpl::DidResolveForSerializeHandle(
+@@ -1510,6 +1540,12 @@ void FileSystemAccessManagerImpl::DidResolveForSerializeHandle(
      return;
    }
  
@@ -117,7 +117,7 @@
    auto value = SerializeURLWithPermissionRoot(
        resolved_token->url(), resolved_token->origin(), resolved_token->type(),
        resolved_token->GetWriteGrant()->GetPath(),
-@@ -1479,6 +1515,19 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
+@@ -1542,6 +1578,19 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
    if (document_context_required_) {
      return;
    }
@@ -137,7 +137,7 @@
    CHECK(!bits.empty(), base::NotFatalUntil::M159);
  
    FileSystemAccessHandleData data;
-@@ -1487,6 +1536,9 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
+@@ -1550,6 +1599,9 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
      return;
    }
  
@@ -147,7 +147,7 @@
    switch (data.data_case()) {
      case FileSystemAccessHandleData::kSandboxed: {
        base::FilePath virtual_path =
-@@ -1680,8 +1732,10 @@ FileSystemAccessManagerImpl::CreateFileHandle(
+@@ -1789,8 +1841,10 @@ FileSystemAccessManagerImpl::CreateFileHandle(
    mojo::PendingRemote<blink::mojom::FileSystemAccessFileHandle> result;
    if (!IsBindingContextValid(binding_context)) { return result; }
    file_receivers_.Add(
@@ -160,7 +160,7 @@
        result.InitWithNewPipeAndPassReceiver());
    return result;
  }
-@@ -1702,8 +1756,10 @@ FileSystemAccessManagerImpl::CreateDirectoryHandle(
+@@ -1809,8 +1863,10 @@ FileSystemAccessManagerImpl::CreateDirectoryHandle(
    mojo::PendingRemote<blink::mojom::FileSystemAccessDirectoryHandle> result;
    if (!IsBindingContextValid(binding_context)) { return result; }
    directory_receivers_.Add(
@@ -173,7 +173,7 @@
        result.InitWithNewPipeAndPassReceiver());
    return result;
  }
-@@ -2023,6 +2079,14 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
+@@ -2152,6 +2208,14 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
      blink::mojom::FileSystemAccessErrorPtr result,
      std::vector<PathInfo> entries) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -188,7 +188,7 @@
    if (!IsBindingContextValid(binding_context)) {
      std::move(callback).Run(
          file_system_access_error::FromStatus(
-@@ -2278,6 +2342,10 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
+@@ -2407,6 +2471,10 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
          weak_factory_.GetWeakPtr(), binding_context, entries.front(), fs_url,
          std::move(callback));
  
@@ -209,7 +209,7 @@
  #include "base/functional/callback.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/weak_ptr.h"
-@@ -106,6 +107,9 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
+@@ -107,6 +108,9 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
  
      // Should never be null. These are the read and write permissions for this
      // handle.
@@ -227,9 +227,9 @@
  #include "content/browser/file_system_access/file_system_access_transfer_token_impl.h"
 +#include "content/browser/file_system_access/alloy_guest_files.h"
  
- #include "content/browser/file_system_access/file_system_access_directory_handle_impl.h"
- #include "content/browser/file_system_access/file_system_access_file_handle_impl.h"
-@@ -29,7 +30,10 @@ SharedHandleState GetEffectiveHandleStateForContext(
+ #include <utility>
+ 
+@@ -34,7 +35,10 @@ SharedHandleState GetEffectiveHandleStateForContext(
      auto denied_grant =
          base::MakeRefCounted<FixedFileSystemAccessPermissionGrant>(
              blink::mojom::PermissionStatus::DENIED, PathInfo(url.path()));
@@ -241,36 +241,36 @@
    }
    return handle_state;
  }
-@@ -70,6 +74,9 @@ FileSystemAccessTransferTokenImpl::CreateFileHandle(
-     const FileSystemAccessManagerImpl::BindingContext& binding_context) const {
+@@ -123,6 +127,9 @@ FileSystemAccessTransferTokenImpl::CreateFileHandle(
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    CHECK_EQ(handle_type_, HandleType::kFile, base::NotFatalUntil::M159);
+   CHECK(handle_state_.has_value());
 +  if (UsesAlloyGuestExternalFiles(url_))
 +    return CreateAlloyGuestFileHandle(manager_, binding_context, url_, display_name_,
-+        GetEffectiveHandleStateForContext(url_, binding_context, handle_state_));
++        GetEffectiveHandleStateForContext(url_, binding_context, *handle_state_));
    return std::make_unique<FileSystemAccessFileHandleImpl>(
        manager_, binding_context, url_, display_name_,
-       GetEffectiveHandleStateForContext(url_, binding_context, handle_state_));
-@@ -81,6 +88,9 @@ FileSystemAccessTransferTokenImpl::CreateDirectoryHandle(
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+       GetEffectiveHandleStateForContext(url_, binding_context, *handle_state_));
+@@ -148,6 +155,9 @@ FileSystemAccessTransferTokenImpl::CreateDirectoryHandle(
    CHECK_EQ(handle_type_, HandleType::kDirectory, base::NotFatalUntil::M159);
-   CHECK(!handle_state_.read_blocklist_exempt_path.has_value());
+   CHECK(handle_state_.has_value());
+   CHECK(!handle_state_->read_blocklist_exempt_path.has_value());
 +  if (UsesAlloyGuestExternalFiles(url_))
 +    return CreateAlloyGuestDirectoryHandle(manager_, binding_context, url_,
-+        GetEffectiveHandleStateForContext(url_, binding_context, handle_state_));
++        GetEffectiveHandleStateForContext(url_, binding_context, *handle_state_));
    return std::make_unique<FileSystemAccessDirectoryHandleImpl>(
        manager_, binding_context, url_,
-       GetEffectiveHandleStateForContext(url_, binding_context, handle_state_));
-@@ -98,6 +108,20 @@ FileSystemAccessTransferTokenImpl::GetWriteGrant() const {
-   return handle_state_.write_grant.get();
+       GetEffectiveHandleStateForContext(url_, binding_context, *handle_state_));
+@@ -165,6 +175,20 @@ FileSystemAccessTransferTokenImpl::GetWriteGrant() const {
+   return handle_state_ ? handle_state_->write_grant.get() : nullptr;
  }
  
 +bool FileSystemAccessTransferTokenImpl::PinForGuestSerialization() {
-+  if (!handle_state_.guest_file || !handle_state_.guest_file->Admitted() ||
-+      !handle_state_.guest_binding || !handle_state_.guest_binding->Admitted()) return false;
++  if (!guest_file() || !guest_file()->Admitted() ||
++      !guest_binding() || !guest_binding()->Admitted()) return false;
 +  if (guest_serialized_pin_) return true;
 +  guest_serialized_pin_ = true;
-+  guest_serialized_scope_ = handle_state_.guest_binding->OnRetired(base::BindOnce(
++  guest_serialized_scope_ = guest_binding()->OnRetired(base::BindOnce(
 +      [](base::WeakPtr<FileSystemAccessTransferTokenImpl> token) {
 +        if (!token) return;
 +        token->guest_serialized_pin_ = false; token->guest_serialized_scope_ = {};
@@ -282,7 +282,7 @@
  void FileSystemAccessTransferTokenImpl::GetInternalID(
      GetInternalIDCallback callback) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-@@ -106,7 +130,7 @@ void FileSystemAccessTransferTokenImpl::GetInternalID(
+@@ -173,7 +197,7 @@ void FileSystemAccessTransferTokenImpl::GetInternalID(
  
  void FileSystemAccessTransferTokenImpl::OnMojoDisconnect() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -293,18 +293,22 @@
  }
 --- a/content/browser/file_system_access/file_system_access_transfer_token_impl.h
 +++ b/content/browser/file_system_access/file_system_access_transfer_token_impl.h
-@@ -49,6 +49,9 @@ class CONTENT_EXPORT FileSystemAccessTransferTokenImpl
+@@ -91,6 +91,13 @@ class CONTENT_EXPORT FileSystemAccessTransferTokenImpl
+       const {
+     return cross_origin_storage_data_;
    }
-   const storage::FileSystemURL& url() const { return url_; }
-   const url::Origin& origin() const { return origin_; }
-+  scoped_refptr<AlloyGuestFileCapability> guest_file() const { return handle_state_.guest_file; }
-+  scoped_refptr<AlloyGuestFileBinding> guest_binding() const { return handle_state_.guest_binding; }
++  scoped_refptr<AlloyGuestFileCapability> guest_file() const {
++    return handle_state_ ? handle_state_->guest_file : nullptr;
++  }
++  scoped_refptr<AlloyGuestFileBinding> guest_binding() const {
++    return handle_state_ ? handle_state_->guest_binding : nullptr;
++  }
 +  bool PinForGuestSerialization();
  
    // Returns permission grants associated with this token. These can
    // return nullptr if this token does not have associated permission grants.
-@@ -84,6 +87,9 @@ class CONTENT_EXPORT FileSystemAccessTransferTokenImpl
-   const FileSystemAccessManagerImpl::SharedHandleState handle_state_;
+@@ -130,6 +137,9 @@ class CONTENT_EXPORT FileSystemAccessTransferTokenImpl
+   const std::optional<CrossOriginStorageData> cross_origin_storage_data_;
    mojo::ReceiverSet<blink::mojom::FileSystemAccessTransferToken> receivers_
        GUARDED_BY_CONTEXT(sequence_checker_);
 +  bool guest_serialized_pin_ = false;

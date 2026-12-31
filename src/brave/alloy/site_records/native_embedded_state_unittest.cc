@@ -355,8 +355,8 @@ class NativeServiceWorkerBodyRead final : public mojo::DataPipeDrainer::Client {
 
 class NativeMemoryBlobSource final : public storage::mojom::BlobDataItemReader {
  public:
-  NativeMemoryBlobSource(std::string bytes, std::string side_data)
-      : bytes_(std::move(bytes)), side_data_(std::move(side_data)) {}
+  explicit NativeMemoryBlobSource(std::string bytes)
+      : bytes_(std::move(bytes)) {}
   void Read(uint64_t offset,
             uint64_t length,
             mojo::ScopedDataPipeProducerHandle pipe,
@@ -370,17 +370,9 @@ class NativeMemoryBlobSource final : public storage::mojom::BlobDataItemReader {
         pipe);
     std::move(callback).Run(copied ? net::OK : net::ERR_FAILED);
   }
-  void ReadSideData(ReadSideDataCallback callback) override {
-    // The native DataHandle consumer expects a byte count, as CacheStorage's
-    // reader supplies, despite the old Mojom comment describing a net status.
-    std::move(callback).Run(
-        static_cast<int>(side_data_.size()),
-        mojo_base::BigBuffer(base::as_byte_span(side_data_)));
-  }
 
  private:
   const std::string bytes_;
-  const std::string side_data_;
 };
 
 void RegisterMemoryBlob(storage::mojom::BlobStorageContext& context,
@@ -388,11 +380,10 @@ void RegisterMemoryBlob(storage::mojom::BlobStorageContext& context,
                         const std::string& uuid,
                         const std::string& bytes) {
   auto item = storage::mojom::BlobDataItem::New();
-  item->type = storage::mojom::BlobDataItemType::kIndexedDB;
   item->size = bytes.size();
   item->content_type = "text/plain";
   mojo::MakeSelfOwnedReceiver(
-      std::make_unique<NativeMemoryBlobSource>(bytes, std::string()),
+      std::make_unique<NativeMemoryBlobSource>(bytes),
       item->reader.InitWithNewPipeAndPassReceiver());
   context.RegisterFromDataItem(std::move(receiver), uuid, std::move(item));
 }
@@ -437,9 +428,6 @@ class NativeDeferredBlobSource final
       return;
     }
     Complete(std::move(read));
-  }
-  void ReadSideData(ReadSideDataCallback callback) override {
-    std::move(callback).Run(0, mojo_base::BigBuffer());
   }
 
  private:
@@ -566,7 +554,6 @@ class NativeStreamEligibility {
                mojo::PendingRemote<storage::mojom::BlobDataItemReader> source,
                const char* uuid) {
           auto item = storage::mojom::BlobDataItem::New();
-          item->type = storage::mojom::BlobDataItemType::kIndexedDB;
           item->size = size;
           item->reader = std::move(source);
           auto builder = std::make_unique<storage::BlobDataBuilder>(uuid);
@@ -2779,7 +2766,7 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
 }
 
 TEST_F(NativeDiskEmbeddedLocalStorageTest,
-       ImportedBlobPreservesSideDataAndScopeAdmission) {
+       ImportedBlobPreservesBytesAndScopeAdmission) {
   ASSERT_FALSE(profile()->IsOffTheRecord());
   ASSERT_TRUE(
       content::ConfigureAlloyEmbeddedStateScope(*profile(), Scope::kPerTab));
@@ -2811,14 +2798,11 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
   mojo::Remote<storage::mojom::BlobStorageContext> input_context(
       content::ChromeBlobStorageContext::GetRemoteFor(profile()));
   const std::string bytes = "native-import-body";
-  const std::string metadata = "native-import-side-data";
   auto item = storage::mojom::BlobDataItem::New();
-  item->type = storage::mojom::BlobDataItemType::kIndexedDB;
   item->size = bytes.size();
-  item->side_data_size = metadata.size();
   item->content_type = "text/plain";
   mojo::MakeSelfOwnedReceiver(
-      std::make_unique<NativeMemoryBlobSource>(bytes, metadata),
+      std::make_unique<NativeMemoryBlobSource>(bytes),
       item->reader.InitWithNewPipeAndPassReceiver());
   mojo::Remote<blink::mojom::Blob> original, imported;
   input_context->RegisterFromDataItem(
@@ -2828,30 +2812,17 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
   original->Clone(input.InitWithNewPipeAndPassReceiver());
   destination->RegisterFromBlob(imported.BindNewPipeAndPassReceiver(),
                                 std::move(input), "text/plain", bytes.size());
-  auto read_metadata = [](auto& blob) {
-    base::test::TestFuture<std::optional<mojo_base::BigBuffer>> value;
-    blob->ReadSideData(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-        value.GetCallback(), std::optional<mojo_base::BigBuffer>()));
-    auto result = value.Take();
-    return result ? std::string(reinterpret_cast<const char*>(result->data()),
-                                result->size())
-                  : std::string();
-  };
-  NativeBlobRead positive;
+  NativeBlobRead positive, original_before;
   ASSERT_EQ(positive.Read(*imported.get()), bytes);
-  ASSERT_EQ(read_metadata(imported), metadata);
-  ASSERT_EQ(read_metadata(original), metadata);
-  RecordProperty("positive_imported_blob_metadata",
-                 "native-import-body-and-side-data-byte-count-readback");
+  ASSERT_EQ(original_before.Read(*original.get()), bytes);
+  RecordProperty("positive_imported_blob", "native-import-body-readback");
   owner->Retire();
   NativeBlobRead denied, original_after;
   EXPECT_TRUE(denied.Read(*imported.get()).empty());
-  EXPECT_TRUE(read_metadata(imported).empty());
   EXPECT_EQ(original_after.Read(*original.get()), bytes);
-  EXPECT_EQ(read_metadata(original), metadata);
   if (!HasFailure()) {
-    RecordProperty("retired_imported_blob_metadata",
-                   "import-denied-original-body-and-side-data-live");
+    RecordProperty("retired_imported_blob",
+                   "import-denied-original-body-live");
   }
 }
 
@@ -3180,7 +3151,6 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
           content::ChromeBlobStorageContext::GetRemoteFor(profile()));
       auto register_item = [&](auto& context) {
         auto item = storage::mojom::BlobDataItem::New();
-        item->type = storage::mojom::BlobDataItemType::kIndexedDB;
         item->size = bytes.size();
         item->content_type = "application/octet-stream";
         item->reader = source.BindReader();
@@ -3337,7 +3307,6 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
         content::ChromeBlobStorageContext::GetRemoteFor(profile()));
     auto register_item = [&](auto& context) {
       auto item = storage::mojom::BlobDataItem::New();
-      item->type = storage::mojom::BlobDataItemType::kIndexedDB;
       item->size = bytes.size();
       item->reader = source.BindReader();
       mojo::Remote<blink::mojom::Blob> blob;
@@ -3709,24 +3678,19 @@ TEST_P(NativeDiskEmbeddedCacheMetadataTest,
       return std::move(result.value()->get_response());
     };
     auto response = match(cache, alpha), peer_response = match(peer, beta);
-    ASSERT_TRUE(response->blob && response->side_data_blob &&
-                peer_response->blob && peer_response->side_data_blob);
+    ASSERT_TRUE(response->blob && response->cached_metadata &&
+                peer_response->blob && peer_response->cached_metadata);
     ASSERT_NE(response->blob->uuid, input_id);
     mojo::Remote<blink::mojom::Blob> body(std::move(response->blob->blob));
     mojo::Remote<blink::mojom::Blob> metadata(
-        std::move(response->side_data_blob->blob));
+        std::move(response->cached_metadata->blob));
     mojo::Remote<blink::mojom::Blob> peer_body(
         std::move(peer_response->blob->blob));
     mojo::Remote<blink::mojom::Blob> peer_metadata(
-        std::move(peer_response->side_data_blob->blob));
+        std::move(peer_response->cached_metadata->blob));
     auto read_metadata = [](auto& blob) {
-      base::test::TestFuture<std::optional<mojo_base::BigBuffer>> value;
-      blob->ReadSideData(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-          value.GetCallback(), std::optional<mojo_base::BigBuffer>()));
-      auto bytes = value.Take();
-      return bytes ? std::string(reinterpret_cast<const char*>(bytes->data()),
-                                 bytes->size())
-                   : std::string();
+      NativeBlobRead read;
+      return read.Read(*blob.get());
     };
     NativeBlobRead positive, peer_positive;
     ASSERT_EQ(positive.Read(*body.get()), "alpha-cache-body");
@@ -3747,10 +3711,10 @@ TEST_P(NativeDiskEmbeddedCacheMetadataTest,
     ASSERT_FALSE(writer.is_connected());
     ASSERT_TRUE(base::test::RunUntil([&] {
       auto current = match(cache, alpha);
-      if (!current->side_data_blob)
+      if (!current->cached_metadata)
         return false;
       mojo::Remote<blink::mojom::Blob> data(
-          std::move(current->side_data_blob->blob));
+          std::move(current->cached_metadata->blob));
       return read_metadata(data) == generated;
     }));
     auto current = match(cache, alpha);
@@ -4459,10 +4423,8 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
       temporary_info;
   auto* proxy = partition->GetQuotaManagerProxy();
   proxy->GetBucketByNameUnsafe(main->GetStorageKey(), "catalogue_bucket",
-                               base::SequencedTaskRunner::GetCurrentDefault(),
                                real_info.GetCallback());
   proxy->GetBucketByNameUnsafe(frame->GetStorageKey(), "catalogue_bucket",
-                               base::SequencedTaskRunner::GetCurrentDefault(),
                                temporary_info.GetCallback());
   EXPECT_TRUE(real_info.Get().has_value());
   ASSERT_FALSE(temporary_info.Get().has_value());

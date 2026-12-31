@@ -1,17 +1,3 @@
---- a/net/http/http_stream_factory.h
-+++ b/net/http/http_stream_factory.h
-@@ -129,6 +129,11 @@
-   HttpStreamFactory& operator=(const HttpStreamFactory&) = delete;
- 
-   virtual ~HttpStreamFactory();
-+  using NetworkRecordMatcher =
-+      base::RepeatingCallback<bool(const NetworkAnonymizationKey&,
-+                                   const url::SchemeHostPort&)>;
-+  void RetireNetworkState(const NetworkRecordMatcher& matches,
-+                          base::OnceClosure done);
- 
-   void ProcessAlternativeServices(
-       HttpNetworkSession* session,
 --- a/net/http/http_stream_factory.cc
 +++ b/net/http/http_stream_factory.cc
 @@ -9,11 +9,14 @@
@@ -29,7 +15,7 @@
  #include "base/time/time.h"
  #include "net/base/host_port_pair.h"
  #include "net/base/load_flags.h"
-@@ -128,6 +131,29 @@
+@@ -128,6 +131,29 @@ HttpStreamFactory::HttpStreamFactory(HttpNetworkSession* session)
  
  HttpStreamFactory::~HttpStreamFactory() = default;
  
@@ -59,19 +45,23 @@
  void HttpStreamFactory::ProcessAlternativeServices(
      HttpNetworkSession* session,
      const NetworkAnonymizationKey& network_anonymization_key,
---- a/net/http/http_stream_factory_job.h
-+++ b/net/http/http_stream_factory_job.h
-@@ -221,6 +221,7 @@
-   ResolveErrorInfo resolve_error_info() const;
+--- a/net/http/http_stream_factory.h
++++ b/net/http/http_stream_factory.h
+@@ -129,6 +129,11 @@ class NET_EXPORT HttpStreamFactory {
+   HttpStreamFactory& operator=(const HttpStreamFactory&) = delete;
  
-   JobType job_type() const { return job_type_; }
-+  bool MatchesNetworkRecord(const NetworkRecordMatcher& matches) const;
+   virtual ~HttpStreamFactory();
++  using NetworkRecordMatcher =
++      base::RepeatingCallback<bool(const NetworkAnonymizationKey&,
++                                   const url::SchemeHostPort&)>;
++  void RetireNetworkState(const NetworkRecordMatcher& matches,
++                          base::OnceClosure done);
  
-   // Indicates whether this job used an existing SPDY session. Only valid after
-   // this created an HttpStream with SPDY.
+   // Parses the Alt-Svc header in `headers`, if any, and stores the results in
+   // `session`'s HttpServerProperties. The caller must ensure that `headers`
 --- a/net/http/http_stream_factory_job.cc
 +++ b/net/http/http_stream_factory_job.cc
-@@ -205,6 +205,13 @@
+@@ -205,6 +205,13 @@ HttpStreamFactory::Job::Job(
    }
  }
  
@@ -85,42 +75,19 @@
  HttpStreamFactory::Job::~Job() {
    if (started_) {
      net_log_.EndEvent(NetLogEventType::HTTP_STREAM_JOB);
---- a/net/http/http_stream_factory_job_controller.h
-+++ b/net/http/http_stream_factory_job_controller.h
-@@ -11,6 +11,7 @@
+--- a/net/http/http_stream_factory_job.h
++++ b/net/http/http_stream_factory_job.h
+@@ -225,6 +225,7 @@ class HttpStreamFactory::Job
+   ResolveErrorInfo resolve_error_info() const;
  
- #include "base/cancelable_callback.h"
- #include "base/functional/callback_forward.h"
-+#include "base/functional/callback_helpers.h"
- #include "base/memory/raw_ptr.h"
- #include "base/time/time.h"
- #include "base/types/optional_ref.h"
-@@ -71,6 +72,10 @@
-       RequestPriority priority);
- 
-   void Preconnect(int num_streams, base::OnceClosure callback);
+   JobType job_type() const { return job_type_; }
 +  bool MatchesNetworkRecord(const NetworkRecordMatcher& matches) const;
-+  base::WeakPtr<JobController> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& drained);
-+  void RevokeNetworkState();
  
-   // From HttpStreamRequest::Helper.
-   // Returns the LoadState for Request.
-@@ -302,6 +307,11 @@
- 
-   bool disable_cert_verification_network_fetches() const;
- 
-+  // Last to drain, after native jobs, proxy requests and weak callbacks die.
-+  std::shared_ptr<std::vector<base::ScopedClosureRunner>> network_retirement_ =
-+      std::make_shared<std::vector<base::ScopedClosureRunner>>();
-+  bool network_retired_ = false;
-+  bool network_revoke_started_ = false;
-   const raw_ptr<HttpStreamFactory> factory_;
-   const raw_ptr<HttpNetworkSession> session_;
-   const raw_ptr<JobFactory> job_factory_;
+   // Indicates whether this job used an existing SPDY session. Only valid after
+   // this created an HttpStream with SPDY.
 --- a/net/http/http_stream_factory_job_controller.cc
 +++ b/net/http/http_stream_factory_job_controller.cc
-@@ -201,6 +201,59 @@
+@@ -202,6 +202,59 @@ HttpStreamFactory::JobController::~JobController() {
    net_log_.EndEvent(NetLogEventType::HTTP_STREAM_JOB_CONTROLLER);
  }
  
@@ -180,7 +147,7 @@
  std::unique_ptr<HttpStreamRequest> HttpStreamFactory::JobController::Start(
      HttpStreamRequest::Delegate* delegate,
      WebSocketHandshakeStreamBase::CreateHelper*
-@@ -247,6 +300,9 @@
+@@ -252,6 +305,9 @@ void HttpStreamFactory::JobController::Preconnect(int num_streams,
  }
  
  LoadState HttpStreamFactory::JobController::GetLoadState() const {
@@ -190,7 +157,7 @@
    DCHECK(request_);
    if (next_state_ == STATE_RESOLVE_PROXY_COMPLETE) {
      return proxy_resolve_request_->GetLoadState();
-@@ -270,6 +326,14 @@
+@@ -275,6 +331,14 @@ LoadState HttpStreamFactory::JobController::GetLoadState() const {
  }
  
  void HttpStreamFactory::JobController::OnRequestComplete() {
@@ -205,7 +172,7 @@
    DCHECK(request_);
    CHECK(!switched_to_http_stream_pool_);
  
-@@ -303,6 +367,9 @@
+@@ -308,6 +372,9 @@ void HttpStreamFactory::JobController::OnRequestComplete() {
  }
  
  int HttpStreamFactory::JobController::RestartTunnelWithProxyAuth() {
@@ -215,7 +182,7 @@
    DCHECK(bound_job_);
    return bound_job_->RestartTunnelWithProxyAuth();
  }
-@@ -326,6 +393,11 @@
+@@ -331,6 +398,11 @@ void HttpStreamFactory::JobController::SetPriority(RequestPriority priority) {
  }
  
  void HttpStreamFactory::JobController::OnStreamReady(Job* job) {
@@ -227,7 +194,7 @@
    DCHECK(job);
  
    if (IsJobOrphaned(job)) {
-@@ -335,7 +407,10 @@
+@@ -340,7 +412,10 @@ void HttpStreamFactory::JobController::OnStreamReady(Job* job) {
      return;
    }
  
@@ -238,7 +205,7 @@
    std::unique_ptr<HttpStream> stream = job->ReleaseStream();
    DCHECK(stream);
  
-@@ -360,6 +435,11 @@
+@@ -365,6 +440,11 @@ void HttpStreamFactory::JobController::OnStreamReady(Job* job) {
  void HttpStreamFactory::JobController::OnBidirectionalStreamImplReady(
      Job* job,
      const ProxyInfo& used_proxy_info) {
@@ -250,7 +217,7 @@
    DCHECK(job);
  
    if (IsJobOrphaned(job)) {
-@@ -389,6 +469,11 @@
+@@ -394,6 +474,11 @@ void HttpStreamFactory::JobController::OnWebSocketHandshakeStreamReady(
      Job* job,
      const ProxyInfo& used_proxy_info,
      std::unique_ptr<WebSocketHandshakeStreamBase> stream) {
@@ -262,7 +229,7 @@
    DCHECK(job);
    MarkRequestComplete(job);
  
-@@ -409,6 +494,9 @@
+@@ -414,6 +499,9 @@ void HttpStreamFactory::JobController::OnQuicHostResolution(
      const url::SchemeHostPort& destination,
      base::TimeTicks dns_resolution_start_time,
      base::TimeTicks dns_resolution_end_time) {
@@ -272,7 +239,7 @@
    if (!request_) {
      return;
    }
-@@ -424,6 +512,11 @@
+@@ -429,6 +517,11 @@ void HttpStreamFactory::JobController::OnQuicHostResolution(
  }
  
  void HttpStreamFactory::JobController::OnStreamFailed(Job* job, int status) {
@@ -284,7 +251,7 @@
    DCHECK_NE(OK, status);
    if (job->job_type() == MAIN) {
      DCHECK_EQ(main_job_.get(), job);
-@@ -479,7 +572,10 @@
+@@ -484,7 +577,10 @@ void HttpStreamFactory::JobController::OnStreamFailed(Job* job, int status) {
      }
    }
  
@@ -295,7 +262,7 @@
    status = ReconsiderProxyAfterError(job, status);
    if (next_state_ == STATE_RESOLVE_PROXY_COMPLETE) {
      if (status == ERR_IO_PENDING) {
-@@ -497,6 +593,9 @@
+@@ -502,6 +598,9 @@ void HttpStreamFactory::JobController::OnStreamFailed(Job* job, int status) {
  }
  
  void HttpStreamFactory::JobController::OnFailedOnDefaultNetwork(Job* job) {
@@ -305,7 +272,7 @@
    if (job->job_type() == ALTERNATIVE) {
      DCHECK_EQ(alternative_job_.get(), job);
      alternative_job_failed_on_default_network_ = true;
-@@ -511,6 +610,11 @@
+@@ -516,6 +615,11 @@ void HttpStreamFactory::JobController::OnCertificateError(
      Job* job,
      int status,
      const SSLInfo& ssl_info) {
@@ -317,7 +284,7 @@
    MaybeResumeMainJob(job, base::TimeDelta());
  
    if (IsJobOrphaned(job)) {
-@@ -534,6 +638,11 @@
+@@ -539,6 +643,11 @@ void HttpStreamFactory::JobController::OnCertificateError(
  void HttpStreamFactory::JobController::OnNeedsClientAuth(
      Job* job,
      SSLCertRequestInfo* cert_info) {
@@ -329,7 +296,7 @@
    MaybeResumeMainJob(job, base::TimeDelta());
  
    if (IsJobOrphaned(job)) {
-@@ -557,6 +666,11 @@
+@@ -562,6 +671,11 @@ void HttpStreamFactory::JobController::OnNeedsProxyAuth(
      const HttpResponseInfo& proxy_response,
      const ProxyInfo& used_proxy_info,
      HttpAuthController* auth_controller) {
@@ -341,7 +308,7 @@
    MaybeResumeMainJob(job, base::TimeDelta());
  
    if (IsJobOrphaned(job)) {
-@@ -577,6 +691,11 @@
+@@ -582,6 +696,11 @@ void HttpStreamFactory::JobController::OnNeedsProxyAuth(
  
  void HttpStreamFactory::JobController::OnPreconnectsComplete(Job* job,
                                                               int result) {
@@ -353,7 +320,7 @@
    // Preconnects only run as `main_job_`, never `alternative_job_` or
    // `dns_alpn_h3_job_`.
    DCHECK_EQ(main_job_.get(), job);
-@@ -593,9 +712,12 @@
+@@ -598,9 +717,12 @@ void HttpStreamFactory::JobController::OnPreconnectsComplete(Job* job,
    main_job_.reset();
    preconnect_backup_job_.reset();
    ResetErrorStatusForJobs();
@@ -366,7 +333,7 @@
    MaybeNotifyFactoryOfCompletion();
  }
  
-@@ -621,6 +743,9 @@
+@@ -626,6 +748,9 @@ void HttpStreamFactory::JobController::OnOrphanedJobComplete(const Job* job) {
  void HttpStreamFactory::JobController::AddConnectionAttemptsToRequest(
      Job* job,
      const ConnectionAttempts& attempts) {
@@ -376,7 +343,7 @@
    if (is_preconnect_ || IsJobOrphaned(job)) {
      return;
    }
-@@ -640,6 +765,9 @@
+@@ -646,6 +771,9 @@ void HttpStreamFactory::JobController::ResumeMainJobLater(
  }
  
  void HttpStreamFactory::JobController::ResumeMainJob() {
@@ -386,7 +353,7 @@
    DCHECK(main_job_);
  
    if (main_job_is_resumed_) {
-@@ -702,6 +830,9 @@
+@@ -707,6 +835,9 @@ void HttpStreamFactory::JobController::MaybeResumeMainJob(
  
  void HttpStreamFactory::JobController::OnConnectionInitialized(Job* job,
                                                                 int rv) {
@@ -396,7 +363,7 @@
    if (rv != OK) {
      // `rv` is either `ERR_IO_PENDING` (the QUIC crypto handshake is in flight,
      // so unblock the main job and start its delayed-TCP wait timer) or an
-@@ -717,6 +848,9 @@
+@@ -762,6 +893,9 @@ void HttpStreamFactory::JobController::OnQuicAttemptFailed(Job* job, int rv) {
  }
  
  bool HttpStreamFactory::JobController::ShouldWait(Job* job) {
@@ -406,7 +373,7 @@
    // The `alternative_job_`, `dns_alpn_h3_job_`, and `ws_over_h3_job_` never
    // wait.
    if (job == alternative_job_.get() || job == dns_alpn_h3_job_.get() ||
-@@ -742,6 +876,9 @@
+@@ -787,6 +921,9 @@ const NetLogWithSource* HttpStreamFactory::JobController::GetNetLog() const {
  
  void HttpStreamFactory::JobController::MaybeSetWaitTimeForMainJob(
      const base::TimeDelta& delay) {
@@ -416,7 +383,7 @@
    if (main_job_is_blocked_) {
      const bool has_available_spdy_session =
          main_job_->HasAvailableSpdySession();
-@@ -778,12 +915,21 @@
+@@ -823,12 +960,21 @@ HttpStreamFactory::JobController::websocket_handshake_stream_create_helper() {
  }
  
  void HttpStreamFactory::JobController::OnIOComplete(int result) {
@@ -438,7 +405,7 @@
    if (rv == ERR_IO_PENDING) {
      return;
    }
-@@ -812,6 +958,7 @@
+@@ -857,6 +1003,7 @@ void HttpStreamFactory::JobController::RunLoop(int result) {
  
  int HttpStreamFactory::JobController::DoLoop(int rv) {
    DCHECK_NE(next_state_, STATE_NONE);
@@ -446,7 +413,7 @@
    do {
      State state = next_state_;
      next_state_ = STATE_NONE;
-@@ -830,6 +977,8 @@
+@@ -875,6 +1022,8 @@ int HttpStreamFactory::JobController::DoLoop(int rv) {
        default:
          NOTREACHED() << "bad state";
      }
@@ -455,7 +422,7 @@
    } while (next_state_ != STATE_NONE && rv != ERR_IO_PENDING);
    return rv;
  }
-@@ -902,8 +1051,12 @@
+@@ -947,8 +1096,12 @@ int HttpStreamFactory::JobController::DoCreateJobs() {
  
    // Create an alternative job if alternative service is set up for this domain.
    // This is applicable even if the connection will be made via a proxy.
@@ -469,7 +436,7 @@
  
    if (session_->host_resolver()->IsHappyEyeballsV3Enabled() &&
        proxy_info_.is_direct() && !is_websocket_ &&
-@@ -1263,6 +1416,9 @@
+@@ -1311,6 +1464,9 @@ void HttpStreamFactory::JobController::MaybeReportBrokenAlternativeService(
      int alt_job_net_error,
      bool alt_job_failed_on_default_network,
      const std::string& histogram_name_for_failure) {
@@ -479,7 +446,7 @@
    // If alternative job succeeds on the default network, no brokenness to
    // report.
    if (alt_job_net_error == OK && !alt_job_failed_on_default_network) {
-@@ -1340,6 +1496,8 @@
+@@ -1386,6 +1542,8 @@ void HttpStreamFactory::JobController::MaybeNotifyFactoryOfCompletion() {
  }
  
  void HttpStreamFactory::JobController::NotifyRequestFailed(int rv) {
@@ -488,7 +455,7 @@
    if (!request_) {
      return;
    }
-@@ -1356,8 +1514,11 @@
+@@ -1402,8 +1560,11 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcFor(
      return AdvertisedAlternativeService();
    }
  
@@ -500,7 +467,7 @@
    AlternativeServiceType type;
    if (alternative_service_info.info.protocol() == NextProto::kProtoUnknown) {
      type = NO_ALTERNATIVE_SERVICE;
-@@ -1387,6 +1548,8 @@
+@@ -1433,6 +1594,8 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcInternal(
      const StreamRequestInfo& request_info,
      HttpStreamRequest::Delegate* delegate,
      HttpStreamRequest::StreamType stream_type) {
@@ -509,7 +476,7 @@
    if (!request_info.url.SchemeIs(url::kHttpsScheme)) {
      return AdvertisedAlternativeService();
    }
-@@ -1670,6 +1833,11 @@
+@@ -1725,6 +1888,11 @@ void HttpStreamFactory::JobController::SwitchToHttpStreamPool() {
  
  void HttpStreamFactory::JobController::NotifyOnStreamCreationAttempted(
      base::optional_ref<int> net_error) {
@@ -521,3 +488,36 @@
    auto* proxy_delegate = session_->context().proxy_delegate.get();
    if (!proxy_delegate || proxy_info_.is_empty()) {
      return;
+--- a/net/http/http_stream_factory_job_controller.h
++++ b/net/http/http_stream_factory_job_controller.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/cancelable_callback.h"
+ #include "base/functional/callback_forward.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+ #include "base/types/optional_ref.h"
+@@ -71,6 +72,10 @@ class HttpStreamFactory::JobController
+       RequestPriority priority);
+ 
+   void Preconnect(int num_streams, base::OnceClosure callback);
++  bool MatchesNetworkRecord(const NetworkRecordMatcher& matches) const;
++  base::WeakPtr<JobController> PrepareNetworkRetirement(
++      const base::RepeatingClosure& drained);
++  void RevokeNetworkState();
+ 
+   // From HttpStreamRequest::Helper.
+   // Returns the LoadState for Request.
+@@ -313,6 +318,11 @@ class HttpStreamFactory::JobController
+ 
+   bool disable_cert_verification_network_fetches() const;
+ 
++  // Last to drain, after native jobs, proxy requests and weak callbacks die.
++  std::shared_ptr<std::vector<base::ScopedClosureRunner>> network_retirement_ =
++      std::make_shared<std::vector<base::ScopedClosureRunner>>();
++  bool network_retired_ = false;
++  bool network_revoke_started_ = false;
+   const raw_ptr<HttpStreamFactory> factory_;
+   const raw_ptr<HttpNetworkSession> session_;
+   const raw_ptr<JobFactory> job_factory_;

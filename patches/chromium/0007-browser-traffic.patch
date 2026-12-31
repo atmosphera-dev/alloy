@@ -1,15 +1,15 @@
 diff --git a/chrome/browser/favicon/favicon_utils.cc b/chrome/browser/favicon/favicon_utils.cc
 --- a/chrome/browser/favicon/favicon_utils.cc
 +++ b/chrome/browser/favicon/favicon_utils.cc
-@@ -7,6 +7,7 @@
- #include "base/hash/sha1.h"
+@@ -6,6 +6,7 @@
+ 
  #include "build/build_config.h"
  #include "chrome/browser/favicon/favicon_service_factory.h"
 +#include "chrome/browser/net/alloy_traffic_prefs.h"
  #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search/search.h"
  #include "chrome/common/url_constants.h"
- #include "chrome/common/webui_url_constants.h"
-@@ -75,7 +76,14 @@ void CreateContentFaviconDriverForWebContents(
+@@ -76,7 +77,14 @@ void CreateContentFaviconDriverForWebContents(
    return ContentFaviconDriver::CreateForWebContents(
        web_contents,
        FaviconServiceFactory::GetForProfile(original_profile,
@@ -75,7 +75,7 @@ diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
      "cert_verifier_service_time_updater.h",
      "chrome_mojo_proxy_resolver_factory.h",
      "chrome_network_delegate.h",
-@@ -62,6 +93,7 @@ source_set("net") {
+@@ -61,6 +92,7 @@ source_set("net") {
    }
  
    public_deps = [
@@ -86,7 +86,7 @@ diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
 diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
 --- a/chrome/browser/net/profile_network_context_service.cc
 +++ b/chrome/browser/net/profile_network_context_service.cc
-@@ -39,6 +39,7 @@
+@@ -38,6 +38,7 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/domain_reliability/service_factory.h"
  #include "chrome/browser/net/disk_cache_dir_util.h"
@@ -142,7 +142,7 @@ diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/brow
  void ProfileNetworkContextService::DisableQuicIfNotAllowed() {
    if (!quic_allowed_.IsManaged()) {
      return;
-@@ -1363,6 +1391,16 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
+@@ -1361,6 +1389,16 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
    }
  #endif
  
@@ -208,7 +208,7 @@ diff --git a/chrome/browser/policy/configuration_policy_handler_list_factory.cc 
  #include "chrome/browser/net/disk_cache_dir_policy_handler.h"
  #include "chrome/browser/net/explicitly_allowed_network_ports_policy_handler.h"
  #include "chrome/browser/net/secure_dns_policy_handler.h"
-@@ -2652,6 +2653,7 @@ std::unique_ptr<ConfigurationPolicyHandlerList> BuildHandlerList(
+@@ -2655,6 +2656,7 @@ std::unique_ptr<ConfigurationPolicyHandlerList> BuildHandlerList(
            base::BindRepeating(&PopulatePolicyHandlerParameters),
            base::BindRepeating(&GetChromePolicyDetails),
            AreFuturePoliciesEnabledByDefault(), AreCloudOnlyPoliciesAllowed()));
@@ -510,15 +510,15 @@ diff --git a/components/favicon/content/content_favicon_driver.cc b/components/f
 diff --git a/components/favicon/content/content_favicon_driver.h b/components/favicon/content/content_favicon_driver.h
 --- a/components/favicon/content/content_favicon_driver.h
 +++ b/components/favicon/content/content_favicon_driver.h
-@@ -7,6 +7,7 @@
- 
+@@ -8,6 +8,7 @@
+ #include <optional>
  #include <vector>
  
 +#include "base/functional/callback.h"
  #include "components/favicon/core/favicon_driver_impl.h"
  #include "content/public/browser/document_user_data.h"
  #include "content/public/browser/navigation_handle_user_data.h"
-@@ -38,12 +39,14 @@ class ContentFaviconDriver
+@@ -43,12 +44,14 @@ class ContentFaviconDriver
    gfx::Image GetFavicon() const override;
    bool FaviconIsValid() const override;
    GURL GetActiveURL() override;
@@ -534,7 +534,7 @@ diff --git a/components/favicon/content/content_favicon_driver.h b/components/fa
  
   private:
    friend class content::WebContentsUserData<ContentFaviconDriver>;
-@@ -101,6 +104,8 @@ class ContentFaviconDriver
+@@ -106,6 +109,8 @@ class ContentFaviconDriver
    void DidFinishNavigation(
        content::NavigationHandle* navigation_handle) override;
  
@@ -546,58 +546,60 @@ diff --git a/components/favicon/content/content_favicon_driver.h b/components/fa
 diff --git a/content/browser/preloading/preconnect/preconnect_manager_impl.cc b/content/browser/preloading/preconnect/preconnect_manager_impl.cc
 --- a/content/browser/preloading/preconnect/preconnect_manager_impl.cc
 +++ b/content/browser/preloading/preconnect/preconnect_manager_impl.cc
-@@ -21,6 +21,7 @@
- #include "content/public/browser/storage_partition.h"
- #include "content/public/common/content_features.h"
+@@ -24,6 +24,7 @@
  #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/request_priority.h"
 +#include "services/network/public/cpp/alloy_annotations.h"
  #include "services/network/public/cpp/constants.h"
  #include "services/network/public/mojom/connection_change_observer_client.mojom.h"
  #include "services/network/public/mojom/network_context.mojom.h"
-@@ -135,12 +136,20 @@ void PreconnectManagerImpl::Start(
+@@ -153,12 +154,22 @@ void PreconnectManagerImpl::Start(
      std::vector<content::PreconnectRequest> requests,
      net::NetworkTrafficAnnotationTag traffic_annotation) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M159);
--  if (!delegate_ || !delegate_->IsPreconnectEnabled()) {
-+  if (!delegate_ || !(delegate_->IsPreconnectEnabled() ||
-+                      delegate_->IsDnsPrefetchEnabled())) {
+-  if (!CheckAndUpdatePreconnectEnabledOnUI()) {
++  // Also refreshes the value that other threads read.
++  const bool preconnect_enabled = CheckAndUpdatePreconnectEnabledOnUI();
++  if (!preconnect_enabled &&
++      !(delegate_ && delegate_->IsDnsPrefetchEnabled())) {
      return;
    }
    if (!url.SchemeIsHTTPOrHTTPS()) {
      return;
    }
 +  std::erase_if(requests, [&](const auto& request) {
-+    return request.num_sockets > 0 ? !delegate_->IsPreconnectEnabled()
++    return request.num_sockets > 0 ? !preconnect_enabled
 +                                   : !delegate_->IsDnsPrefetchEnabled();
 +  });
 +  if (requests.empty()) {
 +    return;
 +  }
-   PreresolveInfo* info;
-   if (preresolve_info_.find(url) == preresolve_info_.end()) {
-     auto iterator_and_whether_inserted = preresolve_info_.emplace(
-@@ -169,7 +178,7 @@ void PreconnectManagerImpl::StartPreresolveHost(
+   auto [it, inserted] = preresolve_info_.try_emplace(url);
+   if (inserted) {
+     it->second = std::make_unique<PreresolveInfo>(url, requests.size());
+@@ -185,7 +196,7 @@ void PreconnectManagerImpl::StartPreresolveHost(
      const base::UnguessableToken& network_restrictions_id) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M159);
    CHECK(!network_restrictions_id.is_empty(), base::NotFatalUntil::M165);
--  if (!delegate_ || !delegate_->IsPreconnectEnabled()) {
+-  if (!CheckAndUpdatePreconnectEnabledOnUI()) {
 +  if (!delegate_ || !delegate_->IsDnsPrefetchEnabled()) {
      return;
    }
    if (!url.SchemeIsHTTPOrHTTPS()) {
-@@ -193,7 +202,7 @@ void PreconnectManagerImpl::StartPreresolveHosts(
+@@ -209,7 +220,7 @@ void PreconnectManagerImpl::StartPreresolveHosts(
      const base::UnguessableToken& network_restrictions_id) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M159);
    CHECK(!network_restrictions_id.is_empty(), base::NotFatalUntil::M165);
--  if (!delegate_ || !delegate_->IsPreconnectEnabled()) {
+-  if (!CheckAndUpdatePreconnectEnabledOnUI()) {
 +  if (!delegate_ || !delegate_->IsDnsPrefetchEnabled()) {
      return;
    }
    // Push jobs in front of the queue due to higher priority.
-@@ -275,6 +284,10 @@ void PreconnectManagerImpl::PreconnectUrl(
-     std::optional<net::ConnectionKeepAliveConfig> keepalive_config,
+@@ -367,6 +378,10 @@ void PreconnectManagerImpl::PreconnectUrl(
      mojo::PendingRemote<network::mojom::ConnectionChangeObserverClient>
          connection_change_observer_client) const {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 +  if (!delegate_ || !delegate_->IsPreconnectEnabled()) {
 +    return;
 +  }
@@ -605,26 +607,27 @@ diff --git a/content/browser/preloading/preconnect/preconnect_manager_impl.cc b/
    CHECK(!network_restrictions_id.is_empty(), base::NotFatalUntil::M165);
    CHECK(url.DeprecatedGetOriginAsURL() == url, base::NotFatalUntil::M159);
    CHECK(url.SchemeIsHTTPOrHTTPS(), base::NotFatalUntil::M159);
-@@ -313,7 +326,8 @@ std::unique_ptr<ResolveHostClientImpl> PreconnectManagerImpl::PreresolveUrl(
-     const net::NetworkAnonymizationKey& network_anonymization_key,
+@@ -408,7 +423,8 @@ std::unique_ptr<ResolveHostClientImpl> PreconnectManagerImpl::PreresolveUrl(
      const content::StoragePartitionConfig* storage_partition_config,
      const base::UnguessableToken& network_restrictions_id,
+     net::RequestPriority initial_priority,
 -    ResolveHostCallback callback) const {
 +    ResolveHostCallback callback,
 +    int originating_annotation_hash) const {
    CHECK(url.DeprecatedGetOriginAsURL() == url, base::NotFatalUntil::M159);
    // TODO(crbug.com/573950459): CHECK-exclusion: Convert to a CHECK once we are
    // confident it won't be triggered.
-@@ -323,7 +337,7 @@ std::unique_ptr<ResolveHostClientImpl> PreconnectManagerImpl::PreresolveUrl(
+@@ -418,7 +434,8 @@ std::unique_ptr<ResolveHostClientImpl> PreconnectManagerImpl::PreresolveUrl(
  
    return std::make_unique<ResolveHostClientImpl>(
        url, network_anonymization_key, network_restrictions_id,
--      std::move(callback), network_context);
-+      std::move(callback), network_context, originating_annotation_hash);
+-      std::move(callback), network_context, initial_priority);
++      std::move(callback), network_context, initial_priority,
++      originating_annotation_hash);
  }
  
- void PreconnectManagerImpl::LookupProxyForUrl(
-@@ -359,7 +373,10 @@ void PreconnectManagerImpl::TryToLaunchPreresolveJobs() {
+ void PreconnectManagerImpl::TryToLaunchPreresolveJobs() {
+@@ -433,7 +450,10 @@ void PreconnectManagerImpl::TryToLaunchPreresolveJobs() {
  
      PreresolveInfo* info = job->info;
  
@@ -633,50 +636,50 @@ diff --git a/content/browser/preloading/preconnect/preconnect_manager_impl.cc b/
 +        delegate_ && (job->num_sockets > 0 ? delegate_->IsPreconnectEnabled()
 +                                           : delegate_->IsDnsPrefetchEnabled());
 +    if (!(info && info->was_canceled) && enabled) {
-       // This is used to avoid issuing DNS requests when a fixed proxy
-       // configuration is in place, which improves efficiency, and is also
-       // important if the unproxied DNS may contain incorrect entries.
-@@ -426,7 +443,10 @@ void PreconnectManagerImpl::OnProxyLookupFinished(PreresolveJobId job_id,
-         base::OptionalToPtr(job->storage_partition_config),
-         job->network_restrictions_id,
-         base::BindOnce(&PreconnectManagerImpl::OnPreresolveFinished,
--                       weak_factory_.GetWeakPtr(), job_id));
-+                       weak_factory_.GetWeakPtr(), job_id),
-+        job->num_sockets > 0
-+            ? job->traffic_annotation_tag.unique_id_hash_code
-+            : network::alloy::kDnsPrefetch.unique_id_hash_code);
-   }
- }
- 
+       if (info) {
+         ++info->inflight_count;
+         if (delegate_) {
+@@ -456,7 +476,10 @@ void PreconnectManagerImpl::TryToLaunchPreresolveJobs() {
+           base::OptionalToPtr(job->storage_partition_config),
+           job->network_restrictions_id, initial_priority,
+           base::BindOnce(&PreconnectManagerImpl::OnPreresolveFinished,
+-                         weak_factory_.GetWeakPtr(), job_id));
++                         weak_factory_.GetWeakPtr(), job_id),
++          job->num_sockets > 0
++              ? job->traffic_annotation_tag.unique_id_hash_code
++              : network::alloy::kDnsPrefetch.unique_id_hash_code);
+     } else {
+       preresolve_jobs_.Remove(job_id);
+     }
 diff --git a/content/browser/preloading/preconnect/preconnect_manager_impl.h b/content/browser/preloading/preconnect/preconnect_manager_impl.h
 --- a/content/browser/preloading/preconnect/preconnect_manager_impl.h
 +++ b/content/browser/preloading/preconnect/preconnect_manager_impl.h
-@@ -171,7 +171,8 @@ class CONTENT_EXPORT PreconnectManagerImpl : public PreconnectManager {
-       const net::NetworkAnonymizationKey& network_anonymization_key,
+@@ -207,7 +207,8 @@ class CONTENT_EXPORT PreconnectManagerImpl : public PreconnectManager {
        const content::StoragePartitionConfig* storage_partition_config,
        const base::UnguessableToken& network_restrictions_id,
+       net::RequestPriority initial_priority,
 -      ResolveHostCallback callback) const;
 +      ResolveHostCallback callback,
 +      int originating_annotation_hash = 0) const;
-   void LookupProxyForUrl(
-       const GURL& url,
-       const net::NetworkAnonymizationKey& network_anonymization_key,
+ 
+   void TryToLaunchPreresolveJobs();
+   void OnPreresolveFinished(PreresolveJobId job_id, int result);
 diff --git a/content/browser/preloading/resolve_host_client_impl.cc b/content/browser/preloading/resolve_host_client_impl.cc
 --- a/content/browser/preloading/resolve_host_client_impl.cc
 +++ b/content/browser/preloading/resolve_host_client_impl.cc
-@@ -29,7 +29,8 @@ ResolveHostClientImpl::ResolveHostClientImpl(
-     const net::NetworkAnonymizationKey& network_anonymization_key,
+@@ -27,7 +27,8 @@ ResolveHostClientImpl::ResolveHostClientImpl(
      base::optional_ref<const base::UnguessableToken> network_restrictions_id,
      ResolveHostCallback callback,
--    network::mojom::NetworkContext* network_context)
-+    network::mojom::NetworkContext* network_context,
+     network::mojom::NetworkContext* network_context,
+-    net::RequestPriority initial_priority)
++    net::RequestPriority initial_priority,
 +    int originating_annotation_hash)
      : callback_(std::move(callback)) {
    CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M159);
  
-@@ -37,6 +38,7 @@ ResolveHostClientImpl::ResolveHostClientImpl(
-       network::mojom::ResolveHostParameters::New();
-   parameters->initial_priority = net::RequestPriority::IDLE;
+@@ -36,6 +37,7 @@ ResolveHostClientImpl::ResolveHostClientImpl(
+   parameters->initial_priority = initial_priority;
+   parameters->direct_only = true;
    parameters->is_speculative = true;
 +  parameters->alloy_request_annotation = originating_annotation_hash;
    parameters->purpose =
@@ -685,12 +688,12 @@ diff --git a/content/browser/preloading/resolve_host_client_impl.cc b/content/br
 diff --git a/content/browser/preloading/resolve_host_client_impl.h b/content/browser/preloading/resolve_host_client_impl.h
 --- a/content/browser/preloading/resolve_host_client_impl.h
 +++ b/content/browser/preloading/resolve_host_client_impl.h
-@@ -41,7 +41,8 @@ class ResolveHostClientImpl : public network::ResolveHostClientBase {
-       const net::NetworkAnonymizationKey& network_anonymization_key,
+@@ -42,7 +42,8 @@ class ResolveHostClientImpl : public network::ResolveHostClientBase {
        base::optional_ref<const base::UnguessableToken> network_restrictions_id,
        ResolveHostCallback callback,
--      network::mojom::NetworkContext* network_context);
-+      network::mojom::NetworkContext* network_context,
+       network::mojom::NetworkContext* network_context,
+-      net::RequestPriority initial_priority);
++      net::RequestPriority initial_priority,
 +      int originating_annotation_hash = 0);
  
    ResolveHostClientImpl(const ResolveHostClientImpl&) = delete;
@@ -698,7 +701,7 @@ diff --git a/content/browser/preloading/resolve_host_client_impl.h b/content/bro
 diff --git a/content/public/browser/preconnect_manager.h b/content/public/browser/preconnect_manager.h
 --- a/content/public/browser/preconnect_manager.h
 +++ b/content/public/browser/preconnect_manager.h
-@@ -80,6 +80,7 @@ class CONTENT_EXPORT PreconnectManager {
+@@ -84,6 +84,7 @@ class CONTENT_EXPORT PreconnectManager {
  
      // Returns true if the preconnect functionality is enabled.
      virtual bool IsPreconnectEnabled() = 0;

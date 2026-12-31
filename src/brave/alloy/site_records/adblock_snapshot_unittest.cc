@@ -5,7 +5,7 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/test/bind.h"
 #include "base/test/test_future.h"
-#include "brave/components/brave_shields/content/browser/ad_block_engine.h"
+#include "brave/components/brave_shields/core/browser/ad_block_engine.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/origin.h"
@@ -44,9 +44,9 @@ TEST_F(AdBlockSnapshotTest, ColdQualifiedCacheReusesOnlyMatchingConfigurationSou
   EXPECT_FALSE(Read(false,Identity('x','b')));EXPECT_FALSE(Read(false,Identity('a','x')));EXPECT_FALSE(Read(true,Identity()));
   auto restored=Read(false,Identity());ASSERT_TRUE(restored);EXPECT_EQ(dat,*restored);
   brave_shields::AdBlockEngine native(false);auto resources=adblock::new_empty_resource_storage();ASSERT_TRUE(native.Load(true,*restored,*resources));
-  EXPECT_TRUE(native.ShouldStartRequest(GURL("https://snapshot-private.invalid/image.png"),blink::mojom::ResourceType::kImage,
+  EXPECT_TRUE(native.ShouldStartRequest(GURL("https://snapshot-private.invalid/image.png"),brave_shields::AdBlockRequestType::kImage,
       url::Origin::Create(GURL("https://page.invalid")),"GET",false,false,false).matched);
-  EXPECT_FALSE(native.ShouldStartRequest(GURL("https://unrelated.invalid/image.png"),blink::mojom::ResourceType::kImage,
+  EXPECT_FALSE(native.ShouldStartRequest(GURL("https://unrelated.invalid/image.png"),brave_shields::AdBlockRequestType::kImage,
       url::Origin::Create(GURL("https://page.invalid")),"GET",false,false,false).matched);EXPECT_TRUE(errors.empty());
 }
 TEST_F(AdBlockSnapshotTest, UnqualifiedBytesCannotEnterQualifiedReadAndDropPreservesConfiguration){

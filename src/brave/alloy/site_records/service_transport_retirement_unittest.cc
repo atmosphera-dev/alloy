@@ -260,7 +260,8 @@ class ServiceTransportRetirementTest : public testing::Test {
         GURL("https://pending-transport.test/"), Origin(owner),
         Isolation(owner).network_anonymization_key(), {}, {},
         network::mojom::WebTransportCongestionControl::kDefault, std::nullopt,
-        std::nullopt, {}, client->CreateRemote(), mojo::NullRemote(), nullptr,
+        std::nullopt, {}, /*throttling_profile_id=*/std::nullopt,
+        client->CreateRemote(), mojo::NullRemote(), nullptr,
         network::GetTestNetworkRestrictionsId());
   }
 

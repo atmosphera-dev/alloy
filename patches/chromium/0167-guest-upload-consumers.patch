@@ -35,7 +35,7 @@
    if (!security_check_success) {
      std::unique_ptr<storage::BlobDataHandle> handle =
          blob_storage_context->context()->AddBrokenBlob(
-@@ -100,7 +115,7 @@ void FileBackedBlobFactoryBase::RegisterBlob(
+@@ -99,7 +114,7 @@ void FileBackedBlobFactoryBase::RegisterBlob(
      RegisterBlobCallback finish_callback) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
  
@@ -44,9 +44,9 @@
        ChildProcessSecurityPolicyImpl::GetInstance()->CanReadFile(process_id_,
                                                                   file->path);
  
-@@ -108,9 +123,14 @@ void FileBackedBlobFactoryBase::RegisterBlob(
+@@ -107,9 +122,14 @@ void FileBackedBlobFactoryBase::RegisterBlob(
    const std::string uuid = base::Uuid::GenerateRandomV4().AsLowercaseString();
-   base::OnceClosure done = base::BindOnce(std::move(finish_callback), uuid);
+   std::move(finish_callback).Run(uuid);
  
 +  base::OnceClosure guest_consumer;
 +#if BUILDFLAG(IS_LINUX)
@@ -58,8 +58,8 @@
 +      std::move(file), std::move(guest_consumer),
 +      GetAccessCallback(url_for_file_access_checks),
        security_check_success, blob_storage_context_);
-   if (block_on_registration) {
-     content::GetIOThreadTaskRunner({})->PostTaskAndReply(
+   content::GetIOThreadTaskRunner({})->PostTask(FROM_HERE,
+                                                std::move(do_register));
 --- a/content/browser/blob_storage/file_backed_blob_factory_base.h
 +++ b/content/browser/blob_storage/file_backed_blob_factory_base.h
 @@ -18,6 +18,7 @@
@@ -70,7 +70,7 @@
  
  // `FileBackedBlobFactoryBase` is an abstract class to allow the registration of
  // file backed blobs. The URL used for the registration should be the URL of the
-@@ -63,6 +64,7 @@ class CONTENT_EXPORT FileBackedBlobFactoryBase
+@@ -62,6 +63,7 @@ class CONTENT_EXPORT FileBackedBlobFactoryBase
  
   private:
    virtual GURL GetCurrentUrl() = 0;

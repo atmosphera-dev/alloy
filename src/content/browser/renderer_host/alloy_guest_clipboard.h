@@ -3,6 +3,12 @@
 #ifndef CONTENT_BROWSER_RENDERER_HOST_ALLOY_GUEST_CLIPBOARD_H_
 #define CONTENT_BROWSER_RENDERER_HOST_ALLOY_GUEST_CLIPBOARD_H_
 
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/containers/span.h"
+#include "content/common/content_export.h"
 #include "content/public/browser/alloy_guest_integration.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "ui/base/clipboard/clipboard.h"
@@ -19,6 +25,15 @@ class AlloyGuestClipboard final
   AlloyGuestClipboard(RenderFrameHost* frame,
                        base::RepeatingCallback<bool()> receiver_admitted);
   ~AlloyGuestClipboard() override;
+
+  // The native format for links: UTF-16 lines, by turns an address and its
+  // title. A title has no line breaks of its own. Decoding skips addresses that
+  // are not valid.
+  CONTENT_EXPORT static std::string EncodeLinks(
+      base::span<const ui::ClipboardUrlInfo> links);
+  CONTENT_EXPORT static std::vector<ui::ClipboardUrlInfo> DecodeLinks(
+      std::string_view bytes);
+
   void RefreshSequence(ui::ClipboardBuffer buffer,
                           base::OnceCallback<void(bool)> done);
   // The policy owner supplies its original token, not this backend's mutable
@@ -67,6 +82,8 @@ class AlloyGuestClipboard final
       ReadFilenamesCallback callback) const override;
   void ReadURL(const std::optional<ui::DataTransferEndpoint>&,
       ReadUrlCallback callback) const override;
+  void ReadURLs(const std::optional<ui::DataTransferEndpoint>&,
+      ReadUrlsCallback callback) const override;
   void ReadData(const ui::ClipboardFormatType& format,
       const std::optional<ui::DataTransferEndpoint>&,
       ReadDataCallback callback) const override;
@@ -98,7 +115,7 @@ class AlloyGuestClipboard final
   void WriteSvg(std::string_view markup) override;
   void WriteRTF(std::string_view rtf) override;
   void WriteFilenames(std::vector<ui::FileInfo> files) override;
-  void WriteURL(const ui::ClipboardUrlInfo& url) override;
+  void WriteURLs(base::span<const ui::ClipboardUrlInfo> urls) override;
   void WriteWebSmartPaste() override;
   void WriteBitmap(const SkBitmap& bitmap) override;
   void WriteData(const ui::ClipboardFormatType& format,

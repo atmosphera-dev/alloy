@@ -21,7 +21,7 @@ diff --git a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc b/c
      keep_alive->profile_ = profile->GetWeakPtr();
      keep_alive->origin_ = origin;
      return keep_alive;
-@@ -45,14 +48,21 @@ std::unique_ptr<ScopedProfileKeepAlive> ScopedProfileKeepAlive::TryAcquire(
+@@ -45,16 +48,23 @@ std::unique_ptr<ScopedProfileKeepAlive> ScopedProfileKeepAlive::TryAcquire(
  
  ScopedProfileKeepAlive::ScopedProfileKeepAlive(Profile* profile,
                                                 ProfileKeepAliveOrigin origin)
@@ -38,14 +38,16 @@ diff --git a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc b/c
  }
  
  ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
-   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+   // TODO(crbug.com/589109388): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
 +  if (!managed_) {
 +    return;
 +  }
    if (!base::FeatureList::IsEnabled(features::kDestroyProfileOnBrowserClose)) {
      // Decrementing the refcount won't cause Profile destruction in this
      // configuration, so we don't need to post a task.
-@@ -70,6 +80,11 @@ ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
+@@ -72,6 +82,11 @@ ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
  
  ScopedProfileKeepAlive::ScopedProfileKeepAlive() = default;
  

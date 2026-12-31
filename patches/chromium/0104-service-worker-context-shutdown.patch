@@ -1,26 +1,6 @@
---- a/content/browser/service_worker/service_worker_context_core.h
-+++ b/content/browser/service_worker/service_worker_context_core.h
-@@ -545,7 +545,8 @@
-   }
- 
-   base::WeakPtr<ServiceWorkerContextCore> AsWeakPtr() {
--    return weak_factory_.GetWeakPtr();
-+    return is_shutting_down_ ? base::WeakPtr<ServiceWorkerContextCore>()
-+                             : weak_factory_.GetWeakPtr();
-   }
- 
-   int GetNextEmbeddedWorkerId();
-@@ -720,6 +721,7 @@
- 
-   base::ObserverList<TestVersionObserver> test_version_observers_;
- 
-+  bool is_shutting_down_ = false;
-   base::WeakPtrFactory<ServiceWorkerContextCore> weak_factory_{this};
- };
- 
 --- a/content/browser/service_worker/service_worker_context_core.cc
 +++ b/content/browser/service_worker/service_worker_context_core.cc
-@@ -400,11 +400,22 @@
+@@ -401,11 +401,22 @@ ServiceWorkerContextCore::ServiceWorkerContextCore(
  }
  
  ServiceWorkerContextCore::~ServiceWorkerContextCore() {
@@ -44,9 +24,29 @@
  }
  
  ServiceWorkerClientOwner::ServiceWorkerClientIterator
+--- a/content/browser/service_worker/service_worker_context_core.h
++++ b/content/browser/service_worker/service_worker_context_core.h
+@@ -543,7 +543,8 @@ class CONTENT_EXPORT ServiceWorkerContextCore
+   }
+ 
+   base::WeakPtr<ServiceWorkerContextCore> AsWeakPtr() {
+-    return weak_factory_.GetWeakPtr();
++    return is_shutting_down_ ? base::WeakPtr<ServiceWorkerContextCore>()
++                             : weak_factory_.GetWeakPtr();
+   }
+ 
+   int GetNextEmbeddedWorkerId();
+@@ -714,6 +715,7 @@ class CONTENT_EXPORT ServiceWorkerContextCore
+ 
+   base::ObserverList<TestVersionObserver> test_version_observers_;
+ 
++  bool is_shutting_down_ = false;
+   base::WeakPtrFactory<ServiceWorkerContextCore> weak_factory_{this};
+ };
+ 
 --- a/content/browser/service_worker/service_worker_version.cc
 +++ b/content/browser/service_worker/service_worker_version.cc
-@@ -2604,6 +2604,15 @@
+@@ -2702,6 +2702,15 @@ void ServiceWorkerVersion::DidEnsureLiveRegistrationForStartWorker(
      StatusCallback callback,
      blink::ServiceWorkerStatusCode status,
      scoped_refptr<ServiceWorkerRegistration> registration) {
@@ -62,10 +62,10 @@
    scoped_refptr<ServiceWorkerRegistration> protect = registration;
    if (status == blink::ServiceWorkerStatusCode::kErrorNotFound) {
      // When the registration has already been deleted from the storage but its
-@@ -3246,8 +3255,8 @@
-   // the worker was stopping. The worker must be restarted to fulfill the
-   // request.
+@@ -3376,8 +3385,8 @@ void ServiceWorkerVersion::OnStoppedInternal(
+   // stopping. The worker must be restarted to fulfill the request.
    bool should_restart = !start_callbacks_.empty();
+   bool is_restart_disallowed = false;
 -  if (is_redundant() || in_dtor_) {
 -    // This worker will be destroyed soon.
 +  if (!context_ || is_redundant() || in_dtor_) {

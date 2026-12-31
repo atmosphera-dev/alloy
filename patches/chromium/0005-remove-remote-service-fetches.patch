@@ -78,7 +78,7 @@
  
  void SpellcheckHunspellDictionary::RetryDownloadDictionary(
      content::BrowserContext* browser_context) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
 -  if (dictionary_file_.file.IsValid()) {
 -    NOTREACHED();
 -  }
@@ -89,13 +89,13 @@
  }
  
  bool SpellcheckHunspellDictionary::IsReady() const {
-@@ -222,116 +182,8 @@ bool SpellcheckHunspellDictionary::IsDownloadFailure() {
+@@ -222,117 +182,8 @@ bool SpellcheckHunspellDictionary::IsDownloadFailure() {
    return download_status_ == DOWNLOAD_FAILED;
  }
  
 -void SpellcheckHunspellDictionary::OnSimpleLoaderComplete(
 -    std::optional<std::string> data) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
 -
 -  bool is_success = simple_loader_->NetError() == net::OK;
 -  int response_code = -1;
@@ -147,7 +147,7 @@
 -  }
 -
 -  std::string bdict_file = dictionary_file_.path.BaseName().MaybeAsASCII();
--  DCHECK(!bdict_file.empty());
+-  CHECK(!bdict_file.empty(), base::NotFatalUntil::M163);
 -
 -  static const char kDownloadServerUrl[] =
 -      "https://dict.brave.com/edgedl/chrome/dict/";
@@ -157,8 +157,8 @@
 -}
 -
 -void SpellcheckHunspellDictionary::DownloadDictionary(GURL url) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
--  DCHECK(browser_context_);
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
+-  CHECK(browser_context_, base::NotFatalUntil::M163);
 -
 -  download_status_ = DOWNLOAD_IN_PROGRESS;
 -  for (Observer& observer : observers_)
@@ -176,6 +176,7 @@
 -            "The spell checking language identifier. No user identifier is "
 -            "sent."
 -          destination: GOOGLE_OWNED_SERVICE
+-          static_content: true
 -        }
 -        policy {
 -          cookies_allowed: NO
@@ -207,7 +208,7 @@
  }
  
  #if !BUILDFLAG(IS_ANDROID)
-@@ -416,40 +268,16 @@ void SpellcheckHunspellDictionary::InitializeDictionaryLocationComplete(
+@@ -417,40 +268,16 @@ void SpellcheckHunspellDictionary::InitializeDictionaryLocationComplete(
    dictionary_file_ = std::move(file);
  
    if (!dictionary_file_.file.IsValid()) {
@@ -236,7 +237,7 @@
  
 -void SpellcheckHunspellDictionary::SaveDictionaryDataComplete(
 -    bool dictionary_saved) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M163);
  
 -  if (dictionary_saved) {
 -    download_status_ = DOWNLOAD_NONE;
@@ -293,7 +294,7 @@
  
 --- a/components/component_updater/component_updater_service.cc
 +++ b/components/component_updater/component_updater_service.cc
-@@ -178,22 +178,7 @@ base::Version CrxUpdateService::GetMaxPreviousProductVersion(
+@@ -146,19 +146,7 @@ base::Version CrxUpdateService::GetMaxPreviousProductVersion(
  
  void CrxUpdateService::Start() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -307,12 +308,9 @@
 -          << "Next update attempt will take place in "
 -          << config_->NextCheckDelay() << " seconds. ";
 -
--  scheduler_->Schedule(
--      config_->InitialDelay(), config_->NextCheckDelay(),
--      base::BindRepeating(
--          base::IgnoreResult(&CrxUpdateService::CheckForUpdates),
--          weak_ptr_factory_.GetWeakPtr()),
--      base::DoNothing());
+-  scheduler_->Schedule(config_->InitialDelay(), config_->NextCheckDelay(),
+-                       base::BindRepeating(&CrxUpdateService::CheckForUpdates,
+-                                           weak_ptr_factory_.GetWeakPtr()));
 +  // Release resources replace remote component updates; never start a timer.
  }
  
@@ -334,7 +332,7 @@
  }
  
  std::string V4UpdateProtocolManager::GetBase64SerializedUpdateRequestProto() {
-@@ -207,63 +202,7 @@ bool V4UpdateProtocolManager::ParseUpdateResponse(
+@@ -206,64 +201,7 @@ bool V4UpdateProtocolManager::ParseUpdateResponse(
  
  void V4UpdateProtocolManager::IssueUpdateRequest() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -358,6 +356,7 @@
 -             "The state of the local DB is sent so the server can send just "
 -             "the changes. This doesn't include any user data."
 -          destination: GOOGLE_OWNED_SERVICE
+-          api_service_name: "safebrowsing.googleapis.com"
 -        }
 -        policy {
 -          cookies_allowed: YES
@@ -401,7 +400,7 @@
  void V4UpdateProtocolManager::HandleTimeout(
 --- a/components/update_client/net/network_impl.cc
 +++ b/components/update_client/net/network_impl.cc
-@@ -4,117 +4,21 @@
+@@ -4,120 +4,21 @@
  
  #include "components/update_client/net/network_impl.h"
  
@@ -442,12 +441,12 @@
 -const net::NetworkTrafficAnnotationTag traffic_annotation =
 -    net::DefineNetworkTrafficAnnotation("update_client", R"(
 -        semantics {
--          sender: "Component Updater and Extension Updater"
+-          sender: "Component Updater, Extension Updater, and Activity Reporter"
 -          description:
--            "This network module is used by both the component and the "
--            "extension updaters in Chrome. "
+-            "This network module is used by the component updater, extension "
+-            "updater, and activity reporter in Chrome. "
 -            "The component updater is responsible for updating code and data "
--            "modules such as Flash, CrlSet, Origin Trials, etc. These modules "
+-            "modules such as CrlSet, Origin Trials, etc. These modules "
 -            "are updated on cycles independent of the Chrome release tracks. "
 -            "It runs in the browser process and communicates with a set of "
 -            "servers using the Omaha protocol to find the latest versions of "
@@ -455,6 +454,8 @@
 -            "Chrome. "
 -            "The extension updater works similarly, but it updates user "
 -            "extensions instead of Chrome components. "
+-            "The activity reporter uses this module to report active browser "
+-            "usage to the update server. "
 -          trigger: "Manual or automatic software updates."
 -          data:
 -            "Various OS and Chrome parameters such as version, bitness, "
@@ -463,6 +464,7 @@
 -            "The URL that refers to a component CRX payload is obfuscated for "
 -            "most components."
 -          destination: GOOGLE_OWNED_SERVICE
+-          api_service_name: "update.googleapis.com"
 -        }
 -        policy {
 -          cookies_allowed: YES
@@ -522,7 +524,7 @@
  NetworkFetcherImpl::~NetworkFetcherImpl() = default;
  
  void NetworkFetcherImpl::PostRequest(
-@@ -125,48 +29,12 @@ void NetworkFetcherImpl::PostRequest(
+@@ -128,48 +29,12 @@ void NetworkFetcherImpl::PostRequest(
      ResponseStartedCallback response_started_callback,
      ProgressCallback progress_callback,
      PostRequestCompleteCallback post_request_complete_callback) {
@@ -577,7 +579,7 @@
  }
  
  base::OnceClosure NetworkFetcherImpl::DownloadToFile(
-@@ -175,92 +43,22 @@ base::OnceClosure NetworkFetcherImpl::DownloadToFile(
+@@ -178,92 +43,22 @@ base::OnceClosure NetworkFetcherImpl::DownloadToFile(
      ResponseStartedCallback response_started_callback,
      ProgressCallback progress_callback,
      DownloadToFileCompleteCallback download_to_file_complete_callback) {
@@ -717,7 +719,7 @@
  }  // namespace update_client
 --- a/components/variations/service/variations_service.cc
 +++ b/components/variations/service/variations_service.cc
-@@ -117,18 +117,12 @@ const uint32_t kServerPublicKeyVersion = 1;
+@@ -121,18 +121,12 @@ const uint32_t kServerPublicKeyVersion = 1;
  // For the HTTP date headers, the resolution of the server time is 1 second.
  const uint32_t kServerTimeResolutionInSeconds = 1;
  
@@ -736,7 +738,7 @@
  // Returns a string that will be used for the value of the 'osname' URL param
  // to the variations server.
  std::string GetPlatformString() {
-@@ -282,22 +276,8 @@ bool GetInstanceManipulations(const net::HttpResponseHeaders* headers,
+@@ -290,22 +284,8 @@ bool GetInstanceManipulations(const net::HttpResponseHeaders* headers,
  // Variations seed fetching is only enabled in official Chrome builds, if a URL
  // is specified on the command line, and for testing.
  bool IsFetchingEnabled() {
@@ -760,8 +762,8 @@
 +  return false;
  }
  
- // Returns the already downloaded first run seed, and clear the seed from the
-@@ -727,23 +707,11 @@ std::unique_ptr<VariationsService> VariationsService::Create(
+ // Returns the already downloaded first-run seed from native staging storage if
+@@ -757,23 +737,11 @@ std::unique_ptr<VariationsService> VariationsService::Create(
  }
  
  // static
@@ -787,7 +789,7 @@
  }
  
  void VariationsService::FetchSeedOverHTTPS() {
-@@ -775,78 +743,7 @@ const std::string& VariationsService::GetLatestSerialNumber() {
+@@ -805,78 +773,7 @@ const std::string& VariationsService::GetLatestSerialNumber() {
  void VariationsService::DoFetchFromURL(const GURL& url,
                                         std::string header_serial_number) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -867,7 +869,7 @@
  }
  
  void VariationsService::ContinueRetryOverHTTP(
-@@ -1143,20 +1040,8 @@ void VariationsService::InitResourceRequestedAllowedNotifier() {
+@@ -1172,20 +1069,8 @@ void VariationsService::InitResourceRequestedAllowedNotifier() {
  }
  
  void VariationsService::StartRepeatedVariationsSeedFetch() {

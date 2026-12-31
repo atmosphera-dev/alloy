@@ -1,6 +1,6 @@
 --- a/services/network/cors/cors_url_loader.cc
 +++ b/services/network/cors/cors_url_loader.cc
-@@ -510,6 +510,30 @@ CorsURLLoader::CorsURLLoader(
+@@ -502,6 +502,30 @@ CorsURLLoader::CorsURLLoader(
    }
  }
  
@@ -31,7 +31,7 @@
  CorsURLLoader::~CorsURLLoader() {
    TRACE_EVENT("loading", "CorsURLLoader::~CorsURLLoader",
                net::NetLogWithSourceToFlow(net_log_));
-@@ -521,6 +545,10 @@ CorsURLLoader::~CorsURLLoader() {
+@@ -513,6 +537,10 @@ CorsURLLoader::~CorsURLLoader() {
  }
  
  void CorsURLLoader::Start() {
@@ -42,7 +42,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::Start",
                net::NetLogWithSourceToFlow(net_log_));
    if (fetch_cors_flag_ && IsCorsEnabledRequestMode(request_.mode)) {
-@@ -546,6 +574,10 @@ void CorsURLLoader::Start() {
+@@ -538,6 +566,10 @@ void CorsURLLoader::Start() {
  void CorsURLLoader::FollowRedirect(
      network::HttpRequestHeadersUpdateParams headers_update_params,
      const std::optional<GURL>& new_url) {
@@ -53,7 +53,7 @@
    // If this is a navigation from a renderer, then its a service worker
    // passthrough of a navigation request.  Since this case uses manual
    // redirect mode FollowRedirect() should never be called.
-@@ -795,11 +827,19 @@ void CorsURLLoader::FollowRedirect(
+@@ -800,11 +832,19 @@ void CorsURLLoader::FollowRedirect(
  
  void CorsURLLoader::SetPriority(net::RequestPriority priority,
                                  int32_t intra_priority_value) {
@@ -73,7 +73,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
  
-@@ -812,6 +852,10 @@ void CorsURLLoader::OnReceiveResponse(
+@@ -817,6 +857,10 @@ void CorsURLLoader::OnReceiveResponse(
      mojom::URLResponseHeadPtr response_head,
      mojo::ScopedDataPipeConsumerHandle body,
      std::optional<mojo_base::BigBuffer> cached_metadata) {
@@ -84,7 +84,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -940,6 +984,10 @@ void CorsURLLoader::CheckTainted(const net::RedirectInfo& redirect_info) {
+@@ -945,6 +989,10 @@ void CorsURLLoader::CheckTainted(const net::RedirectInfo& redirect_info) {
  
  void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
                                        mojom::URLResponseHeadPtr response_head) {
@@ -95,7 +95,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -1088,6 +1136,10 @@ void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
+@@ -1101,6 +1149,10 @@ void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
  void CorsURLLoader::OnUploadProgress(int64_t current_position,
                                       int64_t total_size,
                                       OnUploadProgressCallback ack_callback) {
@@ -106,7 +106,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    forwarding_client_->OnUploadProgress(current_position, total_size,
-@@ -1095,6 +1147,10 @@ void CorsURLLoader::OnUploadProgress(int64_t current_position,
+@@ -1108,6 +1160,10 @@ void CorsURLLoader::OnUploadProgress(int64_t current_position,
  }
  
  void CorsURLLoader::OnTransferSizeUpdated(int32_t transfer_size_diff) {
@@ -117,7 +117,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -1104,6 +1160,10 @@ void CorsURLLoader::OnTransferSizeUpdated(int32_t transfer_size_diff) {
+@@ -1117,6 +1173,10 @@ void CorsURLLoader::OnTransferSizeUpdated(int32_t transfer_size_diff) {
  }
  
  void CorsURLLoader::OnComplete(const URLLoaderCompletionStatus& status) {
@@ -128,7 +128,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
  
-@@ -1241,6 +1301,10 @@ void CorsURLLoader::MaybeSetOriginHeader(
+@@ -1255,6 +1315,10 @@ void CorsURLLoader::MaybeSetOriginHeader(
  }
  
  void CorsURLLoader::StartRequest() {
@@ -139,7 +139,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::StartRequest",
                net::NetLogWithSourceToFlow(net_log_));
    if (fetch_cors_flag_ && !skip_cors_enabled_scheme_check_ &&
-@@ -1299,6 +1363,10 @@ bool CorsURLLoader::CheckPreflightRequired() {
+@@ -1313,6 +1377,10 @@ bool CorsURLLoader::CheckPreflightRequired() {
  }
  
  void CorsURLLoader::StartPreflightCheck() {
@@ -150,7 +150,7 @@
    mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver> remote_observer;
  
    std::unique_ptr<PreflightController::PreflightCheckHandle> handle =
-@@ -1377,7 +1445,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
+@@ -1391,7 +1459,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
      int net_error,
      std::optional<CorsErrorStatus> status,
      bool has_authorization_covered_by_wildcard) {
@@ -161,7 +161,7 @@
  
    has_authorization_covered_by_wildcard_ =
        has_authorization_covered_by_wildcard;
-@@ -1404,6 +1475,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
+@@ -1418,6 +1489,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
  }
  
  void CorsURLLoader::StartNetworkRequest() {
@@ -172,15 +172,15 @@
    TRACE_EVENT("loading", "CorsURLLoader::StartNetworkRequest",
                net::NetLogWithSourceToFlow(net_log_));
    // When `kAvoidCorsURLLoaderRestartOnRedirect` is disabled (legacy behavior),
-@@ -1437,6 +1512,7 @@ void CorsURLLoader::StartNetworkRequest() {
-     }
+@@ -1449,6 +1524,7 @@ void CorsURLLoader::StartNetworkRequest() {
+                                *request_.revalidation_last_modified);
    }
  
 +  auto admitted = weak_factory_.GetWeakPtr();
    if (sync_network_loader_factory_) {
      sync_network_loader_factory_->CreateLoaderAndStartWithSyncClient(
          network_loader_.BindNewPipeAndPassReceiver(), request_id_, options_,
-@@ -1448,6 +1524,8 @@ void CorsURLLoader::StartNetworkRequest() {
+@@ -1460,6 +1536,8 @@ void CorsURLLoader::StartNetworkRequest() {
          request_, network_client_receiver_.BindNewPipeAndPassRemote(),
          traffic_annotation_);
    }
@@ -189,7 +189,7 @@
    network_client_receiver_.set_disconnect_handler(base::BindOnce(
        &CorsURLLoader::OnNetworkClientMojoDisconnect, base::Unretained(this)));
  
-@@ -1455,6 +1533,10 @@ void CorsURLLoader::StartNetworkRequest() {
+@@ -1467,6 +1545,10 @@ void CorsURLLoader::StartNetworkRequest() {
  }
  
  void CorsURLLoader::HandleComplete(URLLoaderCompletionStatus status) {
@@ -200,7 +200,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::HandleComplete",
                net::NetLogWithSourceToFlow(net_log_), "error_code",
                status.error_code);
-@@ -1658,6 +1740,10 @@ mojom::ClientSecurityStatePtr CorsURLLoader::CloneClientSecurityState() const {
+@@ -1670,6 +1752,10 @@ mojom::ClientSecurityStatePtr CorsURLLoader::CloneClientSecurityState() const {
  }
  
  void CorsURLLoader::OnSharedDictionaryWritten(bool success) {
@@ -221,7 +221,7 @@
  #include "services/network/public/cpp/cors/cors_error_status.h"
  #include "services/network/public/cpp/cross_origin_embedder_policy.h"
  #include "services/network/public/cpp/http_request_headers_update_params.h"
-@@ -104,6 +105,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
+@@ -105,6 +106,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
    CorsURLLoader& operator=(const CorsURLLoader&) = delete;
  
    ~CorsURLLoader() override;
@@ -232,7 +232,7 @@
  
    // Starts processing the request. This is expected to be called right after
    // the constructor.
-@@ -245,6 +250,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
+@@ -246,6 +251,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
    disk_cache::Backend* GetCurrentBackend() const;
  #endif  // BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
  
@@ -242,18 +242,18 @@
    // We need to save these for redirect, and DevTools.
 --- a/services/network/cors/cors_url_loader_factory.cc
 +++ b/services/network/cors/cors_url_loader_factory.cc
-@@ -4,6 +4,10 @@
+@@ -6,6 +6,10 @@
  
- #include "services/network/cors/cors_url_loader_factory.h"
+ #include <stddef.h>
  
 +#include "base/barrier_closure.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/task/single_thread_task_runner.h"
 +
  #include <optional>
+ #include <string>
  #include <utility>
- 
-@@ -328,6 +332,72 @@ CorsURLLoaderFactory::CorsURLLoaderFactory(
+@@ -331,6 +335,72 @@ CorsURLLoaderFactory::CorsURLLoaderFactory(
    }
  }
  
@@ -326,7 +326,7 @@
  CorsURLLoaderFactory::~CorsURLLoaderFactory() {
    // Delete loaders one at a time, since deleting one loader can cause another
    // loader waiting on it to fail synchronously, which could result in the other
-@@ -381,6 +451,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
+@@ -389,6 +459,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      const ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -340,7 +340,7 @@
    if (!context_->alloy_guard()
             .DecideRequest(
                 traffic_annotation.unique_id_hash_code,
-@@ -407,6 +484,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
+@@ -415,6 +492,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -376,7 +376,7 @@
  
    mojom::URLLoaderNetworkServiceObserver* url_loader_network_service_observer()
        const;
-@@ -185,6 +191,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
+@@ -164,6 +170,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
  
    // The NetworkContext owns `this`. Initialized in the construct and must be
    // non-null.
@@ -384,7 +384,7 @@
    const raw_ptr<NetworkContext> context_ = nullptr;
  
    // If false, ResourceRequests cannot have their `trusted_params` fields set.
-@@ -255,6 +262,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
+@@ -237,6 +244,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
    bool prevent_self_deletion_ = false;
  
    std::optional<base::UnguessableToken> network_restrictions_id_;
@@ -427,7 +427,7 @@
  #include "services/network/public/mojom/clear_data_filter.mojom-forward.h"
  #include "services/network/public/mojom/fetch_api.mojom-shared.h"
  #include "url/origin.h"
-@@ -89,6 +90,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PreflightCache final {
+@@ -88,6 +89,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PreflightCache final {
    // cleared. Top-frame site partitions emptied by filtering are pruned from the
    // cache.
    void ClearCache(mojom::ClearDataFilterPtr url_filter);
@@ -520,7 +520,7 @@
      if (devtools_observer_ && *devtools_observer_) {
        DCHECK(devtools_request_id_);
        mojom::URLResponseHeadDevToolsInfoPtr head_info =
-@@ -500,6 +537,10 @@ class PreflightController::PreflightLoader final {
+@@ -498,6 +535,10 @@ class PreflightController::PreflightLoader final {
    }
  
    void HandleResponseBody(std::optional<std::string> response_body) {
@@ -531,7 +531,7 @@
      const int error = loader_->NetError();
      const std::optional<URLLoaderCompletionStatus>& status =
          loader_->CompletionStatus();
-@@ -529,6 +570,7 @@ class PreflightController::PreflightLoader final {
+@@ -527,6 +568,7 @@ class PreflightController::PreflightLoader final {
    }
  
    // PreflightController owns all PreflightLoader instances, and should outlive.
@@ -539,7 +539,7 @@
    const raw_ptr<PreflightController> controller_;
  
    // Holds SimpleURLLoader instance for the CORS-preflight request.
-@@ -547,6 +589,9 @@ class PreflightController::PreflightLoader final {
+@@ -545,6 +587,9 @@ class PreflightController::PreflightLoader final {
    const bool acam_preflight_spec_conformant_;
    mojo::Remote<mojom::URLLoaderNetworkServiceObserver>
        url_loader_network_service_observer_;
@@ -549,7 +549,7 @@
    base::WeakPtrFactory<PreflightLoader> weak_factory_{this};
  };
  
-@@ -604,6 +649,34 @@ PreflightController::CheckPreflightAccessForTesting(
+@@ -602,6 +647,34 @@ PreflightController::CheckPreflightAccessForTesting(
  PreflightController::PreflightController(NetworkService* network_service)
      : network_service_(network_service) {}
  
@@ -606,7 +606,7 @@
    // makes a preflight request if it is needed. A result will be notified
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -1960,6 +1960,36 @@ void NetworkContext::ClearDomainReliability(
+@@ -2136,6 +2136,36 @@ void NetworkContext::ClearDomainReliability(
    std::move(callback).Run();
  }
  
@@ -645,7 +645,7 @@
      base::OnceClosure done) {
 --- a/services/network/network_context.h
 +++ b/services/network/network_context.h
-@@ -218,6 +218,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+@@ -226,6 +226,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
    static void SetCertVerifierForTesting(net::CertVerifier* cert_verifier);
  
    net::URLRequestContext* url_request_context() { return url_request_context_; }
@@ -871,15 +871,15 @@
    next_->DeleteIfNeeded();
 --- a/services/network/prefetch_matching_url_loader_factory.h
 +++ b/services/network/prefetch_matching_url_loader_factory.h
-@@ -17,6 +17,7 @@
+@@ -16,6 +16,7 @@
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
  #include "mojo/public/cpp/bindings/pending_remote.h"
  #include "mojo/public/cpp/bindings/receiver_set.h"
- #include "net/base/network_handle.h"
 +#include "services/network/native_network_retirement.h"
  #include "services/network/public/mojom/network_context.mojom-forward.h"
  #include "services/network/public/mojom/url_loader.mojom-forward.h"
  #include "services/network/public/mojom/url_loader_factory.mojom.h"
-@@ -60,6 +61,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
+@@ -59,6 +60,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
        const PrefetchMatchingURLLoaderFactory&) = delete;
  
    ~PrefetchMatchingURLLoaderFactory() final;
@@ -889,7 +889,7 @@
  
    // Implementation of mojom::URLLoaderFactory.
    void CreateLoaderAndStart(
-@@ -103,12 +107,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
+@@ -100,12 +104,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
    void OnDisconnect();
    bool IsRequestSafeForMatching(const ResourceRequest& request);
  
@@ -1109,7 +1109,7 @@
  }  // namespace network
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
-@@ -764,7 +764,31 @@ void URLLoader::ScheduleStart() {
+@@ -790,7 +790,31 @@ void URLLoader::ScheduleStart() {
      url_request_->Start();
  }
  
@@ -1141,7 +1141,7 @@
    TRACE_EVENT("loading", "URLLoader::~URLLoader",
                net::NetLogWithSourceToFlow(url_request_->net_log()));
    if (keepalive_ && keepalive_statistics_recorder_) {
-@@ -786,6 +810,10 @@ const void* const URLLoader::kUserDataKey = &URLLoader::kUserDataKey;
+@@ -812,6 +836,10 @@ const void* const URLLoader::kUserDataKey = &URLLoader::kUserDataKey;
  void URLLoader::FollowRedirect(
      network::HttpRequestHeadersUpdateParams headers_update_params,
      const std::optional<GURL>& new_url) {
@@ -1152,7 +1152,7 @@
    if (!deferred_redirect_url_) {
      NOTREACHED();
    }
-@@ -855,6 +883,10 @@ void URLLoader::FollowRedirect(
+@@ -881,6 +909,10 @@ void URLLoader::FollowRedirect(
  
  void URLLoader::SetPriority(net::RequestPriority priority,
                              int32_t intra_priority_value) {
@@ -1163,7 +1163,7 @@
    if (url_request_ && resource_scheduler_client_) {
      resource_scheduler_client_->ReprioritizeRequest(
          url_request_.get(), priority, intra_priority_value);
-@@ -864,6 +896,10 @@ void URLLoader::SetPriority(net::RequestPriority priority,
+@@ -890,6 +922,10 @@ void URLLoader::SetPriority(net::RequestPriority priority,
  int URLLoader::OnConnected(net::URLRequest* url_request,
                             const net::TransportInfo& info,
                             net::CompletionOnceCallback callback) {
@@ -1174,7 +1174,7 @@
    DCHECK_EQ(url_request, url_request_.get());
  
    // Delegate the LNA check to the interceptor.
-@@ -972,6 +1008,10 @@ mojom::URLResponseHeadPtr URLLoader::BuildResponseHead() const {
+@@ -999,6 +1035,10 @@ mojom::URLResponseHeadPtr URLLoader::BuildResponseHead() const {
  void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
                                     const net::RedirectInfo& redirect_info,
                                     bool* defer_redirect) {
@@ -1185,7 +1185,7 @@
    DCHECK(url_request == url_request_.get());
  
    DCHECK(!deferred_redirect_url_);
-@@ -1076,6 +1116,10 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
+@@ -1107,6 +1147,10 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
  
  void URLLoader::OnAuthRequired(net::URLRequest* url_request,
                                 const net::AuthChallengeInfo& auth_info) {
@@ -1196,7 +1196,7 @@
    if (has_fetch_streaming_upload_body_) {
      NotifyCompleted(net::ERR_FAILED);
      // |this| may have been deleted.
-@@ -1112,6 +1156,10 @@ void URLLoader::OnAuthRequired(net::URLRequest* url_request,
+@@ -1143,6 +1187,10 @@ void URLLoader::OnAuthRequired(net::URLRequest* url_request,
  
  void URLLoader::OnCertificateRequested(net::URLRequest* unused,
                                         net::SSLCertRequestInfo* cert_info) {
@@ -1207,7 +1207,7 @@
    DCHECK(!client_cert_responder_receiver_.is_bound());
  
    if (!url_loader_network_observer_) {
-@@ -1131,6 +1179,10 @@ void URLLoader::OnCertificateRequested(net::URLRequest* unused,
+@@ -1162,6 +1210,10 @@ void URLLoader::OnCertificateRequested(net::URLRequest* unused,
  
  void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
      net::URLRequest* request) {
@@ -1218,7 +1218,7 @@
    CHECK(!is_waiting_for_platform_local_network_permission_);
    if (!url_loader_network_observer_) {
      request->CancelWithError(net::ERR_LOCAL_NETWORK_PERMISSION_MISSING);
-@@ -1144,6 +1196,10 @@ void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
+@@ -1175,6 +1227,10 @@ void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
  }
  
  void URLLoader::OnPlatformLocalNetworkPermissionRequiredResponse(bool granted) {
@@ -1229,7 +1229,7 @@
    is_waiting_for_platform_local_network_permission_ = false;
    if (granted) {
      url_request_->SetPlatformLocalNetworkAccessGranted();
-@@ -1156,6 +1212,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
+@@ -1187,6 +1243,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
                                        int net_error,
                                        const net::SSLInfo& ssl_info,
                                        bool fatal) {
@@ -1240,7 +1240,7 @@
    if (!url_loader_network_observer_) {
      OnSSLCertificateErrorResponse(ssl_info, net_error);
      return;
-@@ -1168,6 +1228,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
+@@ -1199,6 +1259,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
  
  
  void URLLoader::OnResponseStarted(net::URLRequest* url_request, int net_error) {
@@ -1251,7 +1251,7 @@
    DCHECK(url_request == url_request_.get());
    has_received_response_ = true;
  
-@@ -1231,13 +1295,20 @@ void URLLoader::OnDoneFinalizingTrustTokenOperation(net::Error error) {
+@@ -1263,13 +1327,20 @@ void URLLoader::OnDoneFinalizingTrustTokenOperation(net::Error error) {
  }
  
  void URLLoader::ContinueOnResponseStarted() {
@@ -1274,7 +1274,7 @@
    }
  
    if (!(options_ & mojom::kURLLoadOptionReadAndDiscardBody)) {
-@@ -1784,6 +1855,10 @@ void URLLoader::DidRead(int num_bytes,
+@@ -1838,6 +1909,10 @@ void URLLoader::DidRead(int num_bytes,
  }
  
  void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
@@ -1285,7 +1285,7 @@
    DCHECK(url_request == url_request_.get());
    if (partial_decoder_ && partial_decoder_->read_in_progress()) {
      // When `partial_decoder_` is reading the body from `url_request`, pass the
-@@ -1805,6 +1880,10 @@ void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
+@@ -1859,6 +1934,10 @@ void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
  int URLLoader::OnBeforeStartTransaction(
      const net::HttpRequestHeaders& headers,
      net::NetworkDelegate::OnBeforeStartTransactionCallback callback) {
@@ -1296,7 +1296,7 @@
    const net::HttpRequestHeaders* used_headers = &headers;
    net::HttpRequestHeaders headers_with_bonus_cookies;
    bool headers_modified = false;
-@@ -1868,6 +1947,10 @@ int URLLoader::OnHeadersReceived(
+@@ -1922,6 +2001,10 @@ int URLLoader::OnHeadersReceived(
      const net::IPEndPoint& endpoint,
      std::optional<GURL>* preserve_fragment_on_redirect_url,
      const std::optional<net::SSLInfo>& ssl_info) {
@@ -1307,7 +1307,7 @@
    if (header_client_) {
      header_client_->OnHeadersReceived(
          original_response_headers->raw_headers(), endpoint, ssl_info,
-@@ -1937,6 +2020,10 @@ URLLoader* URLLoader::ForRequest(const net::URLRequest& request) {
+@@ -1991,6 +2074,10 @@ URLLoader* URLLoader::ForRequest(const net::URLRequest& request) {
  
  void URLLoader::OnAuthCredentials(
      const std::optional<net::AuthCredentials>& credentials) {
@@ -1318,7 +1318,7 @@
    auth_challenge_responder_receiver_.reset();
  
    if (!credentials.has_value()) {
-@@ -1954,6 +2041,10 @@ void URLLoader::ContinueWithCertificate(
+@@ -2008,6 +2095,10 @@ void URLLoader::ContinueWithCertificate(
      const std::string& provider_name,
      const std::vector<uint16_t>& algorithm_preferences,
      mojo::PendingRemote<mojom::SSLPrivateKey> ssl_private_key) {
@@ -1329,7 +1329,7 @@
    client_cert_responder_receiver_.reset();
    auto key = base::MakeRefCounted<SSLPrivateKeyProxy>(
        provider_name, algorithm_preferences, std::move(ssl_private_key));
-@@ -1962,22 +2053,37 @@ void URLLoader::ContinueWithCertificate(
+@@ -2016,11 +2107,19 @@ void URLLoader::ContinueWithCertificate(
  }
  
  void URLLoader::ContinueWithoutCertificate() {
@@ -1348,6 +1348,8 @@
 +
    client_cert_responder_receiver_.reset();
    url_request_->CancelWithError(net::ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
+ }
+@@ -2045,12 +2144,19 @@ void URLLoader::MaybeNotifyHeaderClientOfFailure(int net_error) {
  }
  
  void URLLoader::NotifyCompleted(int error_code) {
@@ -1369,16 +1371,16 @@
    }
  
    auto total_received = url_request_->GetTotalReceivedBytes();
-@@ -2029,6 +2135,8 @@ void URLLoader::NotifyCompleted(int error_code) {
-   if (url_loader_client_.Get()) {
-     if (consumer_handle_.is_valid())
+@@ -2103,6 +2209,8 @@ void URLLoader::NotifyCompleted(int error_code) {
+     if (should_send_response_to_client_ && !is_more_orb_sniffing_needed_) {
        SendResponseToClient();
+     }
 +    if (!admitted)
 +      return;
  
      URLLoaderCompletionStatus status;
      status.error_code = error_code;
-@@ -2068,6 +2176,8 @@ void URLLoader::NotifyCompleted(int error_code) {
+@@ -2142,6 +2250,8 @@ void URLLoader::NotifyCompleted(int error_code) {
      }
  
      url_loader_client_.Get()->OnComplete(status);
@@ -1387,7 +1389,7 @@
    }
  
    DeleteSelf();
-@@ -2078,10 +2188,18 @@ void URLLoader::OnMojoDisconnect() {
+@@ -2152,10 +2262,18 @@ void URLLoader::OnMojoDisconnect() {
  }
  
  void URLLoader::OnResponseBodyStreamConsumerClosed(MojoResult result) {
@@ -1427,7 +1429,7 @@
  
    // mojom::URLLoader implementation:
    void FollowRedirect(
-@@ -481,6 +486,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+@@ -491,6 +496,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
    // message as complete.
    void MaybeCollectDurableMessage(size_t new_data_offset, int num_bytes);
  
@@ -1437,7 +1439,7 @@
    const raw_ptr<mojom::NetworkContextClient> network_context_client_;
 --- a/services/network/url_loader_factory.cc
 +++ b/services/network/url_loader_factory.cc
-@@ -205,6 +205,16 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
+@@ -208,6 +208,16 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      base::WeakPtr<mojom::URLLoaderClient> sync_client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -1456,7 +1458,7 @@
                 traffic_annotation.unique_id_hash_code,
 --- a/services/network/url_loader_factory.h
 +++ b/services/network/url_loader_factory.h
-@@ -61,6 +61,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
+@@ -60,6 +60,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
    URLLoaderFactory& operator=(const URLLoaderFactory&) = delete;
  
    ~URLLoaderFactory() override;
@@ -1464,7 +1466,7 @@
  
    // mojom::URLLoaderFactory implementation.
    void CreateLoaderAndStart(mojo::PendingReceiver<mojom::URLLoader> receiver,
-@@ -117,6 +118,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
+@@ -114,6 +115,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
        const;
  
    // The NetworkContext that indirectly owns |this|.

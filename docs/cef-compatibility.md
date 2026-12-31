@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# CEF compatibility in Alloy 0.3.5
+# CEF compatibility in Alloy 0.3.7-beta.1
 
 This table covers all 133 exceptions in the CEF API surface survey. The row
 numbers match the survey. It describes the Linux SDK. CEF API version numbers
@@ -201,3 +201,23 @@ CEF added after the survey.
 | 137 | `CefBrowserHost::SendGestureEvent` | Retained with Alloy qualification | Counts as user activity for auto-lock. |
 | 138 | `CefInputHandler`, `CefClient::GetInputHandler` | Retained with Alloy qualification | Regular browsers only. [Guest views](guest-mode.md) are not `CefBrowser` objects and have none of the calls in this table; they keep their own input API. |
 | 139 | `CefWindowDelegate::OnKeyboardEvent`, `CefTextfieldDelegate::OnKeyboardEvent` | Retained | Replace the deprecated `OnKeyEvent` forms in supported Views windows. |
+
+## Added in Chromium 160
+
+Brave turned the Window Management interface off for pages, because it shows which
+screens are attached: `getScreenDetails()`, `screen.isExtended`, `screen.onchange` and
+the `window-management` permission. So `CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT` is not
+asked for. An app that needs it starts with `--enable-features=BraveWindowManagement`.
+
+Chromium removed the switch `--disable-gpu-compositing`. Alloy keeps it: without a
+graphics card, drawing directly is several times faster than software that imitates one.
+
+CEF added no calls, only values, for apps that build with
+`CEF_API_VERSION` 16000 or experimental. Older API versions keep the old names.
+
+| # | API | Disposition | Alloy behavior or replacement |
+|---|---|---|---|
+| 141 | `DOM_FORM_CONTROL_TYPE_RANGE_GROUP` | Retained | A new form control type for `CefDOMNode::GetFormControlElementType`. |
+| 142 | `CEF_CONTENT_SETTING_TYPE_WEBAUTHN_AMBIENT_SIGNIN_DATA`, `CEF_CONTENT_SETTING_TYPE_PUBLIC_KEY_CREDENTIALS_REMOTE_CLIENT_DATA_JSON` | Retained | New content settings of Chromium. |
+| 143 | `CEF_CPAIT_ON_DEVICE_AI` | Runtime-curtailed | An icon of Chrome-style windows, which Alloy does not offer. |
+| 144 | `CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS` and the content settings `DEPRECATED_PPAPI_BROKER`, `DEPRECATED_ACCESSIBILITY_EVENTS`, `DEPRECATED_FEDERATED_IDENTITY_ACTIVE_SESSION`, `REDUCED_ACCEPT_LANGUAGE`, `TOP_LEVEL_STORAGE_ACCESS` | Renamed | The names end in `_DEPRECATED` now and keep their values. Chromium no longer uses them. |

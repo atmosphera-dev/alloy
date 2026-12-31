@@ -1,77 +1,47 @@
---- a/net/ssl/ssl_client_session_cache.h
-+++ b/net/ssl/ssl_client_session_cache.h
-@@ -8,6 +8,7 @@
- #include <stddef.h>
- #include <time.h>
+--- a/net/socket/ssl_client_socket_impl.cc
++++ b/net/socket/ssl_client_socket_impl.cc
+@@ -713,8 +713,9 @@ int SSLClientSocketImpl::Init() {
+   }
  
-+#include <map>
- #include <memory>
- #include <optional>
- #include <string>
-@@ -15,7 +16,9 @@
- #include "base/containers/flat_set.h"
- #include "base/containers/lru_cache.h"
- #include "base/functional/bind.h"
-+#include "base/functional/callback.h"
- #include "base/memory/raw_ptr.h"
-+#include "base/memory/weak_ptr.h"
- #include "base/memory_coordinator/async_memory_consumer_registration.h"
- #include "base/memory_coordinator/memory_consumer.h"
- #include "net/base/host_port_pair.h"
-@@ -61,6 +64,34 @@
-     ProxyChain proxy_chain = ProxyChain::Direct();
-     size_t proxy_chain_index = 0;
-   };
-+
-+  // Original native socket admission for a TLS session callback. The cache's
-+  // global configuration fence still applies; selective retirement additionally
-+  // revokes only matching live admissions, including uncached handshakes.
-+  class NET_EXPORT Insertion {
-+   public:
-+    ~Insertion();
-+    Insertion(const Insertion&) = delete;
-+    Insertion& operator=(const Insertion&) = delete;
-+
-+   private:
-+    friend class SSLClientSessionCache;
-+    Insertion(base::WeakPtr<SSLClientSessionCache> owner,
-+              Key key,
-+              uint64_t configuration_generation);
-+    base::WeakPtr<SSLClientSessionCache> owner_;
-+    const Key key_;
-+    const uint64_t configuration_generation_;
-+    bool admitted_ = true;
-+  };
-+
-+  std::shared_ptr<const Insertion> CaptureInsertion(const Key& cache_key);
-+  void Insert(const Insertion& original,
-+              const Key& cache_key,
-+              bssl::UniquePtr<SSL_SESSION> session);
-+  // Engine-owned, nonreentrant key matcher. Clears matching cached sessions and
-+  // their original insertion authority without disturbing unrelated handshakes.
-+  void FlushMatching(const base::RepeatingCallback<bool(const Key&)>& matches);
+   if (IsCachingEnabled()) {
+-    initial_session_cache_generation_number_ =
+-        context_->ssl_client_session_cache()->generation_number();
++    initial_session_cache_admission_ =
++        context_->ssl_client_session_cache()->CaptureInsertion(
++            GetSessionCacheKey(/*dest_ip_addr=*/std::nullopt));
  
-   explicit SSLClientSessionCache(const Config& config);
+     bssl::UniquePtr<SSL_SESSION> session =
+         context_->ssl_client_session_cache()->Lookup(
+@@ -1634,7 +1635,7 @@ int SSLClientSocketImpl::NewSessionCallback(SSL_SESSION* session) {
+   // OpenSSL optionally passes ownership of |session|. Returning one signals
+   // that this function has claimed it.
+   context_->ssl_client_session_cache()->Insert(
+-      initial_session_cache_generation_number_, GetSessionCacheKey(ip_addr),
++      *initial_session_cache_admission_, GetSessionCacheKey(ip_addr),
+       bssl::UniquePtr<SSL_SESSION>(session));
+   return 1;
+ }
+--- a/net/socket/ssl_client_socket_impl.h
++++ b/net/socket/ssl_client_socket_impl.h
+@@ -274,9 +274,9 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
  
-@@ -141,6 +172,10 @@
-   base::LRUCache<Key, Entry> cache_;
-   size_t lookups_since_flush_ = 0;
-   base::AsyncMemoryConsumerRegistration memory_consumer_registration_;
-+  // Weak registrations cannot retain a handshake. Selected keys are erased at
-+  // retirement; expired entries are pruned before capturing new admission.
-+  std::map<Key, std::weak_ptr<Insertion>> insertion_admissions_;
-+  base::WeakPtrFactory<SSLClientSessionCache> weak_factory_{this};
- };
+   const raw_ptr<SSLClientContext> context_;
  
- }  // namespace net
+-  // Stores the value of SSLClientSessionCache's generation number at the time
+-  // this socket was initialized.
+-  uint64_t initial_session_cache_generation_number_ = 0;
++  // Retain original admission through asynchronous TLS session callbacks.
++  std::shared_ptr<const SSLClientSessionCache::Insertion>
++      initial_session_cache_admission_;
+ 
+   std::unique_ptr<CertVerifier::Request> cert_verifier_request_;
+ 
 --- a/net/ssl/ssl_client_session_cache.cc
 +++ b/net/ssl/ssl_client_session_cache.cc
-@@ -120,6 +120,71 @@
-     return;
-   }
+@@ -132,6 +132,71 @@ void SSLClientSessionCache::Insert(uint64_t generation_number,
    iter->second.Push(std::move(session));
-+}
-+
+ }
+ 
 +SSLClientSessionCache::Insertion::Insertion(
 +    base::WeakPtr<SSLClientSessionCache> owner,
 +    Key key,
@@ -135,10 +105,12 @@
 +      ++it;
 +    }
 +  }
- }
- 
++}
++
  void SSLClientSessionCache::ClearEarlyData(const Key& cache_key) {
-@@ -156,6 +221,7 @@
+   auto iter = cache_.Get(cache_key);
+   if (iter != cache_.end()) {
+@@ -166,6 +231,7 @@ void SSLClientSessionCache::FlushForServers(
  
  void SSLClientSessionCache::Flush() {
    ++generation_number_;
@@ -146,41 +118,69 @@
    cache_.Clear();
  }
  
---- a/net/socket/ssl_client_socket_impl.h
-+++ b/net/socket/ssl_client_socket_impl.h
-@@ -261,9 +261,9 @@
+--- a/net/ssl/ssl_client_session_cache.h
++++ b/net/ssl/ssl_client_session_cache.h
+@@ -8,6 +8,7 @@
+ #include <stddef.h>
+ #include <time.h>
  
-   const raw_ptr<SSLClientContext> context_;
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -15,7 +16,9 @@
+ #include "base/containers/flat_set.h"
+ #include "base/containers/lru_cache.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/memory_coordinator/async_memory_consumer_registration.h"
+ #include "base/memory_coordinator/memory_consumer.h"
+ #include "net/base/host_port_pair.h"
+@@ -62,6 +65,34 @@ class NET_EXPORT SSLClientSessionCache : public base::MemoryConsumer {
+     size_t proxy_chain_index = 0;
+   };
  
--  // Stores the value of SSLClientSessionCache's generation number at the time
--  // this socket was initialized.
--  uint64_t initial_session_cache_generation_number_ = 0;
-+  // Retain original admission through asynchronous TLS session callbacks.
-+  std::shared_ptr<const SSLClientSessionCache::Insertion>
-+      initial_session_cache_admission_;
++  // Original native socket admission for a TLS session callback. The cache's
++  // global configuration fence still applies; selective retirement additionally
++  // revokes only matching live admissions, including uncached handshakes.
++  class NET_EXPORT Insertion {
++   public:
++    ~Insertion();
++    Insertion(const Insertion&) = delete;
++    Insertion& operator=(const Insertion&) = delete;
++
++   private:
++    friend class SSLClientSessionCache;
++    Insertion(base::WeakPtr<SSLClientSessionCache> owner,
++              Key key,
++              uint64_t configuration_generation);
++    base::WeakPtr<SSLClientSessionCache> owner_;
++    const Key key_;
++    const uint64_t configuration_generation_;
++    bool admitted_ = true;
++  };
++
++  std::shared_ptr<const Insertion> CaptureInsertion(const Key& cache_key);
++  void Insert(const Insertion& original,
++              const Key& cache_key,
++              bssl::UniquePtr<SSL_SESSION> session);
++  // Engine-owned, nonreentrant key matcher. Clears matching cached sessions and
++  // their original insertion authority without disturbing unrelated handshakes.
++  void FlushMatching(const base::RepeatingCallback<bool(const Key&)>& matches);
++
+   explicit SSLClientSessionCache(const Config& config);
  
-   std::unique_ptr<CertVerifier::Request> cert_verifier_request_;
+   SSLClientSessionCache(const SSLClientSessionCache&) = delete;
+@@ -142,6 +173,10 @@ class NET_EXPORT SSLClientSessionCache : public base::MemoryConsumer {
+   size_t lookups_since_flush_ = 0;
+   std::optional<base::AsyncMemoryConsumerRegistration>
+       memory_consumer_registration_;
++  // Weak registrations cannot retain a handshake. Selected keys are erased at
++  // retirement; expired entries are pruned before capturing new admission.
++  std::map<Key, std::weak_ptr<Insertion>> insertion_admissions_;
++  base::WeakPtrFactory<SSLClientSessionCache> weak_factory_{this};
+ };
  
---- a/net/socket/ssl_client_socket_impl.cc
-+++ b/net/socket/ssl_client_socket_impl.cc
-@@ -716,8 +716,9 @@
-   }
- 
-   if (IsCachingEnabled()) {
--    initial_session_cache_generation_number_ =
--        context_->ssl_client_session_cache()->generation_number();
-+    initial_session_cache_admission_ =
-+        context_->ssl_client_session_cache()->CaptureInsertion(
-+            GetSessionCacheKey(/*dest_ip_addr=*/std::nullopt));
- 
-     bssl::UniquePtr<SSL_SESSION> session =
-         context_->ssl_client_session_cache()->Lookup(
-@@ -1623,7 +1624,7 @@
-   // OpenSSL optionally passes ownership of |session|. Returning one signals
-   // that this function has claimed it.
-   context_->ssl_client_session_cache()->Insert(
--      initial_session_cache_generation_number_, GetSessionCacheKey(ip_addr),
-+      *initial_session_cache_admission_, GetSessionCacheKey(ip_addr),
-       bssl::UniquePtr<SSL_SESSION>(session));
-   return 1;
- }
+ }  // namespace net

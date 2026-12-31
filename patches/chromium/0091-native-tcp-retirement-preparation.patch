@@ -8,7 +8,7 @@
  
  #include "base/barrier_closure.h"
  
-@@ -329,6 +330,11 @@ int TransportClientSocketPool::RequestSockets(
+@@ -370,6 +371,11 @@ int TransportClientSocketPool::RequestSockets(
  
    int rv = OK;
  
@@ -20,7 +20,7 @@
    base::RepeatingCallback<void(int)> preconnect_done_closure =
        base::BarrierCallback<int>(
            num_sockets,
-@@ -343,7 +349,7 @@ int TransportClientSocketPool::RequestSockets(
+@@ -384,7 +390,7 @@ int TransportClientSocketPool::RequestSockets(
            // pass the closure to the task runner asynchronously.
            base::BindPostTaskToCurrentDefault(base::BindOnce(
                &TransportClientSocketPool::OnPreconnectConnectJobComplete,
@@ -29,7 +29,7 @@
                proxy_annotation_tag, net_log)));
    int pending_connect_job_count = 0;
    for (int num_iterations_left = num_sockets;
-@@ -1178,35 +1184,68 @@ void TransportClientSocketPool::FlushWithError(
+@@ -1224,37 +1230,70 @@ void TransportClientSocketPool::FlushWithError(
  void TransportClientSocketPool::RetireMatchingGroups(
      const base::RepeatingCallback<bool(const GroupId&)>& matches,
      base::OnceClosure done) {
@@ -39,6 +39,8 @@
 +base::OnceClosure TransportClientSocketPool::PrepareMatchingGroups(
 +    const base::RepeatingCallback<bool(const GroupId&)>& matches,
 +    base::OnceClosure done) {
+   // Removed jobs are destroyed when this returns, before `done` is posted back.
+   ScopedDeferConnectJobDestruction defer_connect_job_destruction(this);
    std::vector<GroupId> selected;
 -  size_t pending = 1;  // Keep completion closed through synchronous preparation.
 -  for (const auto& [id, group] : group_map_) {
@@ -114,9 +116,9 @@
 +    if (it == group_map_.end())
 +      continue;
      Group* group = &it->second;
-     // Also takes the removed jobs off `connecting_socket_count_`.
+     connecting_socket_count_ -= group->jobs().size();
      group->RemoveAllUnboundJobs();
-@@ -1214,14 +1253,39 @@ void TransportClientSocketPool::RetireMatchingGroups(
+@@ -1262,14 +1301,39 @@ void TransportClientSocketPool::RetireMatchingGroups(
                                "Site record retired");
      while (auto request = group->PopNextUnboundRequest()) {
        auto* handle = request->handle();
@@ -159,7 +161,7 @@
  }
  
  void TransportClientSocketPool::RemoveConnectJob(ConnectJob* job,
-@@ -1406,7 +1470,8 @@ void TransportClientSocketPool::OnConnectJobComplete(Group* group,
+@@ -1468,7 +1532,8 @@ void TransportClientSocketPool::OnConnectJobComplete(Group* group,
        InvokeUserCallbackLater(bound_request->request->handle(),
                                bound_request->request->release_callback(),
                                bound_request->pending_error,
@@ -169,7 +171,7 @@
        auto& retirement = pending_callback_map_.at(
            bound_request->request->handle()).network_retirement;
        for (auto& waiter : bound_request->network_retirement)
-@@ -1507,32 +1572,49 @@ void TransportClientSocketPool::InvokeUserCallbackLater(
+@@ -1567,32 +1632,49 @@ void TransportClientSocketPool::InvokeUserCallbackLater(
      ClientSocketHandle* handle,
      CompletionOnceCallback callback,
      int rv,
@@ -228,7 +230,7 @@
    CompletionOnceCallback callback = std::move(it->second.callback);
    int result = it->second.result;
    pending_callback_map_.erase(it);
-@@ -1589,12 +1671,20 @@ void TransportClientSocketPool::DestroyQueuedSockets() {
+@@ -1651,12 +1733,20 @@ void TransportClientSocketPool::DestroyQueuedSockets() {
  }
  
  void TransportClientSocketPool::OnPreconnectConnectJobComplete(
@@ -250,7 +252,7 @@
    int result = OK;
    std::unique_ptr<ClientSocketHandle> handle;
    if (base::FeatureList::IsEnabled(
-@@ -1646,8 +1736,26 @@ void TransportClientSocketPool::OnPreconnectConnectJobComplete(
+@@ -1708,8 +1798,26 @@ void TransportClientSocketPool::OnPreconnectConnectJobComplete(
      }
    }
    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
@@ -279,7 +281,7 @@
  }
  
  TransportClientSocketPool::Group::Group(
-@@ -2021,7 +2129,8 @@ void TransportClientSocketPool::Group::DecrementActiveSocketCount(
+@@ -2060,7 +2168,8 @@ void TransportClientSocketPool::Group::DecrementActiveSocketCount(
  }
  
  void TransportClientSocketPool::Group::PrepareNetworkRetirement(
@@ -289,7 +291,7 @@
    IncrementGeneration();
    for (auto& [socket, retirement] : active_sockets_) {
      retirement.emplace_back(drained);
-@@ -2030,6 +2139,9 @@ void TransportClientSocketPool::Group::PrepareNetworkRetirement(
+@@ -2069,6 +2178,9 @@ void TransportClientSocketPool::Group::PrepareNetworkRetirement(
    SetPendingErrorForAllBoundRequests(ERR_ABORTED);
    for (auto& bound : bound_requests_) {
      bound.network_retirement.emplace_back(drained);
@@ -363,7 +365,7 @@
  
      void IncrementGeneration() { generation_++; }
  
-@@ -606,6 +638,8 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
+@@ -601,6 +633,8 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
      ~CallbackResultPair();
  
      std::vector<base::ScopedClosureRunner> network_retirement;
@@ -372,7 +374,7 @@
      CompletionOnceCallback callback;
      int result;
    };
-@@ -753,10 +787,12 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
+@@ -761,10 +795,12 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
    // current message loop.  Inserts |callback| into |pending_callback_map_|,
    // keyed by |handle|. Apply |socket_tag| to the socket if socket successfully
    // created.
@@ -389,7 +391,7 @@
  
    // These correspond to ConnectJob::Delegate methods, and are invoked by the
    // Group a ConnectJob belongs to.
-@@ -771,7 +807,13 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
+@@ -779,7 +815,13 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
    // it's possible that the request has been cancelled, so |handle| may not
    // exist in |pending_callback_map_|.  We look up the callback and result code
    // in |pending_callback_map_|.
@@ -404,7 +406,7 @@
  
    // Tries to close idle sockets in a higher level socket pool as long as this
    // this pool is stalled.
-@@ -801,7 +843,7 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
+@@ -809,7 +851,7 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
  
    // Called when a preconnect connect job completes.
    void OnPreconnectConnectJobComplete(
@@ -413,7 +415,7 @@
        const GroupId& group_id,
        scoped_refptr<SocketParams> socket_params,
        const std::optional<NetworkTrafficAnnotationTag>& proxy_annotation_tag,
-@@ -814,6 +856,8 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
+@@ -822,6 +864,8 @@ class NET_EXPORT_PRIVATE TransportClientSocketPool
    // callback.  This is necessary since, before we invoke said callback, it's
    // possible that the request is cancelled.
    PendingCallbackMap pending_callback_map_;

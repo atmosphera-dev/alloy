@@ -899,7 +899,7 @@ TEST_F(RecordCookieStoreTest, TheOtherSitesHaveTheirCookiesBesideADamagedOne) {
   EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
   EXPECT_FALSE(damaged.IsReady());
   EXPECT_FALSE(all.IsReady());
-  cookies_->LeaveOut("alpha.test");
+  cookies_->LeaveOut("alpha.test", base::DoNothing());
   EXPECT_EQ((Expected{{"127.0.0.1 login", "ip"}}), Values(all.Take()));
   EXPECT_TRUE(damaged.Take().empty());
   pipe_->LoadForKey("alpha.test", again.GetCallback());
@@ -945,7 +945,7 @@ TEST_F(RecordCookieStoreTest, TheAnswerAboutAllSitesWaitsUntilADamagedOneIsRefus
   pipe_->Load(all.GetCallback());
   tasks_.RunUntilIdle();
   EXPECT_FALSE(all.IsReady());
-  cookies_->LeaveOut("alpha.test");
+  cookies_->LeaveOut("alpha.test", base::DoNothing());
   EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(all.Take()));
   EXPECT_TRUE(errors_.empty());
 }
@@ -964,7 +964,7 @@ TEST_F(RecordCookieStoreTest, AQuestionAboutADamagedSiteLeavesTheOthersTheirAnsw
   EXPECT_FALSE(damaged.IsReady());
   pipe_->Load(all.GetCallback());
   EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(LoadKey("beta.test")));
-  cookies_->LeaveOut("alpha.test");
+  cookies_->LeaveOut("alpha.test", base::DoNothing());
   EXPECT_TRUE(damaged.Take().empty());
   EXPECT_TRUE(all.Take().empty());
   EXPECT_TRUE(errors_.empty());
@@ -1031,7 +1031,7 @@ TEST_F(RecordCookieStoreTest, ASiteThatIsDamagedAgainIsHeldAgain) {
     tasks_.RunUntilIdle();
     EXPECT_FALSE(first.IsReady());
     if (refused_first) {
-      cookies_->LeaveOut("alpha.test");
+      cookies_->LeaveOut("alpha.test", base::DoNothing());
       EXPECT_TRUE(first.Take().empty());
     }
     RecordInfo record;
@@ -1050,7 +1050,7 @@ TEST_F(RecordCookieStoreTest, ASiteThatIsDamagedAgainIsHeldAgain) {
     tasks_.RunUntilIdle();
     EXPECT_FALSE(held.IsReady());
     EXPECT_FALSE(all.IsReady());
-    cookies_->LeaveOut("alpha.test");
+    cookies_->LeaveOut("alpha.test", base::DoNothing());
     EXPECT_TRUE(held.Take().empty());
     EXPECT_TRUE(all.Take().empty());
     // For the next round.
@@ -1088,7 +1088,7 @@ TEST_F(RecordCookieStoreTest, AHeldQuestionEndsWithItsPipe) {
     EXPECT_FALSE(lost.IsReady());
     EXPECT_EQ(deleted_between, held.IsReady());
     EXPECT_EQ(deleted_between, all.IsReady());
-    if (!deleted_between) cookies_->LeaveOut("alpha.test");
+    if (!deleted_between) cookies_->LeaveOut("alpha.test", base::DoNothing());
     EXPECT_TRUE(held.Take().empty());
     EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(all.Take()));
   }
@@ -1108,7 +1108,7 @@ TEST_F(RecordCookieStoreTest, DamageBelowAnOpenDatabaseHoldsUpNobody) {
   pipe_->Add(Cookie(b_, "two", "2"));
   Flush();
   EXPECT_TRUE(errors_.empty());
-  cookies_->LeaveOut("alpha.test");
+  cookies_->LeaveOut("alpha.test", base::DoNothing());
   pipe_->Add(Cookie(b_, "three", "3"));
   Flush();
   EXPECT_EQ((Expected{{"www.alpha.test one", "1"}, {"beta.test one", "1"}, {"beta.test two", "2"},

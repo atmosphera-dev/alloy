@@ -3,8 +3,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_service_manager.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_service_manager.h"
 
+#include <array>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -16,22 +17,21 @@
 #include "base/containers/map_util.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
-#include "base/functional/callback_helpers.h"
 #include "base/json/json_value_converter.h"
 #include "base/json/values_util.h"
 #include "base/task/thread_pool.h"
 #include "base/time/time.h"
 #include "base/values.h"
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_filters_provider.h"
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_service_manager_observer.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
 #include "brave/components/brave_shields/core/browser/ad_block_list_p3a.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_filters_provider.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_service_manager_observer.h"
 #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
 #include "brave/components/brave_shields/core/common/brave_shield_constants.h"
 #include "brave/components/brave_shields/core/common/pref_names.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/scoped_user_pref_update.h"
-#include "crypto/sha2.h"
+#include "crypto/hash.h"
 #include "net/base/filename_util.h"
 
 namespace brave_shields {
@@ -160,7 +160,7 @@ AdBlockSubscriptionServiceManager::AdBlockSubscriptionServiceManager(PrefService
       &AdBlockSubscriptionServiceManager::Close, weak_ptr_factory_.GetWeakPtr()));
   LoadSubscriptionServices();
   if (CanEdit()) subscription_update_timer_->Schedule(kListCheckInitialDelay, kListRetryInterval,
-      base::BindRepeating(&AdBlockSubscriptionServiceManager::OnUpdateTimer, weak_ptr_factory_.GetWeakPtr()), base::DoNothing());
+      base::BindRepeating(&AdBlockSubscriptionServiceManager::OnUpdateTimer, weak_ptr_factory_.GetWeakPtr()));
 }
 bool AdBlockSubscriptionServiceManager::CanEdit() const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -191,13 +191,10 @@ base::FilePath AdBlockSubscriptionServiceManager::GetSubscriptionPath(
   //     - constant length
   //     - path-safe
   //     - not too long (exactly 45 characters)
-  const std::string hash = crypto::SHA256HashString(sub_url.spec());
-
-  std::string pathsafe_hash;
-  base::Base64UrlEncode(hash, base::Base64UrlEncodePolicy::INCLUDE_PADDING,
-                        &pathsafe_hash);
-
-  return subscription_path_.AppendASCII(pathsafe_hash);
+  const std::array<uint8_t, crypto::hash::kSha256Size> hash =
+      crypto::hash::Sha256(sub_url.spec());
+  return subscription_path_.AppendASCII(base::Base64UrlEncode(
+      hash, base::Base64UrlEncodePolicy::INCLUDE_PADDING));
 }
 
 GURL AdBlockSubscriptionServiceManager::GetListTextFileUrl(
@@ -212,12 +209,10 @@ GURL AdBlockSubscriptionServiceManager::GetListTextFileUrl(
   return file_url;
 }
 
-void AdBlockSubscriptionServiceManager::OnUpdateTimer(
-    component_updater::TimerUpdateScheduler::OnFinishedCallback on_finished) {
+void AdBlockSubscriptionServiceManager::OnUpdateTimer() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
   if (!CanEdit()) {
-    std::move(on_finished).Run();
     return;
   }
 
@@ -244,8 +239,6 @@ void AdBlockSubscriptionServiceManager::OnUpdateTimer(
       }
     }
   }
-
-  std::move(on_finished).Run();
 }
 
 void AdBlockSubscriptionServiceManager::StartDownload(const GURL& sub_url,
@@ -390,8 +383,7 @@ void AdBlockSubscriptionServiceManager::OnGetDownloadManager(
   subscription_update_timer_->Schedule(
       kListCheckInitialDelay, kListRetryInterval,
       base::BindRepeating(&AdBlockSubscriptionServiceManager::OnUpdateTimer,
-                          weak_ptr_factory_.GetWeakPtr()),
-      base::DoNothing());
+                          weak_ptr_factory_.GetWeakPtr()));
 }
 
 void AdBlockSubscriptionServiceManager::OnListMetadata(
@@ -440,8 +432,7 @@ void AdBlockSubscriptionServiceManager::SetUpdateIntervalsForTesting(
   subscription_update_timer_->Schedule(
       *initial_delay, *retry_interval,
       base::BindRepeating(&AdBlockSubscriptionServiceManager::OnUpdateTimer,
-                          weak_ptr_factory_.GetWeakPtr()),
-      base::DoNothing());
+                          weak_ptr_factory_.GetWeakPtr()));
 }
 
 // static

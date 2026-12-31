@@ -10,7 +10,7 @@
      "//chrome/browser/content_settings:content_settings_factory",
 --- a/chrome/browser/file_system_access/chrome_file_system_access_permission_context.cc
 +++ b/chrome/browser/file_system_access/chrome_file_system_access_permission_context.cc
-@@ -34,6 +34,7 @@
+@@ -36,6 +36,7 @@
  #include "base/timer/timer.h"
  #include "base/types/expected.h"
  #include "base/values.h"
@@ -18,7 +18,7 @@
  #include "build/build_config.h"
  #include "chrome/browser/browser_process.h"
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
-@@ -1164,11 +1165,15 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
+@@ -1258,11 +1259,15 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
          handle_type_(handle_type),
          type_(type),
          path_info_(path_info),
@@ -35,9 +35,9 @@
      // TODO(crbug.com/40101962): Determine if this should return denied for
      // guard block, and how ancestor permission should be handled.
      if (status_ == PermissionStatus::ASK && context_ &&
-@@ -1466,6 +1471,11 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
-                  PersistedPermissionOptions update_options) {
+@@ -1561,6 +1566,11 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
      DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+     scoped_refptr<PermissionGrantImpl> self(this);
  
 +    if (document_scoped_ && (!context_ || context_->document_ending_)) {
 +      new_status = PermissionStatus::DENIED;
@@ -47,7 +47,7 @@
      auto permission_changed = status_ != new_status;
      status_ = new_status;
  
-@@ -1658,6 +1668,10 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
+@@ -1781,6 +1791,10 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
        PermissionAction result) {
      DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
  
@@ -58,7 +58,7 @@
      if (context_) {
        context_->UpdateGrantsOnPermissionRequestResult(origin_);
      }
-@@ -1904,6 +1918,7 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
+@@ -2011,6 +2025,7 @@ class ChromeFileSystemAccessPermissionContext::PermissionGrantImpl
    // `path_info_.path` can be updated if the entry is moved.
    content::PathInfo path_info_;
    const AccessTrigger access_trigger_;
@@ -66,7 +66,7 @@
  
    // This member should only be updated via SetStatus(), to make sure
    // observers are properly notified about any change in status.
-@@ -1946,19 +1961,29 @@ ChromeFileSystemAccessPermissionContext::BlockPathRules::operator=(
+@@ -2051,19 +2066,29 @@ ChromeFileSystemAccessPermissionContext::BlockPathRules::operator=(
      const BlockPathRules& other) = default;
  
  ChromeFileSystemAccessPermissionContext::
@@ -100,7 +100,7 @@
  
  #if BUILDFLAG(IS_ANDROID)
    one_time_permissions_tracker_.Observe(
-@@ -1994,6 +2019,36 @@ ChromeFileSystemAccessPermissionContext::
+@@ -2099,6 +2124,36 @@ ChromeFileSystemAccessPermissionContext::
  ChromeFileSystemAccessPermissionContext::
      ~ChromeFileSystemAccessPermissionContext() = default;
  
@@ -137,7 +137,7 @@
  void ChromeFileSystemAccessPermissionContext::InitializeBlockPaths() {
    // This method should only be called when the `block_path_rules_status_` are
    // not initialized.
-@@ -3963,6 +4018,25 @@ ChromeFileSystemAccessPermissionContext::OverrideProfilePathForTesting(
+@@ -4087,6 +4142,25 @@ ChromeFileSystemAccessPermissionContext::OverrideProfilePathForTesting(
  }
  
  void ChromeFileSystemAccessPermissionContext::Shutdown() {
@@ -163,7 +163,7 @@
    FlushScheduledSaveSettingsCalls();
    permissions::ObjectPermissionContextBase::Shutdown();
  }
-@@ -4026,6 +4100,9 @@ bool ChromeFileSystemAccessPermissionContext::
+@@ -4150,6 +4224,9 @@ bool ChromeFileSystemAccessPermissionContext::
  bool ChromeFileSystemAccessPermissionContext::OriginHasExtendedPermission(
      const url::Origin& origin) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -175,7 +175,7 @@
    // TODO(crbug.com/40101963): Enable when android persisted permissions are
 --- a/chrome/browser/file_system_access/chrome_file_system_access_permission_context.h
 +++ b/chrome/browser/file_system_access/chrome_file_system_access_permission_context.h
-@@ -244,13 +244,18 @@ class ChromeFileSystemAccessPermissionContext
+@@ -248,13 +248,18 @@ class ChromeFileSystemAccessPermissionContext
  
    explicit ChromeFileSystemAccessPermissionContext(
        content::BrowserContext* context,
@@ -195,7 +195,7 @@
    // permissions::ObjectPermissionContextBase
    std::vector<std::unique_ptr<Object>> GetGrantedObjects(
        const url::Origin& origin) override;
-@@ -673,6 +678,8 @@ class ChromeFileSystemAccessPermissionContext
+@@ -678,6 +683,8 @@ class ChromeFileSystemAccessPermissionContext
    bool usage_icon_update_scheduled_ = false;
  
    scoped_refptr<HostContentSettingsMap> content_settings_;
@@ -220,7 +220,7 @@
    if (result != base::File::FILE_OK) {
      CHECK(!has_more_entries, base::NotFatalUntil::M159);
      listener_holder->listener->DidReadDirectory(
-@@ -812,7 +819,7 @@ void FileSystemAccessDirectoryHandleImpl::DidReadDirectory(
+@@ -823,7 +830,7 @@ void FileSystemAccessDirectoryHandleImpl::DidReadDirectory(
  
    if (base::FeatureList::IsEnabled(
            features::kFileSystemAccessDirectoryIterationBlocklistCheck) &&
@@ -231,7 +231,17 @@
      // since then, pointing to a blocklisted file or directory. Before merging
 --- a/content/browser/file_system_access/file_system_access_handle_base.cc
 +++ b/content/browser/file_system_access/file_system_access_handle_base.cc
-@@ -94,6 +94,9 @@ FileSystemAccessHandleBase::~FileSystemAccessHandleBase() {
+@@ -164,7 +164,8 @@ void ConfirmSensitiveEntriesAccess(
+   if (!handle) {
+     return;
+   }
+-  auto* permission_context = handle->manager()->permission_context();
++  auto* permission_context =
++      handle->manager()->permission_context(handle->context());
+   if (!entries.has_value() || !permission_context) {
+     std::move(callback).Run(false);
+     return;
+@@ -252,6 +253,9 @@ FileSystemAccessHandleBase::~FileSystemAccessHandleBase() {
  FileSystemAccessHandleBase::PermissionStatus
  FileSystemAccessHandleBase::GetReadPermissionStatus() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -241,7 +251,7 @@
    // In 3P contexts, user permission prompts are blocked and ambient origin
    // permissions cannot be upgraded. Read access is permitted only if the
    // handle already holds an active `GRANTED` capability minted for explicit
-@@ -132,6 +135,9 @@ FileSystemAccessHandleBase::CheckReadAccess() {
+@@ -290,6 +294,9 @@ FileSystemAccessHandleBase::CheckReadAccess() {
  FileSystemAccessHandleBase::PermissionStatus
  FileSystemAccessHandleBase::GetWritePermissionStatus() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -251,7 +261,7 @@
    if (!base::FeatureList::IsEnabled(
            blink::features::kFileSystemAccessWriteMode)) {
      // It is not currently possible to have write only handles, so no one should
-@@ -387,7 +393,8 @@ FileSystemAccessHandleBase::GetRenamePermission(
+@@ -545,7 +552,8 @@ FileSystemAccessHandleBase::GetRenamePermission(
            // use AccessTrigger::kProgrammaticWrite rather than
            // kProgrammaticRead. This CL is a pure refactoring so we avoid making
            // behavioral changes here; this will be addressed in a follow-up CL.
@@ -261,7 +271,7 @@
  
    if (destination_shared_handle_state.write_grant->GetStatus() ==
        PermissionStatus::GRANTED) {
-@@ -440,8 +447,8 @@ FileSystemAccessHandleBase::GetRenamePermission(
+@@ -598,8 +606,8 @@ FileSystemAccessHandleBase::GetRenamePermission(
              // kProgrammaticRead. This CL is a pure refactoring so we avoid
              // making behavioral changes here; this will be addressed in a
              // follow-up CL.
@@ -272,7 +282,16 @@
  
      if (parent_shared_handle_state.write_grant->GetStatus() ==
          PermissionStatus::GRANTED) {
-@@ -797,8 +804,8 @@ void FileSystemAccessHandleBase::DidMove(
+@@ -880,7 +888,7 @@ void FileSystemAccessHandleBase::DidConfirmSourceExistsForMove(
+   // an entry takes no lock, so empty files and directories can still appear,
+   // but any later write into them is checked.
+   if (GetHandleType() == HandleType::kDirectory && url() != destination_url &&
+-      manager()->permission_context() &&
++      manager()->permission_context(context()) &&
+       base::FeatureList::IsEnabled(
+           features::kFileSystemAccessWriteBlocklistCheck) &&
+       IsMatchedByPath(destination_url)) {
+@@ -1012,8 +1020,8 @@ void FileSystemAccessHandleBase::DidMove(
      //   path. We should clean this up, but since it's effectively a remove()
      //   this isn't the worst behavior for now.
      if (ShouldTrackUsage(url_) && ShouldTrackUsage(destination_url) &&
@@ -283,7 +302,7 @@
            context_.storage_key.origin(), content::PathInfo(url_.path()),
            content::PathInfo(destination_url.path()));
      }
-@@ -862,9 +869,9 @@ void FileSystemAccessHandleBase::DidRemove(
+@@ -1077,9 +1085,9 @@ void FileSystemAccessHandleBase::DidRemove(
    // See crbug.com/421690393.
    if (base::FeatureList::IsEnabled(
            blink::features::kFileSystemAccessRevokeReadOnRemove) &&
@@ -296,7 +315,7 @@
          context_.storage_key.origin(), PathInfo(url.path()));
    }
  
-@@ -920,8 +927,8 @@ void FileSystemAccessHandleBase::MaybeNotifyEntryModified(
+@@ -1134,8 +1142,8 @@ void FileSystemAccessHandleBase::MaybeNotifyEntryModified(
  
    if (base::FeatureList::IsEnabled(
            blink::features::kFileSystemAccessRevokeReadOnRemove) &&
@@ -309,7 +328,7 @@
  }
 --- a/content/browser/file_system_access/file_system_access_handle_base.h
 +++ b/content/browser/file_system_access/file_system_access_handle_base.h
-@@ -376,8 +376,12 @@ void FileSystemAccessHandleBase::RunWithSensitiveEntryAccess(
+@@ -386,8 +386,12 @@ void FileSystemAccessHandleBase::RunWithSensitiveEntryAccess(
      base::OnceCallback<void(CallbackArgType)> blocked_callback,
      CallbackArgType callback_arg) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -323,7 +342,7 @@
        url.type() == storage::FileSystemType::kFileSystemTypeTemporary) {
      // Skipping ConfirmSensitiveEntryAccess() as either of the following holds:
      // (1) no permission context. Possibly because manager() is being destroyed
-@@ -414,7 +418,7 @@ void FileSystemAccessHandleBase::RunWithSensitiveEntryAccess(
+@@ -424,7 +428,7 @@ void FileSystemAccessHandleBase::RunWithSensitiveEntryAccess(
    // profile shutdown before `manager()` (and drops pending blocklist callbacks
    // while handle Mojo receivers are still connected), `blocked_callback` still
    // runs and responds to the Mojo callback.
@@ -332,7 +351,7 @@
        context().storage_key.origin(), path_info, handle_type, access_trigger,
        context().frame_id,
        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-@@ -433,6 +437,10 @@ void FileSystemAccessHandleBase::DidVerifySensitiveEntryAccess(
+@@ -443,6 +447,10 @@ void FileSystemAccessHandleBase::DidVerifySensitiveEntryAccess(
      CallbackArgType callback_arg,
      SensitiveEntryResult result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -345,7 +364,7 @@
        std::move(callback).Run(std::move(callback_arg));
 --- a/content/browser/file_system_access/file_system_access_manager_impl.cc
 +++ b/content/browser/file_system_access/file_system_access_manager_impl.cc
-@@ -224,9 +224,18 @@ void ShowFilePickerOnUIThread(
+@@ -230,9 +230,18 @@ void ShowFilePickerOnUIThread(
      FileSystemAccessPermissionContext* permission_context,
      const url::Origin& requesting_origin,
      GlobalRenderFrameHostId frame_id,
@@ -364,7 +383,7 @@
    RenderFrameHost* rfh = RenderFrameHost::FromID(frame_id);
    WebContents* web_contents = WebContents::FromRenderFrameHost(rfh);
    RenderFrameHost* outermost_rfh = rfh ? rfh->GetOutermostMainFrame() : nullptr;
-@@ -290,7 +299,8 @@ void ShowFilePickerOnUIThread(
+@@ -296,7 +305,8 @@ void ShowFilePickerOnUIThread(
      // `CanShowFilePicker()` runs nested message loops during which the frame
      // could be destroyed or navigated. Re-resolve and re-validate the frame.
      auto re_resolved = ResolveAndValidateFrame(frame_id);
@@ -374,7 +393,7 @@
        std::move(callback).Run(file_system_access_error::FromStatus(
                                    FileSystemAccessStatus::kOperationAborted),
                                {});
-@@ -344,7 +354,8 @@ void ShowFilePickerOnUIThread(
+@@ -350,7 +360,8 @@ void ShowFilePickerOnUIThread(
    // and re-validate the frame, and ensure the fullscreen blocker was
    // successfully acquired.
    auto post_fullscreen_resolved = ResolveAndValidateFrame(frame_id);
@@ -384,7 +403,7 @@
      std::move(callback).Run(file_system_access_error::FromStatus(
                                  FileSystemAccessStatus::kOperationAborted),
                              {});
-@@ -568,6 +579,8 @@ FileSystemAccessManagerImpl::FileSystemAccessManagerImpl(
+@@ -587,6 +598,8 @@ FileSystemAccessManagerImpl::FileSystemAccessManagerImpl(
      : context_(std::move(context)),
        blob_context_(std::move(blob_context)),
        permission_context_(permission_context),
@@ -393,7 +412,7 @@
        lock_manager_(
            base::MakeRefCounted<FileSystemAccessLockManager>(PassKey())),
        watcher_manager_(this, PassKey()),
-@@ -614,6 +627,9 @@ void FileSystemAccessManagerImpl::BindReceiver(
+@@ -633,6 +646,9 @@ void FileSystemAccessManagerImpl::BindReceiver(
      return;
    }
  
@@ -403,7 +422,7 @@
    receivers_.Add(this, std::move(receiver), binding_context);
  }
  
-@@ -700,6 +716,14 @@ void FileSystemAccessManagerImpl::ChooseEntries(
+@@ -719,6 +735,14 @@ void FileSystemAccessManagerImpl::ChooseEntries(
      ChooseEntriesCallback callback) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    const BindingContext& context = receivers_.current_context();
@@ -418,7 +437,7 @@
  
    // ChooseEntries API is only available to windows, as we need a frame to
    // anchor the picker to.
-@@ -714,11 +738,11 @@ void FileSystemAccessManagerImpl::ChooseEntries(
+@@ -733,11 +757,11 @@ void FileSystemAccessManagerImpl::ChooseEntries(
      return;
    }
  
@@ -432,7 +451,7 @@
              context.storage_key.origin()) ||
          ((options->type_specific_options->is_save_file_picker_options() ||
            (options->type_specific_options->is_directory_picker_options() &&
-@@ -726,7 +750,7 @@ void FileSystemAccessManagerImpl::ChooseEntries(
+@@ -745,7 +769,7 @@ void FileSystemAccessManagerImpl::ChooseEntries(
             options->type_specific_options->get_directory_picker_options()
                     ->permission_mode ==
                 blink::mojom::FileSystemAccessPermissionMode::kReadWrite)) &&
@@ -441,7 +460,7 @@
               context.storage_key.origin()))) {
        std::move(callback).Run(
            file_system_access_error::FromStatus(
-@@ -830,6 +854,14 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
+@@ -849,6 +873,14 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
      ChooseEntriesCallback callback,
      FileSystemAccessTransferTokenImpl* resolved_directory_token) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -456,7 +475,7 @@
  
    if (resolved_directory_token &&
        resolved_directory_token->origin() != context.storage_key.origin()) {
-@@ -847,10 +879,10 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
+@@ -866,10 +898,10 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
      HandleTransferTokenAsDefaultDirectory(resolved_directory_token, path_info);
    }
  
@@ -469,7 +488,7 @@
            context.storage_key.origin(), options->starting_directory_id);
      }
      if (path_info.path.empty()) {
-@@ -858,12 +890,12 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
+@@ -877,12 +909,12 @@ void FileSystemAccessManagerImpl::ResolveDefaultDirectory(
            options->start_in_options->is_well_known_directory()) {
          // Prioritize an explicitly stated well-known directory over an
          // implicitly remembered LastPicked directory.
@@ -484,7 +503,7 @@
              context.storage_key.origin(), std::string());
        }
      }
-@@ -896,9 +928,17 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
+@@ -915,9 +947,17 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
      ChooseEntriesCallback callback,
      bool default_directory_exists) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -504,7 +523,7 @@
          blink::mojom::WellKnownDirectory::kDirDocuments,
          context.storage_key.origin());
    }
-@@ -935,9 +975,10 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
+@@ -954,9 +994,10 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
      }
    }
  
@@ -518,7 +537,7 @@
    FileSystemChooser::Options file_system_chooser_options(
        GetSelectFileDialogType(options->type_specific_options),
        GetAndMoveAcceptsTypesInfo(options->type_specific_options),
-@@ -953,8 +994,8 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
+@@ -972,8 +1013,8 @@ void FileSystemAccessManagerImpl::SetDefaultPathAndShowPicker(
    }
  
    ShowFilePickerOnUIThread(
@@ -529,7 +548,7 @@
        base::BindOnce(&FileSystemAccessManagerImpl::DidChooseEntries,
                       weak_factory_.GetWeakPtr(), context,
                       file_system_chooser_options,
-@@ -1052,8 +1093,16 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
+@@ -1071,8 +1112,16 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
      GetEntryFromDataTransferTokenCallback token_resolved_callback,
      HandleType file_type) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -547,7 +566,7 @@
      DidVerifySensitiveDirectoryAccessForDataTransfer(
          binding_context, path_info, url, file_type,
          std::move(token_resolved_callback), SensitiveEntryResult::kAllowed);
-@@ -1070,7 +1119,7 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
+@@ -1089,7 +1138,7 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
    }
  
    auto can_show_file_picker_result =
@@ -556,7 +575,7 @@
    if (!can_show_file_picker_result.has_value()) {
      std::move(token_resolved_callback)
          .Run(file_system_access_error::FromStatus(
-@@ -1093,7 +1142,7 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
+@@ -1112,7 +1161,7 @@ void FileSystemAccessManagerImpl::ResolveDataTransferTokenWithFileType(
              url.type() == storage::FileSystemType::kFileSystemTypeExternal,
          base::NotFatalUntil::M159);
    // Run the same sensitive directory checks as for the file picker.
@@ -565,7 +584,7 @@
        binding_context.storage_key.origin(), path_info, file_type,
        AccessTrigger::kDragAndDrop, binding_context.frame_id,
        base::BindOnce(&FileSystemAccessManagerImpl::
-@@ -1111,6 +1160,13 @@ void FileSystemAccessManagerImpl::
+@@ -1130,6 +1179,13 @@ void FileSystemAccessManagerImpl::
          GetEntryFromDataTransferTokenCallback token_resolved_callback,
          SensitiveEntryResult result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -579,7 +598,7 @@
  
    if (result != SensitiveEntryResult::kAllowed) {
      std::move(token_resolved_callback)
-@@ -1126,7 +1182,7 @@ void FileSystemAccessManagerImpl::
+@@ -1145,7 +1201,7 @@ void FileSystemAccessManagerImpl::
    SharedHandleState shared_handle_state =
        GetSharedHandleStateForNonSandboxedPath(
            path_info, binding_context.storage_key, file_type,
@@ -588,7 +607,7 @@
            file_type == HandleType::kFile ? std::make_optional(url.path())
                                           : std::nullopt);
  
-@@ -1388,6 +1444,11 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
+@@ -1451,6 +1507,11 @@ void FileSystemAccessManagerImpl::DeserializeHandle(
      const std::vector<uint8_t>& bits,
      mojo::PendingReceiver<blink::mojom::FileSystemAccessTransferToken> token) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -600,7 +619,7 @@
    CHECK(!bits.empty(), base::NotFatalUntil::M159);
  
    FileSystemAccessHandleData data;
-@@ -1546,7 +1607,7 @@ FileSystemAccessManagerImpl::CreateFileEntryFromPath(
+@@ -1655,7 +1716,7 @@ FileSystemAccessManagerImpl::CreateFileEntryFromPath(
    SharedHandleState shared_handle_state =
        GetSharedHandleStateForNonSandboxedPath(
            file_path_info, binding_context.storage_key, HandleType::kFile,
@@ -609,7 +628,7 @@
            read_check == SensitiveEntryReadCheck::kSkip
                ? std::make_optional(url.path())
                : std::nullopt);
-@@ -1569,7 +1630,7 @@ FileSystemAccessManagerImpl::CreateDirectoryEntryFromPath(
+@@ -1678,7 +1739,7 @@ FileSystemAccessManagerImpl::CreateDirectoryEntryFromPath(
    SharedHandleState shared_handle_state =
        GetSharedHandleStateForNonSandboxedPath(
            file_path_info, binding_context.storage_key, HandleType::kDirectory,
@@ -618,7 +637,7 @@
  
    return blink::mojom::FileSystemAccessEntry::New(
        blink::mojom::FileSystemAccessHandle::NewDirectory(
-@@ -1914,6 +1975,14 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
+@@ -2043,6 +2104,14 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
      blink::mojom::FileSystemAccessErrorPtr result,
      std::vector<PathInfo> entries) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -633,7 +652,7 @@
  
    if (result->status != FileSystemAccessStatus::kOk || entries.empty()) {
      std::move(callback).Run(
-@@ -1922,7 +1991,7 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
+@@ -2051,7 +2120,7 @@ void FileSystemAccessManagerImpl::DidChooseEntries(
      return;
    }
  
@@ -642,7 +661,7 @@
      DidVerifySensitiveDirectoryAccess(
          binding_context, options, starting_directory_id,
          request_directory_write_access, std::move(callback), std::move(entries),
-@@ -1949,6 +2018,15 @@ void FileSystemAccessManagerImpl::ConfirmSensitiveEntryAccessForEntries(
+@@ -2078,6 +2147,15 @@ void FileSystemAccessManagerImpl::ConfirmSensitiveEntryAccessForEntries(
      std::vector<PathInfo> entries,
      size_t current_entry_index) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -658,7 +677,7 @@
    if (current_entry_index >= entries.size()) {
      // All the entries have passed the check with `kAllowed`.
      DidVerifySensitiveDirectoryAccess(
-@@ -1960,7 +2038,7 @@ void FileSystemAccessManagerImpl::ConfirmSensitiveEntryAccessForEntries(
+@@ -2089,7 +2167,7 @@ void FileSystemAccessManagerImpl::ConfirmSensitiveEntryAccessForEntries(
          options.type() == ui::SelectFileDialog::SELECT_FOLDER;
      PathInfo entry = entries[current_entry_index];
      // Calculate the sensitivity of `entries[current_entry_index]`.
@@ -667,7 +686,7 @@
          binding_context.storage_key.origin(), entry,
          is_directory ? HandleType::kDirectory : HandleType::kFile,
          options.type() == ui::SelectFileDialog::SELECT_SAVEAS_FILE
-@@ -1986,6 +2064,14 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccessForIndex(
+@@ -2115,6 +2193,14 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccessForIndex(
      size_t current_entry_index,
      FileSystemAccessPermissionContext::SensitiveEntryResult result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -682,7 +701,7 @@
    if (result == SensitiveEntryResult::kAbort) {
      std::move(callback).Run(
          file_system_access_error::FromStatus(
-@@ -1994,8 +2080,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccessForIndex(
+@@ -2123,8 +2209,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccessForIndex(
      return;
    } else if (result == SensitiveEntryResult::kTryAgain) {
      ShowFilePickerOnUIThread(
@@ -694,7 +713,7 @@
          base::BindOnce(&FileSystemAccessManagerImpl::DidChooseEntries,
                         weak_factory_.GetWeakPtr(), binding_context, options,
                         starting_directory_id, request_directory_write_access,
-@@ -2020,6 +2107,15 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
+@@ -2149,6 +2236,15 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
      std::vector<PathInfo> entries,
      SensitiveEntryResult result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -710,7 +729,7 @@
    if (result == SensitiveEntryResult::kAbort) {
      std::move(callback).Run(
          file_system_access_error::FromStatus(
-@@ -2029,8 +2125,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
+@@ -2158,8 +2254,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
    }
    if (result == SensitiveEntryResult::kTryAgain) {
      ShowFilePickerOnUIThread(
@@ -722,7 +741,7 @@
          base::BindOnce(&FileSystemAccessManagerImpl::DidChooseEntries,
                         weak_factory_.GetWeakPtr(), binding_context, options,
                         starting_directory_id, request_directory_write_access,
-@@ -2041,9 +2138,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
+@@ -2170,9 +2267,9 @@ void FileSystemAccessManagerImpl::DidVerifySensitiveDirectoryAccess(
    // There is no need to scan the file in case of saving, since it's
    // data is truncated at this point, so it won't be available for
    // the web page.
@@ -734,7 +753,7 @@
          std::move(entries), binding_context.frame_id,
          base::BindOnce(
              &FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy,
-@@ -2066,6 +2163,14 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
+@@ -2195,6 +2292,14 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
      ChooseEntriesCallback callback,
      std::vector<PathInfo> entries) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -749,7 +768,7 @@
  
    // It is possible for `entries` to be empty if enterprise policy blocked all
    // files or folders selected by the user.  If there are no entries, simulate
-@@ -2078,14 +2183,14 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
+@@ -2207,14 +2312,14 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
      return;
    }
  
@@ -766,7 +785,7 @@
          binding_context.storage_key.origin(), starting_directory_id,
          picked_directory);
    }
-@@ -2096,7 +2201,8 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
+@@ -2225,7 +2330,8 @@ void FileSystemAccessManagerImpl::OnCheckPathsAgainstEnterprisePolicy(
          GetSharedHandleStateForNonSandboxedPath(
              entries.front(), binding_context.storage_key,
              HandleType::kDirectory,
@@ -776,7 +795,7 @@
      // Ask for both read and write permission at the same time. The permission
      // context should coalesce these into one prompt.
      if (request_directory_write_access) {
-@@ -2158,6 +2264,15 @@ void FileSystemAccessManagerImpl::DidCreateAndTruncateSaveFile(
+@@ -2287,6 +2393,15 @@ void FileSystemAccessManagerImpl::DidCreateAndTruncateSaveFile(
      ChooseEntriesCallback callback,
      base::File::Error result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -792,7 +811,7 @@
    std::vector<blink::mojom::FileSystemAccessEntryPtr> result_entries;
    if (result != base::File::FILE_OK) {
      std::move(callback).Run(file_system_access_error::FromFileError(result),
-@@ -2165,15 +2280,15 @@ void FileSystemAccessManagerImpl::DidCreateAndTruncateSaveFile(
+@@ -2294,15 +2409,15 @@ void FileSystemAccessManagerImpl::DidCreateAndTruncateSaveFile(
      return;
    }
  
@@ -811,7 +830,7 @@
  
    result_entries.push_back(blink::mojom::FileSystemAccessEntry::New(
        blink::mojom::FileSystemAccessHandle::NewFile(CreateFileHandle(
-@@ -2191,6 +2306,13 @@ void FileSystemAccessManagerImpl::DidChooseDirectory(
+@@ -2320,6 +2435,13 @@ void FileSystemAccessManagerImpl::DidChooseDirectory(
      const SharedHandleState& shared_handle_state,
      FileSystemAccessPermissionGrant::PermissionRequestOutcome outcome) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -825,7 +844,7 @@
  
    std::vector<blink::mojom::FileSystemAccessEntryPtr> result_entries;
    if (shared_handle_state.read_grant->GetStatus() !=
-@@ -2311,10 +2433,20 @@ FileSystemAccessManagerImpl::GetSharedHandleStateForNonSandboxedPath(
+@@ -2450,10 +2572,20 @@ FileSystemAccessManagerImpl::GetSharedHandleStateForNonSandboxedPath(
      const blink::StorageKey& storage_key,
      HandleType handle_type,
      FileSystemAccessPermissionContext::AccessTrigger access_trigger,
@@ -846,7 +865,7 @@
  
    scoped_refptr<FileSystemAccessPermissionGrant> read_grant, write_grant;
    if (storage_key.IsThirdPartyContext()) {
-@@ -2331,10 +2463,10 @@ FileSystemAccessManagerImpl::GetSharedHandleStateForNonSandboxedPath(
+@@ -2470,10 +2602,10 @@ FileSystemAccessManagerImpl::GetSharedHandleStateForNonSandboxedPath(
      }
      write_grant = base::MakeRefCounted<FixedFileSystemAccessPermissionGrant>(
          PermissionStatus::DENIED, path_info);
@@ -862,7 +881,7 @@
      // Auto-deny all write grants if no permission context is available, unless
 --- a/content/browser/file_system_access/file_system_access_manager_impl.h
 +++ b/content/browser/file_system_access/file_system_access_manager_impl.h
-@@ -346,9 +346,16 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
+@@ -351,9 +351,16 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
    const base::SequenceBound<storage::FileSystemOperationRunner>&
    operation_runner();
  
@@ -881,7 +900,7 @@
    }
  
    FileSystemAccessWatcherManager& watcher_manager() {
-@@ -418,6 +425,7 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
+@@ -423,6 +430,7 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
        const blink::StorageKey& storage_key,
        FileSystemAccessPermissionContext::HandleType handle_type,
        FileSystemAccessPermissionContext::AccessTrigger access_trigger,
@@ -889,7 +908,7 @@
        std::optional<base::FilePath> read_blocklist_exempt_path = std::nullopt);
    // Same as above, but for paths in a sandboxed file system.
    SharedHandleState GetSharedHandleStateForSandboxedPath();
-@@ -709,6 +717,7 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
+@@ -721,6 +729,7 @@ class CONTENT_EXPORT FileSystemAccessManagerImpl
        GUARDED_BY_CONTEXT(sequence_checker_);
    raw_ptr<FileSystemAccessPermissionContext> permission_context_
        GUARDED_BY_CONTEXT(sequence_checker_) = nullptr;
@@ -953,7 +972,7 @@
      return;
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -1111,16 +1111,16 @@ void DedicatedWorkerHost::GetFileSystemAccessManager(
+@@ -1301,16 +1301,16 @@ void DedicatedWorkerHost::GetFileSystemAccessManager(
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    auto* storage_partition_impl = GetStoragePartitionImpl();
    auto* manager = storage_partition_impl->GetFileSystemAccessManager();
@@ -991,12 +1010,12 @@
  #include "ipc/constants.mojom-forward.h"
  #include "storage/browser/file_system/file_system_url.h"
  #include "third_party/blink/public/common/storage_key/storage_key.h"
-@@ -42,7 +44,11 @@ class CONTENT_EXPORT FileSystemAccessEntryFactory
-         : storage_key(storage_key),
+@@ -43,7 +45,11 @@ class CONTENT_EXPORT FileSystemAccessEntryFactory
            url(url),
            frame_id(frame_id),
--          is_worker(is_worker) {}
-+          is_worker(is_worker) {
+           is_worker(is_worker),
+-          is_third_party_context(storage_key.IsThirdPartyContext()) {}
++          is_third_party_context(storage_key.IsThirdPartyContext()) {
 +      if (auto* frame = RenderFrameHost::FromID(frame_id)) {
 +        document = frame->GetWeakDocumentPtr();
 +      }
@@ -1004,7 +1023,7 @@
      // Used for frames that don't have an associated rfh (e.g. Service Workers,
      // Shared Workers).
      BindingContext(const blink::StorageKey& storage_key,
-@@ -56,6 +62,9 @@ class CONTENT_EXPORT FileSystemAccessEntryFactory
+@@ -60,6 +66,9 @@ class CONTENT_EXPORT FileSystemAccessEntryFactory
      GURL url;
      GlobalRenderFrameHostId frame_id;
      bool is_worker;

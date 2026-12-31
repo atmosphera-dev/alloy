@@ -4,7 +4,6 @@
 #include "content/browser/file_system_access/alloy_guest_file_binding.h"
 
 #include <algorithm>
-#include <ostream>
 #include <utility>
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
@@ -152,11 +151,6 @@ class AppDataHandle final : public storage::BlobDataItem::DataHandle {
           pump->Start();
         }, cap_, std::move(producer), offset, length, modified_, permission_, binding_, std::move(complete)));
   }
-  uint64_t GetSideDataSize() const override { return 0; }
-  void ReadSideData(base::OnceCallback<void(int, mojo_base::BigBuffer)> callback) override {
-    std::move(callback).Run(net::OK, mojo_base::BigBuffer());
-  }
-  void PrintTo(std::ostream* output) const override { *output << "app-owned file stream"; }
  private:
   ~AppDataHandle() override = default;
   const scoped_refptr<Cap> cap_;

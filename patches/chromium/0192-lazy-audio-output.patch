@@ -1,6 +1,6 @@
 --- a/content/browser/renderer_host/media/media_devices_manager.cc
 +++ b/content/browser/renderer_host/media/media_devices_manager.cc
-@@ -633,7 +633,9 @@
+@@ -701,7 +701,9 @@ void MediaDevicesManager::EnumerateDevices(
    } else if (start_video_monitoring) {
      start_mode = DeviceStartMonitoringMode::kStartVideo;
    }
@@ -9,9 +9,9 @@
 +      request_id, start_mode,
 +      requested_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]);
  
-   client_requests_.emplace_back(requested_types, std::move(callback));
-   bool all_results_cached = true;
-@@ -771,7 +773,9 @@
+   client_requests_.emplace_back(request_id, requested_types,
+                                 video_enumeration_mode_, std::move(callback));
+@@ -844,7 +846,9 @@ uint32_t MediaDevicesManager::SubscribeDeviceChangeNotifications(
    } else if (start_video_monitoring) {
      start_mode = DeviceStartMonitoringMode::kStartVideo;
    }
@@ -22,7 +22,7 @@
  
    uint32_t subscription_id = ++last_subscription_id_;
    mojo::Remote<blink::mojom::MediaDevicesListener> media_devices_listener;
-@@ -852,7 +856,15 @@
+@@ -925,7 +929,15 @@ void MediaDevicesManager::StartMonitoringAndPopulateCache(uint64_t request_id) {
  
  void MediaDevicesManager::StartMonitoringAndPopulateCache(
      uint64_t request_id,
@@ -39,7 +39,7 @@
    bool start_audio_device_monitoring =
        (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudio) ||
        (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
-@@ -919,9 +931,17 @@
+@@ -992,9 +1004,17 @@ void MediaDevicesManager::StartMonitoringAndPopulateCache(
      if (start_audio_device_monitoring && !monitoring_started_for_audio_) {
        SetCachePolicy(MediaDeviceType::kMediaAudioInput,
                       CachePolicy::SYSTEM_MONITOR, request_id);
@@ -57,7 +57,7 @@
    }
  
    if (start_video_device_monitoring_mode && !monitoring_started_for_video_) {
-@@ -968,6 +988,9 @@
+@@ -1041,6 +1061,9 @@ void MediaDevicesManager::StopMonitoring(
    if (stop_audio_device_monitoring && monitoring_started_for_audio_) {
      audio_service_device_listener_.reset();
      monitoring_started_for_audio_ = false;
@@ -67,7 +67,7 @@
      SetCachePolicy(MediaDeviceType::kMediaAudioInput, CachePolicy::NO_CACHE);
      SetCachePolicy(MediaDeviceType::kMediaAudioOutput, CachePolicy::NO_CACHE);
    }
-@@ -999,6 +1022,11 @@
+@@ -1072,6 +1095,11 @@ void MediaDevicesManager::OnDevicesChanged(
    switch (device_type) {
      case base::SystemMonitor::DEVTYPE_AUDIO:
        HandleDevicesChanged(MediaDeviceType::kMediaAudioInput);
@@ -81,7 +81,7 @@
      case base::SystemMonitor::DEVTYPE_VIDEO_CAPTURE:
 --- a/content/browser/renderer_host/media/media_devices_manager.h
 +++ b/content/browser/renderer_host/media/media_devices_manager.h
-@@ -216,7 +216,8 @@
+@@ -238,7 +238,8 @@ class CONTENT_EXPORT MediaDevicesManager
    // the monitor.
    void StartMonitoringAndPopulateCache(
        uint64_t request_id,
@@ -91,7 +91,7 @@
  
    // Stops device monitoring and disables caching for all device types.
    void StopMonitoring();
-@@ -510,6 +511,9 @@
+@@ -549,6 +550,9 @@ class CONTENT_EXPORT MediaDevicesManager
    std::vector<EnumerationRequest> client_requests_;
    MediaDeviceEnumeration current_snapshot_;
    bool monitoring_started_for_audio_ = false;
@@ -103,13 +103,14 @@
    bool added_device_changed_observer_ = false;
 --- a/media/audio/BUILD.gn
 +++ b/media/audio/BUILD.gn
-@@ -300,5 +300,6 @@
+@@ -304,6 +304,7 @@ source_set("audio") {
        "//brave/alloy/guest/capture/native_audio_sources.h",
        "//brave/alloy/guest/media/audio_output.cc",
        "//brave/alloy/guest/media/audio_output.h",
 +      "linux/alloy_pulse_server.h",
      ]
    }
+ 
 --- /dev/null
 +++ b/media/audio/linux/alloy_pulse_server.h
 @@ -0,0 +1,33 @@
@@ -148,7 +149,8 @@
 +#endif  // MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
 --- a/media/audio/linux/audio_manager_linux.cc
 +++ b/media/audio/linux/audio_manager_linux.cc
-@@ -3,6 +3,9 @@
+@@ -2,15 +2,27 @@
+ // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
  
 +#include <algorithm>
@@ -158,7 +160,8 @@
  
  #include "base/command_line.h"
  #include "base/logging.h"
-@@ -11,6 +14,15 @@
+ #include "build/build_config.h"
+ #include "media/audio/fake_audio_manager.h"
  #if BUILDFLAG(IS_LINUX)
 +#include "base/containers/flat_set.h"
 +#include "base/environment.h"
@@ -174,7 +177,7 @@
  #endif
  #include "media/base/media_switches.h"
  #include "media/media_buildflags.h"
-@@ -25,6 +37,7 @@
+@@ -25,13 +37,280 @@
  
  #if defined(USE_PULSEAUDIO)
  #include "media/audio/pulse/audio_manager_pulse.h"
@@ -182,11 +185,11 @@
  #include "media/audio/pulse/pulse_util.h"
  #endif
  
-@@ -32,6 +45,272 @@
+ namespace media {
  
 +#if BUILDFLAG(IS_LINUX)
-+namespace {
-+
+ namespace {
+ 
 +using ReadConfig =
 +    base::FunctionRef<base::FilePath(const base::FilePath&, std::string*)>;
 +using ListDirectory =
@@ -312,8 +315,8 @@
 +}
 +#endif
 +
- namespace {
- 
++namespace {
++
 +#if BUILDFLAG(IS_LINUX)
 +#if defined(USE_ALSA)
 +using OutputFallback = AudioManagerAlsa;
@@ -455,7 +458,7 @@
  std::unique_ptr<AudioManager> CreatePlatformAudioManager(
      std::unique_ptr<AudioThread> audio_thread,
      AudioLogFactory* audio_log_factory) {
-@@ -56,6 +335,10 @@
+@@ -56,6 +335,10 @@ std::unique_ptr<AudioManager> CreatePlatformAudioManager(
    }
  #endif  // BUILDFLAG(USE_CRAS)
  
@@ -466,7 +469,7 @@
  #if defined(USE_PULSEAUDIO)
    pa_threaded_mainloop* pa_mainloop = nullptr;
    pa_context* pa_context = nullptr;
-@@ -74,6 +357,7 @@
+@@ -74,6 +357,7 @@ std::unique_ptr<AudioManager> CreatePlatformAudioManager(
    return std::make_unique<FakeAudioManager>(std::move(audio_thread),
                                              audio_log_factory);
  #endif
@@ -476,18 +479,21 @@
  }  // namespace
 --- a/media/audio/pulse/pulse_util.cc
 +++ b/media/audio/pulse/pulse_util.cc
-@@ -227,7 +227,9 @@
+@@ -225,9 +225,10 @@ void SignalReadyOrErrorStateCallback(pa_context* context, void* context_data) {
  
  }  // namespace
  
--bool InitPulse(pa_threaded_mainloop** mainloop, pa_context** context) {
+-bool InitPulse(pa_threaded_mainloop** mainloop,
+-               pa_context** context,
+-               base::TimeDelta timeout) {
 +static bool InitPulseContext(const char* context_name,
 +                             pa_threaded_mainloop** mainloop,
-+                             pa_context** context) {
++                             pa_context** context,
++                             base::TimeDelta timeout) {
  #if defined(DLOPEN_PULSEAUDIO)
-   StubPathMap paths;
- 
-@@ -249,8 +251,7 @@
+   // InitializeStubs() is meant to be called only once: it rewrites every stub
+   // pointer, and InitPulse() is also called to reconnect while other threads
+@@ -254,8 +255,7 @@ bool InitPulse(pa_threaded_mainloop** mainloop,
      return false;
  
    pa_mainloop_api* pa_mainloop_api = pa_threaded_mainloop_get_api(pa_mainloop);
@@ -497,16 +503,19 @@
    if (!pa_context) {
      pa_threaded_mainloop_free(pa_mainloop);
      return false;
-@@ -327,6 +328,14 @@
+@@ -326,6 +326,17 @@ bool InitPulse(pa_threaded_mainloop** mainloop,
    return true;
  }
  
-+bool InitPulse(pa_threaded_mainloop** mainloop, pa_context** context) {
-+  return InitPulseContext(PRODUCT_STRING " input", mainloop, context);
++bool InitPulse(pa_threaded_mainloop** mainloop,
++               pa_context** context,
++               base::TimeDelta timeout) {
++  return InitPulseContext(PRODUCT_STRING " input", mainloop, context, timeout);
 +}
 +
 +bool InitPulseOutput(pa_threaded_mainloop** mainloop, pa_context** context) {
-+  return InitPulseContext(PRODUCT_STRING " output", mainloop, context);
++  return InitPulseContext(PRODUCT_STRING " output", mainloop, context,
++                          kInitPulseTimeout);
 +}
 +
  void DestroyPulse(pa_threaded_mainloop* mainloop, pa_context* context) {
@@ -514,10 +523,10 @@
    DCHECK(context);
 --- a/media/audio/pulse/pulse_util.h
 +++ b/media/audio/pulse/pulse_util.h
-@@ -44,6 +44,8 @@
- 
+@@ -47,6 +47,8 @@ inline constexpr base::TimeDelta kInitPulseTimeout = base::Seconds(5);
  bool MEDIA_EXPORT InitPulse(pa_threaded_mainloop** mainloop,
-                             pa_context** context);
+                             pa_context** context,
+                             base::TimeDelta timeout = kInitPulseTimeout);
 +// Metadata connection for an explicit output operation; never used for input.
 +bool InitPulseOutput(pa_threaded_mainloop** mainloop, pa_context** context);
  void DestroyPulse(pa_threaded_mainloop* mainloop, pa_context* context);
@@ -536,7 +545,7 @@
  namespace media {
  class AudioManager;
  }  // namespace media
-@@ -43,6 +47,11 @@
+@@ -43,6 +47,11 @@ class AudioManagerPowerUser {
  
    media::AudioParameters GetInputStreamParameters(
        const std::string& device_id) {

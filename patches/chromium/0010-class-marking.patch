@@ -1,5 +1,5 @@
 diff --git a/net/BUILD.gn b/net/BUILD.gn
-index d2d786e..e74883f 100644
+index 19427ae..ea102f9 100644
 --- a/net/BUILD.gn
 +++ b/net/BUILD.gn
 @@ -10,6 +10,7 @@ import("//build/config/features.gni")
@@ -18,9 +18,9 @@ index d2d786e..e74883f 100644
      "DISABLE_FILE_SUPPORT=$disable_file_support",
      "ENABLE_MDNS=$enable_mdns",
      "ENABLE_REPORTING=$enable_reporting",
-@@ -192,6 +194,8 @@ rust_static_library("http_chunked_decoder_rust") {
+@@ -251,6 +253,8 @@ component("net") {
+   configs += [ "//build/config/compiler:wglobal_constructors" ]
  
- component("net") {
    sources = [
 +    "base/alloy_traffic_class.h",
 +    "base/alloy_traffic_classes.inc",
@@ -115,10 +115,10 @@ index a7a4faf..19bb9f7 100644
    auto* sort_context = it->get();
    for (const IPEndPoint& endpoint : endpoints) {
 diff --git a/net/dns/address_sorter_posix.h b/net/dns/address_sorter_posix.h
-index 48ce41d..52edf8a 100644
+index fafd93f..f8d5968 100644
 --- a/net/dns/address_sorter_posix.h
 +++ b/net/dns/address_sorter_posix.h
-@@ -75,7 +75,8 @@ class NET_EXPORT_PRIVATE AddressSorterPosix
+@@ -76,7 +76,8 @@ class NET_EXPORT_PRIVATE AddressSorterPosix
    void Sort(const std::vector<IPEndPoint>& endpoints,
              const NetworkAnonymizationKey& anonymization_key,
              handles::NetworkHandle target_network,
@@ -143,7 +143,7 @@ index 71fc490..356182b 100644
      // receive a non-default `target_network` argument.
      CHECK_EQ(target_network, handles::kInvalidNetworkHandle);
 diff --git a/net/dns/dns_test_util.cc b/net/dns/dns_test_util.cc
-index 9d91127..74181eb 100644
+index 095ed81..353e159 100644
 --- a/net/dns/dns_test_util.cc
 +++ b/net/dns/dns_test_util.cc
 @@ -92,7 +92,8 @@ class MockAddressSorter : public AddressSorter {
@@ -157,7 +157,7 @@ index 9d91127..74181eb 100644
      // networks. With that in mind, it's safe to ignore `target_network`.
      // Do nothing.
 diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
-index e4b5631..f39cefb 100644
+index 08ac634..4c18d06 100644
 --- a/net/dns/dns_transaction.cc
 +++ b/net/dns/dns_transaction.cc
 @@ -88,6 +88,7 @@
@@ -168,7 +168,7 @@ index e4b5631..f39cefb 100644
  #include "net/socket/stream_socket.h"
  #include "net/third_party/uri_template/uri_template.h"
  #include "net/traffic_annotation/network_traffic_annotation.h"
-@@ -725,6 +726,8 @@ class DnsTransactionImpl final : public DnsTransaction {
+@@ -733,6 +734,8 @@ class DnsTransactionImpl final : public DnsTransaction {
              ->client_socket_factory->CreateDatagramClientSocket(
                  DatagramSocket::RANDOM_BIND, target_network_,
                  net_log_.net_log(), net_log_.source());
@@ -177,7 +177,7 @@ index e4b5631..f39cefb 100644
  
      attempts_.push_back(std::make_unique<DnsUDPAttempt>(
          server_index, std::move(socket), config.nameservers[server_index],
-@@ -826,6 +829,8 @@ class DnsTransactionImpl final : public DnsTransaction {
+@@ -834,6 +837,8 @@ class DnsTransactionImpl final : public DnsTransaction {
                  AddressList(config.nameservers[server_index]), target_network_,
                  nullptr, network_quality_estimator, net_log_.net_log(),
                  net_log_.source());
@@ -187,10 +187,10 @@ index e4b5631..f39cefb 100644
      uint32_t attempt_number = attempts_.size();
  
 diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.cc
-index 060134a..93df2b1 100644
+index 0fa9f3d..cfb82e6 100644
 --- a/net/dns/host_resolver_dns_task.cc
 +++ b/net/dns/host_resolver_dns_task.cc
-@@ -814,7 +814,8 @@ void HostResolverDnsTask::SortTransactionAndHandleResults(
+@@ -861,7 +861,8 @@ void HostResolverDnsTask::SortTransactionAndHandleResults(
          base::BindOnce(&HostResolverDnsTask::OnTransactionSorted,
                         weak_ptr_factory_.GetWeakPtr(),
                         std::move(transaction_info_ptr),
@@ -200,7 +200,7 @@ index 060134a..93df2b1 100644
    } else {
      HandleTransactionResults(std::move(transaction_info),
                               std::move(transaction_results));
-@@ -976,7 +977,8 @@ void HostResolverDnsTask::OnTransactionsFinished(
+@@ -1046,7 +1047,8 @@ void HostResolverDnsTask::OnTransactionsFinished(
            base::BindOnce(&HostResolverDnsTask::OnSortComplete,
                           weak_ptr_factory_.GetWeakPtr(),
                           tick_clock_->NowTicks(), std::move(saved_results_),
@@ -211,10 +211,10 @@ index 060134a..93df2b1 100644
      }
    }
 diff --git a/net/dns/host_resolver_dns_task_unittest.cc b/net/dns/host_resolver_dns_task_unittest.cc
-index 6b885cb..a12b81c 100644
+index 0e3f974..35addf5 100644
 --- a/net/dns/host_resolver_dns_task_unittest.cc
 +++ b/net/dns/host_resolver_dns_task_unittest.cc
-@@ -519,7 +519,8 @@ class DelayingAddressSorter : public AddressSorter {
+@@ -548,7 +548,8 @@ class DelayingAddressSorter : public AddressSorter {
    void Sort(const std::vector<IPEndPoint>& endpoints,
              const NetworkAnonymizationKey& anonymization_key,
              handles::NetworkHandle target_network,
@@ -225,10 +225,10 @@ index 6b885cb..a12b81c 100644
      // networks. With that in mind, it's safe to ignore `target_network`.
      in_progress_.emplace_back(endpoints, std::move(callback));
 diff --git a/net/dns/host_resolver_manager.h b/net/dns/host_resolver_manager.h
-index b7cd33d..6c3f66c 100644
+index 98439c6..f36e562 100644
 --- a/net/dns/host_resolver_manager.h
 +++ b/net/dns/host_resolver_manager.h
-@@ -307,6 +307,7 @@ class NET_EXPORT HostResolverManager
+@@ -315,6 +315,7 @@ class NET_EXPORT HostResolverManager
    void SetHaveOnlyLoopbackAddresses(bool result);
  
   private:
@@ -237,10 +237,10 @@ index b7cd33d..6c3f66c 100644
    friend class HostResolverManagerDnsTest;
    class LoopbackProbeJob;
 diff --git a/net/dns/host_resolver_service_endpoint_request_unittest.cc b/net/dns/host_resolver_service_endpoint_request_unittest.cc
-index 4e6c98d..b8a0f6a 100644
+index 827b233..2785d19 100644
 --- a/net/dns/host_resolver_service_endpoint_request_unittest.cc
 +++ b/net/dns/host_resolver_service_endpoint_request_unittest.cc
-@@ -76,7 +76,8 @@ class FakeAddressSorter : public AddressSorter {
+@@ -79,7 +79,8 @@ class FakeAddressSorter : public AddressSorter {
    void Sort(const std::vector<IPEndPoint>& endpoints,
              const NetworkAnonymizationKey& anonymization_key,
              handles::NetworkHandle target_network,
@@ -277,10 +277,10 @@ index 7851243..3a49b51 100644
  
  HttpStreamPool::TcpBasedAttempt::~TcpBasedAttempt() {
 diff --git a/net/quic/dedicated_web_transport_http3_client.cc b/net/quic/dedicated_web_transport_http3_client.cc
-index fdaff2a..2cdc0e2 100644
+index 2687d43..3295f96 100644
 --- a/net/quic/dedicated_web_transport_http3_client.cc
 +++ b/net/quic/dedicated_web_transport_http3_client.cc
-@@ -31,6 +31,7 @@
+@@ -32,6 +32,7 @@
  #include "net/quic/crypto/proof_verifier_chromium.h"
  #include "net/quic/quic_chromium_alarm_factory.h"
  #include "net/quic/web_transport_send_stats_tracker.h"
@@ -288,7 +288,7 @@ index fdaff2a..2cdc0e2 100644
  #include "net/spdy/spdy_http_utils.h"
  #include "net/third_party/quiche/src/quiche/quic/core/http/web_transport_http3.h"
  #include "net/third_party/quiche/src/quiche/quic/core/quic_connection.h"
-@@ -814,9 +815,12 @@ int DedicatedWebTransportHttp3Client::DoConnect() {
+@@ -818,9 +819,12 @@ int DedicatedWebTransportHttp3Client::DoConnect() {
                  ->client_socket_factory->CreateDatagramClientSocket(
                      DatagramSocket::DEFAULT_BIND, target_network_,
                      net_log_.net_log(), net_log_.source());
@@ -318,12 +318,12 @@ index 6ce55e4..34dc1b4 100644
    const NetworkAnonymizationKey& network_anonymization_key() const {
      return network_anonymization_key_;
 diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
-index aebd60c..5e447e5 100644
+index b810f55..2daf13d 100644
 --- a/net/quic/quic_session_pool.cc
 +++ b/net/quic/quic_session_pool.cc
-@@ -1227,6 +1227,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(
-     handles::NetworkHandle network,
-     const SocketTag& socket_tag) {
+@@ -1283,6 +1283,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(
+     const SocketTag& socket_tag,
+     bool is_startup_check_socket) {
    socket->UseNonBlockingIO();
 +#if BUILDFLAG(ALLOY_ENABLE_CLASS_MARKING)
 +  socket->ApplySocketTag(socket_tag);
@@ -331,9 +331,9 @@ index aebd60c..5e447e5 100644
  
    int rv;
    auto split_callback = base::SplitOnceCallback(std::move(callback));
-@@ -1386,6 +1389,9 @@ int QuicSessionPool::ConfigureSocket(DatagramClientSocket* socket,
-                                      handles::NetworkHandle network,
-                                      const SocketTag& socket_tag) {
+@@ -1433,6 +1436,9 @@ int QuicSessionPool::ConfigureSocket(DatagramClientSocket* socket,
+                                      const SocketTag& socket_tag,
+                                      bool is_startup_check_socket) {
    socket->UseNonBlockingIO();
 +#if BUILDFLAG(ALLOY_ENABLE_CLASS_MARKING)
 +  socket->ApplySocketTag(socket_tag);
@@ -528,10 +528,10 @@ index 169eb08..727e237 100644
    handles::NetworkHandle target_network_;
    perfetto::Track track_;
 diff --git a/net/socket/tcp_connect_job_connector.cc b/net/socket/tcp_connect_job_connector.cc
-index 688e88e..867af2c 100644
+index a8f99af..72b1079 100644
 --- a/net/socket/tcp_connect_job_connector.cc
 +++ b/net/socket/tcp_connect_job_connector.cc
-@@ -196,7 +196,8 @@ int TcpConnectJob::Connector::DoTcpConnect() {
+@@ -207,7 +207,8 @@ int TcpConnectJob::Connector::DoTcpConnect() {
            parent_->network_quality_estimator(), net_log.net_log(),
            net_log.source());
  
@@ -709,7 +709,7 @@ index 02a8357..1078fc2 100644
  
    mutable_connect_timing().connect_start = base::TimeTicks::Now();
 diff --git a/net/socket/tls_stream_attempt.cc b/net/socket/tls_stream_attempt.cc
-index 5641bd7..7c13544 100644
+index 7505e61..6517901 100644
 --- a/net/socket/tls_stream_attempt.cc
 +++ b/net/socket/tls_stream_attempt.cc
 @@ -155,6 +155,7 @@ int TlsStreamAttempt::DoTcpAttempt() {
@@ -769,10 +769,10 @@ index 19f223e..a456857 100644
                 int buf_len,
                 IPEndPoint* address,
 diff --git a/net/socket/udp_socket_posix.cc b/net/socket/udp_socket_posix.cc
-index cb0728e..ab446ff 100644
+index 7976919..dac9568 100644
 --- a/net/socket/udp_socket_posix.cc
 +++ b/net/socket/udp_socket_posix.cc
-@@ -347,8 +347,13 @@ int UDPSocketPosix::ConfigureOpenedSocket() {
+@@ -303,8 +303,13 @@ int UDPSocketPosix::ConfigureOpenedSocket() {
      Close();
      return err;
    }
@@ -787,7 +787,7 @@ index cb0728e..ab446ff 100644
  
    return OK;
  }
-@@ -412,7 +417,7 @@ void UDPSocketPosix::Close() {
+@@ -368,7 +373,7 @@ void UDPSocketPosix::Close() {
    socket_ = kInvalidSocket;
    addr_family_ = 0;
    is_connected_ = false;
@@ -796,7 +796,7 @@ index cb0728e..ab446ff 100644
  }
  
  int UDPSocketPosix::GetPeerAddress(IPEndPoint* address) const {
-@@ -640,8 +645,9 @@ int UDPSocketPosix::Connect(const IPEndPoint& address) {
+@@ -576,8 +581,9 @@ int UDPSocketPosix::Connect(const IPEndPoint& address) {
    rv = InternalConnect(address);
    net_log_.EndEventWithNetErrorCode(NetLogEventType::UDP_CONNECT, rv);
    is_connected_ = (rv == OK);
@@ -808,7 +808,7 @@ index cb0728e..ab446ff 100644
    return rv;
  }
  
-@@ -1720,6 +1726,11 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
+@@ -1547,6 +1553,11 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
    if (dscp == DSCP_NO_CHANGE && ecn == ECN_NO_CHANGE) {
      return OK;
    }
@@ -820,7 +820,7 @@ index cb0728e..ab446ff 100644
    int dscp_and_ecn = (dscp << 2) | ecn;
    socklen_t size = sizeof(dscp_and_ecn);
    if (dscp == DSCP_NO_CHANGE || ecn == ECN_NO_CHANGE) {
-@@ -1771,7 +1782,14 @@ void UDPSocketPosix::ApplySocketTag(const SocketTag& tag) {
+@@ -1598,7 +1609,14 @@ void UDPSocketPosix::ApplySocketTag(const SocketTag& tag) {
    if (socket_ != kInvalidSocket && tag != tag_) {
      tag.Apply(socket_);
    }
@@ -837,7 +837,7 @@ index cb0728e..ab446ff 100644
  
  int UDPSocketPosix::SetIOSNetworkServiceType(int ios_network_service_type) {
 diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
-index 898bcef..91cc9cb 100644
+index ef0e8ce..2bec648 100644
 --- a/services/network/BUILD.gn
 +++ b/services/network/BUILD.gn
 @@ -24,12 +24,15 @@ buildflag_header("alloy_buildflags") {
@@ -859,7 +859,7 @@ index 898bcef..91cc9cb 100644
  
  component("network_service") {
 diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
-index 20f0a72..ab314b5 100644
+index eecba43..191bee5 100644
 --- a/services/network/p2p/socket_manager.cc
 +++ b/services/network/p2p/socket_manager.cc
 @@ -351,6 +351,8 @@ void P2PSocketManager::GetDefaultLocalAddress(int family,

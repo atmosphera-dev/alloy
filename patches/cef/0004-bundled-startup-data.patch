@@ -1,16 +1,18 @@
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1947,6 +1947,7 @@
+@@ -1993,6 +1993,7 @@ if (is_mac) {
  
-     sources = libcef_sources_common
- 
+     public_deps = libcef_public_deps_common
      deps = libcef_deps_common
 +    deps += [ "//brave/alloy:data_paths" ]
  
      configs += [
+       ":libcef_autogen_config",
 --- a/libcef/common/chrome/chrome_main_delegate_cef.cc
 +++ b/libcef/common/chrome/chrome_main_delegate_cef.cc
-@@ -23,2 +23,8 @@
+@@ -22,6 +22,12 @@
+ #include "cef/libcef/common/command_line_impl.h"
+ #include "cef/libcef/common/crash_reporting.h"
  #include "cef/libcef/common/resource_util.h"
 +#include "base/files/file_util.h"
 +#include "brave/alloy/bundled_data.h"
@@ -19,7 +21,12 @@
 +#include <unistd.h>
 +#endif
  #include "cef/libcef/renderer/chrome/chrome_content_renderer_client_cef.h"
-@@ -435,2 +441,21 @@
+ #include "chrome/browser/metrics/chrome_feature_list_creator.h"
+ #include "chrome/browser/policy/chrome_browser_policy_connector.h"
+@@ -431,6 +437,25 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+   crash_reporting::BasicStartupComplete(command_line);
+ #endif
+ 
 +  // Validate the embedder's final browser command line, including changes from
 +  // OnBeforeCommandLineProcessing, before browser initialization loads pages.
 +  if (process_type.empty()) {
@@ -41,3 +48,4 @@
 +  }
    // Call as early as possible.
    InitLogging(command_line);
+ 

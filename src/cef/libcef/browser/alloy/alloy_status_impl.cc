@@ -17,7 +17,7 @@
 #include "brave/alloy/status/capabilities.h"
 #include "brave/alloy/status/effective_protection.h"
 #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 #include "cef/libcef/browser/browser_context.h"
 #include "cef/libcef/browser/context.h"
 #include "cef/libcef/browser/frame_host_impl.h"

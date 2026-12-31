@@ -110,7 +110,7 @@ class ManagedConfigurationAPI : public KeyedService {
   std::map<url::Origin, base::ObserverList<Observer>> observers_;
   base::ObserverList<AnyOriginObserver> any_origin_observers_;
   std::set<url::Origin> managed_origins_;
-  std::set<raw_ptr<Observer, SetExperimental>> unmanaged_observers_;
+  std::set<raw_ptr<Observer>> unmanaged_observers_;
   PrefChangeRegistrar pref_change_registrar_;
   SEQUENCE_CHECKER(sequence_checker_);
   base::WeakPtrFactory<ManagedConfigurationAPI> weak_ptr_factory_{this};

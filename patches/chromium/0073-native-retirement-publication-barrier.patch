@@ -1,6 +1,6 @@
 --- a/chrome/browser/custom_handlers/BUILD.gn
 +++ b/chrome/browser/custom_handlers/BUILD.gn
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ source_set("custom_handlers") {
    }
  
    deps = [
@@ -18,7 +18,7 @@
  #include "components/custom_handlers/protocol_handler_registry.h"
  #include "components/user_prefs/user_prefs.h"
  #include "content/public/browser/browser_context.h"
-@@ -32,9 +33,11 @@
+@@ -32,9 +33,11 @@ std::unique_ptr<KeyedService> BuildProtocolHandlerRegistryService(
    // overlay and are not persisted to disk.
    PrefService* prefs = user_prefs::UserPrefs::Get(context);
    CHECK(prefs);
@@ -31,7 +31,7 @@
  }
  
  // static
-@@ -61,7 +64,9 @@
+@@ -61,7 +64,9 @@ ProtocolHandlerRegistryFactory::ProtocolHandlerRegistryFactory()
                .WithRegular(ProfileSelection::kOwnInstance)
                .WithGuest(ProfileSelection::kOwnInstance)
                .WithAshInternals(ProfileSelection::kOwnInstance)
@@ -52,7 +52,7 @@
  #include "base/json/values_util.h"
  #include "base/strings/stringprintf.h"
  #include "base/strings/utf_string_conversions.h"
-@@ -488,3 +489,32 @@
+@@ -488,3 +489,32 @@ void FederatedIdentityAccountKeyedPermissionContext::AddToAccountList(
    new_list.Append(std::move(account_dict));
    dict.Set(kAccountIdsKey, base::Value(std::move(new_list)));
  }
@@ -87,7 +87,7 @@
 +}
 --- a/chrome/browser/webid/federated_identity_account_keyed_permission_context.h
 +++ b/chrome/browser/webid/federated_identity_account_keyed_permission_context.h
-@@ -128,8 +128,12 @@
+@@ -128,8 +128,12 @@ class FederatedIdentityAccountKeyedPermissionContext
    // settings. The returned value only includes permissions for (site, site)
    // pairs that were marked "eligible" via `MarkStorageAccessEligible`.
    ContentSettingsForOneType GetSharingPermissionGrantsAsContentSettings();
@@ -102,7 +102,7 @@
    std::u16string GetObjectDisplayName(const base::DictValue& object) override;
 --- a/components/content_settings/core/browser/content_settings_observer.h
 +++ b/components/content_settings/core/browser/content_settings_observer.h
-@@ -21,6 +21,11 @@
+@@ -21,6 +21,11 @@ class Observer {
    // The returned notification runs only after every owner has prepared.
    virtual base::OnceClosure PrepareSitePermissionRetirement(
        const SitePermissionMatcher& owns) { return {}; }
@@ -126,7 +126,7 @@
  
  #include <stddef.h>
  
-@@ -994,6 +997,14 @@
+@@ -985,6 +988,14 @@ void HostContentSettingsMap::OnContentSettingChanged(
      ContentSettingsTypeSet content_type_set) {
    DCHECK(primary_pattern.IsValid());
    DCHECK(secondary_pattern.IsValid());
@@ -139,9 +139,9 @@
 +    return;
 +  }
    for (content_settings::Observer& observer : observers_) {
-     auto* registration = &observer;
      observer.OnContentSettingChanged(primary_pattern, secondary_pattern,
-@@ -1017,6 +1028,7 @@
+                                      content_type_set);
+@@ -1000,6 +1011,7 @@ void HostContentSettingsMap::ShutdownOnUIThread() {
    DCHECK(thread_checker_.CalledOnValidThread());
    DCHECK(prefs_);
    permission_epochs_.clear();
@@ -149,7 +149,7 @@
    expiration_enforcement_timers_.clear();
    prefs_ = nullptr;
    for (const auto& provider_pair : content_settings_providers_) {
-@@ -1482,6 +1494,7 @@
+@@ -1445,6 +1457,7 @@ base::OnceClosure HostContentSettingsMap::PrepareSitePermissionRetirement(
      const content_settings::SitePermissionMatcher& owns) {
    DCHECK(thread_checker_.CalledOnValidThread());
    scoped_refptr<HostContentSettingsMap> alive(this);
@@ -157,7 +157,7 @@
    std::erase_if(permission_epochs_, [&](const auto& entry) { return owns.Run(entry.first); });
    std::vector<base::OnceClosure> notifications;
    for (auto& observer : observers_) {
-@@ -1506,3 +1519,28 @@
+@@ -1469,3 +1482,28 @@ base::OnceClosure HostContentSettingsMap::PrepareSitePermissionRetirement(
      for (auto& notify : notifications) std::move(notify).Run();
    }, std::move(alive), owns, std::move(notifications));
  }
@@ -188,7 +188,7 @@
 +}
 --- a/components/content_settings/core/browser/host_content_settings_map.h
 +++ b/components/content_settings/core/browser/host_content_settings_map.h
-@@ -97,6 +97,8 @@
+@@ -97,6 +97,8 @@ class HostContentSettingsMap : public content_settings::Observer,
    base::RepeatingCallback<bool()> CapturePermissionAdmission(const url::Origin& origin);
    base::OnceClosure PrepareSitePermissionRetirement(
        const content_settings::SitePermissionMatcher& owns) override;
@@ -197,7 +197,7 @@
  
  
    // Adds a new provider for |type|. This should be used instead of
-@@ -624,6 +626,8 @@
+@@ -622,6 +624,8 @@ class HostContentSettingsMap : public content_settings::Observer,
  
    class SitePermissionEpoch;
    std::map<url::Origin, std::unique_ptr<SitePermissionEpoch>> permission_epochs_;
@@ -208,7 +208,7 @@
  
 --- a/components/custom_handlers/BUILD.gn
 +++ b/components/custom_handlers/BUILD.gn
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,7 @@ static_library("custom_handlers") {
      "protocol_handler_throttle.h",
    ]
  
@@ -218,7 +218,7 @@
      "//components/keyed_service/core",
 --- a/components/custom_handlers/protocol_handler_registry.cc
 +++ b/components/custom_handlers/protocol_handler_registry.cc
-@@ -593,6 +593,8 @@
+@@ -609,6 +609,8 @@ void ProtocolHandlerRegistry::Disable() {
  
  void ProtocolHandlerRegistry::Shutdown() {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -227,7 +227,7 @@
    delegate_.reset(NULL);
  
    weak_ptr_factory_.InvalidateWeakPtrs();
-@@ -610,6 +612,7 @@
+@@ -626,6 +628,7 @@ void ProtocolHandlerRegistry::RegisterProfilePrefs(
  
  ProtocolHandlerRegistry::~ProtocolHandlerRegistry() {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -235,7 +235,7 @@
  }
  
  void ProtocolHandlerRegistry::AddObserver(Observer* observer) {
-@@ -902,3 +905,50 @@
+@@ -916,3 +919,50 @@ DefaultClientCallback ProtocolHandlerRegistry::GetDefaultWebClientCallback(
  }
  
  }  // namespace custom_handlers
@@ -297,7 +297,7 @@
  #include "content/public/browser/browser_thread.h"
  
  namespace user_prefs {
-@@ -44,7 +46,7 @@
+@@ -44,7 +46,7 @@ class ProtocolHandler;
  // instance of this class, which is initialized on browser start through
  // Profile::InitRegisteredProtocolHandlers(), and they should be the only
  // instances of this class.
@@ -306,7 +306,7 @@
   public:
    enum HandlerSource {
      USER,    // The handler was installed by user
-@@ -103,6 +105,10 @@
+@@ -103,6 +105,10 @@ class ProtocolHandlerRegistry : public KeyedService {
    void RemoveObserver(Observer* observer);
  
    void SetDelegateForTesting(std::unique_ptr<Delegate> delegate);
@@ -315,9 +315,9 @@
 +      const content_settings::SitePermissionMatcher& owns) override;
 +  void OnSitePermissionRetirementPublished() override;
  
-   // Called when a site tries to register as a protocol handler. If the request
-   // can be handled silently by the registry - either to ignore the request
-@@ -420,6 +426,8 @@
+   // Returns true if a request to register the given handler needs no action:
+   // the handler is empty or already registered, the user refused an equivalent
+@@ -430,6 +436,8 @@ class ProtocolHandlerRegistry : public KeyedService {
    // The PrefService to store the registered handlers in the user profile (it
    // may be null for testing)
    raw_ptr<PrefService> prefs_ = nullptr;
@@ -328,7 +328,7 @@
    std::unique_ptr<Delegate> delegate_;
 --- a/components/permissions/object_permission_context_base.cc
 +++ b/components/permissions/object_permission_context_base.cc
-@@ -526,19 +526,46 @@
+@@ -543,19 +543,46 @@ base::RepeatingCallback<bool()> ObjectPermissionContextBase::CapturePermissionAd
      const url::Origin& origin) {
    return host_content_settings_map_->CapturePermissionAdmission(origin);
  }
@@ -381,7 +381,7 @@
    return base::BindOnce([](base::WeakPtr<ObjectPermissionContextBase> owner,
 --- a/components/permissions/object_permission_context_base.h
 +++ b/components/permissions/object_permission_context_base.h
-@@ -201,6 +201,7 @@
+@@ -201,6 +201,7 @@ class ObjectPermissionContextBase : public KeyedService,
    // TODO(odejesush): Use this method in all derived classes instead of using a
    // member variable to store this state.
    bool IsOffTheRecord();
@@ -391,7 +391,7 @@
    virtual std::vector<url::Origin> RevokeEphemeralPermissions(
 --- a/components/permissions/permission_manager.cc
 +++ b/components/permissions/permission_manager.cc
-@@ -851,8 +851,14 @@
+@@ -905,8 +905,14 @@ content::PermissionResult PermissionManager::GetPermissionStatusInternal(
  
  namespace permissions {
  bool PermissionManager::RetireSitePermissions(const content_settings::SitePermissionMatcher& owns) {
@@ -407,7 +407,7 @@
    auto notify_objects = map->PrepareSitePermissionRetirement(owns);
    std::vector<base::OnceClosure> notifications;
    for (auto& entry : permission_contexts_) {
-@@ -872,8 +878,21 @@
+@@ -926,8 +932,21 @@ bool PermissionManager::RetireSitePermissions(const content_settings::SitePermis
      }
    }
    for (const auto id : removed) pending_requests_.Remove(id);
@@ -418,8 +418,8 @@
 +    if (objects) std::move(objects).Run();
 +    for (auto& notify : notifications) std::move(notify).Run();
 +  }, std::move(notify_objects), std::move(notifications));
- }
- }  // namespace permissions
++}
++}  // namespace permissions
 +
 +namespace permissions {
 +void PermissionManager::DrainSitePermissions(base::OnceCallback<void(bool)> done) {
@@ -430,11 +430,11 @@
 +base::OnceClosure PermissionManager::TakeSitePermissionRetirementPublication() {
 +  auto* map = PermissionsClient::Get()->GetSettingsMap(browser_context_);
 +  return map ? map->TakeSitePermissionRetirementPublication() : base::OnceClosure();
-+}
-+}  // namespace permissions
+ }
+ }  // namespace permissions
 --- a/components/permissions/permission_manager.h
 +++ b/components/permissions/permission_manager.h
-@@ -63,6 +63,9 @@
+@@ -63,6 +63,9 @@ class PermissionManager : public KeyedService,
    ~PermissionManager() override;
  
    bool RetireSitePermissions(const content_settings::SitePermissionMatcher& owns) override;
@@ -446,7 +446,7 @@
  
 --- a/content/public/browser/permission_controller_delegate.h
 +++ b/content/public/browser/permission_controller_delegate.h
-@@ -43,6 +43,12 @@
+@@ -43,6 +43,12 @@ class CONTENT_EXPORT PermissionControllerDelegate {
    // False means the embedder cannot prove retirement; never acknowledge success.
    virtual bool RetireSitePermissions(
        const base::RepeatingCallback<bool(const url::Origin&)>& owns) { return false; }

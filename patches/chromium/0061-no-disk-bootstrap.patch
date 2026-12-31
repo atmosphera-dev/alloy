@@ -1,6 +1,6 @@
 --- a/base/BUILD.gn
 +++ b/base/BUILD.gn
-@@ -249,4 +249,6 @@ source_set("asan_raw_ptr_service") {
+@@ -253,4 +253,6 @@ source_set("asan_raw_ptr_service") {
  component("base") {
    sources = [
 +    "alloy/storage_policy.cc",
@@ -15,7 +15,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <stddef.h>
-@@ -748,4 +749,7 @@ void InitializeUserDataDir(base::CommandLine* command_line) {
+@@ -765,4 +766,7 @@ void InitializeUserDataDir(base::CommandLine* command_line) {
  #if !BUILDFLAG(IS_ANDROID)
  void InitLogging(const std::string& process_type) {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -31,7 +31,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <memory>
-@@ -1361,5 +1362,6 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
+@@ -1402,5 +1403,6 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
    CHECK(base::PathService::Get(chrome::DIR_USER_NATIVE_MESSAGING,
                                 &user_native_messaging_dir));
 -  if (!base::PathExists(user_native_messaging_dir)) {
@@ -72,7 +72,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <algorithm>
-@@ -351,4 +352,7 @@ void RegisterProfilePrefs(
+@@ -358,4 +359,7 @@ void RegisterProfilePrefs(
  
  bool IsChromeFirstRun() {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -80,7 +80,7 @@
 +  }
    if (g_first_run == internal::FIRST_RUN_UNKNOWN) {
      const base::CommandLine* command_line =
-@@ -369,4 +373,7 @@ bool IsFirstRunSuppressed(const base::CommandLine& command_line) {
+@@ -391,4 +395,7 @@ void MaybeSetInitialLocaleFromInstaller(PrefService& local_state) {
  
  void CreateSentinelIfNeeded() {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -88,7 +88,7 @@
 +  }
    if (IsChromeFirstRun()) {
      auto sentinel_creation_result = CreateSentinel();
-@@ -381,4 +388,7 @@ void CreateSentinelIfNeeded() {
+@@ -403,4 +410,7 @@ void CreateSentinelIfNeeded() {
  
  base::Time GetFirstRunSentinelCreationTime() {
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -98,26 +98,61 @@
      g_cached_sentinel_creation_time = ReadFirstRunSentinelCreationTime();
 --- a/chrome/browser/metrics/chrome_feature_list_creator.cc
 +++ b/chrome/browser/metrics/chrome_feature_list_creator.cc
-@@ -9,4 +9,6 @@
+@@ -10,4 +10,5 @@
  #include <vector>
  
 +#include "base/alloy/storage_policy.h"
-+#include "components/prefs/in_memory_pref_store.h"
- #include "base/base64.h"
- #include "base/command_line.h"
-@@ -148,4 +150,12 @@ void ChromeFeatureListCreator::CreatePrefService() {
+ #include "base/check.h"
+ #include "base/check_deref.h"
+@@ -151,4 +152,10 @@ void ChromeFeatureListCreator::CreatePrefService() {
+ #endif  // BUILDFLAG(IS_CHROMEOS)
  
-   // ManagementService needs Local State but creating local state needs
 +  if (base::alloy::IsNoDiskProcess()) {
-+    local_state_ = chrome_prefs::CreateLocalState(
-+        base::FilePath(), base::MakeRefCounted<InMemoryPrefStore>(),
-+        browser_policy_connector_->GetPolicyService(), std::move(pref_registry),
-+        browser_policy_connector_.get());
++    local_state_ = chrome_prefs::CreateMemoryLocalState(
++        std::move(pref_registry), browser_policy_connector_.get());
 +    return;
 +  }
 +
-   // ManagementService, instantiate the underlying PrefStore early and share it
-   // between both.
+   local_state_ =
+       chrome_prefs::CreateLocalState(local_state_file, std::move(pref_registry),
+--- a/chrome/browser/prefs/chrome_pref_service_factory.cc
++++ b/chrome/browser/prefs/chrome_pref_service_factory.cc
+@@ -49,4 +49,5 @@
+ #include "components/pref_registry/pref_registry_syncable.h"
+ #include "components/prefs/default_pref_store.h"
++#include "components/prefs/in_memory_pref_store.h"
+ #include "components/prefs/json_pref_store.h"
+ #include "components/prefs/pref_filter.h"
+@@ -425,4 +426,16 @@ namespace chrome_prefs {
+ const char kAccountPreferencesPrefix[] = "account_values";
+ 
++std::unique_ptr<PrefService> CreateMemoryLocalState(
++    scoped_refptr<PrefRegistry> pref_registry,
++    policy::BrowserPolicyConnector* policy_connector) {
++  sync_preferences::PrefServiceSyncableFactory factory;
++  PrepareFactory(&factory, base::FilePath(),
++                 policy_connector->GetPolicyService(),
++                 base::MakeRefCounted<InMemoryPrefStore>(),
++                 /*extension_prefs=*/nullptr,
++                 /*async=*/false, policy_connector);
++  return factory.Create(std::move(pref_registry));
++}
++
+ std::unique_ptr<PrefService> CreateLocalState(
+     const base::FilePath& pref_filename,
+--- a/chrome/browser/prefs/chrome_pref_service_factory.h
++++ b/chrome/browser/prefs/chrome_pref_service_factory.h
+@@ -69,4 +69,10 @@ extern const char kAccountPreferencesPrefix[];
+ // function returned.
+ //
++// Composes defaults, command line and policy like CreateLocalState(), over a
++// user store that is only in memory. No Local State file is read or written.
++std::unique_ptr<PrefService> CreateMemoryLocalState(
++    scoped_refptr<PrefRegistry> pref_registry,
++    policy::BrowserPolicyConnector* policy_connector);
++
+ // CreateLocalState() reads `pref_filename` synchronously and records
+ // UMA.Startup.LocalStateFileExistence. If the read succeeds, the platform
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
 @@ -5,4 +5,10 @@
@@ -131,7 +166,7 @@
 +
  #include <stddef.h>
  
-@@ -335,4 +341,7 @@ base::Time CreateProfileDirectory(base::SequencedTaskRunner* io_task_runner,
+@@ -322,4 +328,7 @@ base::Time CreateProfileDirectory(base::SequencedTaskRunner* io_task_runner,
                                    bool create_readme) {
    // Create the profile directory synchronously otherwise we would need to
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -139,7 +174,7 @@
 +  }
    // sequence every otherwise independent I/O operation inside the profile
    // directory with this operation. base::PathExists() and
-@@ -395,5 +404,6 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
+@@ -382,5 +391,6 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
            {base::TaskShutdownBehavior::BLOCK_SHUTDOWN, base::MayBlock()});
    base::Time creation_time = base::Time::Now();
 -  switch (create_mode) {
@@ -147,13 +182,13 @@
 +    switch (create_mode) {
      case CreateMode::kAsynchronous:
        CHECK(delegate, base::NotFatalUntil::M162);
-@@ -415,4 +425,5 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
+@@ -402,4 +412,5 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
        break;
    }
 +  }
  
    std::unique_ptr<Profile> profile = base::WrapUnique(new ProfileImpl(
-@@ -507,4 +518,8 @@ ProfileImpl::ProfileImpl(
+@@ -491,4 +502,8 @@ ProfileImpl::ProfileImpl(
        delegate_(delegate) {
    TRACE_EVENT0("browser,startup", "ProfileImpl::ctor");
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -162,7 +197,7 @@
 +  }
    DCHECK(!path.empty()) << "Using an empty path will attempt to write "
                          << "profile files to the root directory!";
-@@ -635,5 +650,8 @@ void ProfileImpl::TakePrefsFromStartupData() {
+@@ -633,5 +648,8 @@ void ProfileImpl::TakePrefsFromStartupData() {
  
  void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
 -  key_ = std::make_unique<ProfileKey>(GetPath());
@@ -170,9 +205,9 @@
 +      GetPath(), nullptr, base::alloy::IsNoDiskProcess()
 +          ? std::make_optional(alloy::site_records::StorageMode::kStateless)
 +          : std::nullopt);
-   pref_registry_ = base::MakeRefCounted<user_prefs::PrefRegistrySyncable>();
- 
-@@ -646,4 +664,28 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
+ #if BUILDFLAG(IS_ANDROID)
+   // On Android this is only called when
+@@ -659,4 +677,28 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
  
    // If we are creating the profile synchronously, then we should load the
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -253,7 +288,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <memory>
-@@ -439,4 +440,9 @@ SeedReaderWriter::SeedReaderWriter(
+@@ -446,4 +447,9 @@ SeedReaderWriter::SeedReaderWriter(
    // Platforms that are not eligible for the seed file trial will deliberately
    // pass an empty `seed_file_dir`.
 +  if (base::alloy::IsNoDiskProcess()) {
@@ -271,7 +306,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <memory>
-@@ -126,5 +127,6 @@ ChromeBlobStorageContext* ChromeBlobStorageContext::GetFor(
+@@ -127,5 +128,6 @@ ChromeBlobStorageContext* ChromeBlobStorageContext::GetFor(
      // If we're not incognito mode, schedule all of our file tasks to enable
      // disk on the storage context.
 -    if (!context->IsOffTheRecord() && io_thread_valid) {
@@ -287,7 +322,7 @@
 +#include "base/alloy/storage_policy.h"
  
  #include <stddef.h>
-@@ -573,4 +574,7 @@ void BindDiscardableMemoryReceiverOnUI(
+@@ -567,4 +568,7 @@ void BindDiscardableMemoryReceiverOnUI(
  // for all cache types.
  void InitGpuPersistentCacheFileFactoryOnce() {
 +  if (base::alloy::IsNoDiskProcess()) {

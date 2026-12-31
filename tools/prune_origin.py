@@ -460,6 +460,10 @@ def render(name, body):
             text = ts_conditions(text)
         elif suffix in ('.grd', '.grdp', '.html') and FLAG in text:
             text = xml_conditions(text)
+    # Upstream may wrap a statement that a rule here removes line by line. Patches and
+    # their rules are fragments, whose brackets need not match.
+    if suffix not in ('.patch', '.yaml') and brackets(text) != brackets(body.decode()):
+        raise RuntimeError(f'{name}: a rewrite removed half of a statement')
     return text.encode()
 
 
@@ -471,6 +475,21 @@ def cut_between(text, first, last, replacement=''):
     start = text.index(first)
     finish = text.index(last, start)
     return text[:start] + replacement + text[finish:]
+
+
+def cut_statement(text, pattern):
+    """Removes whole statements whose first line matches, however many lines they take."""
+    for m in reversed(list(re.finditer(pattern, text, re.M))):
+        end = text.index('\n', m.start()) + 1
+        while any(brackets(text[m.start():end])):
+            end = text.index('\n', end) + 1
+        text = text[:m.start()] + text[end:]
+    return text
+
+
+def brackets(text):
+    """Opening minus closing brackets of each kind."""
+    return tuple(text.count(a) - text.count(b) for a, b in ('()', '[]', '{}'))
 
 
 def cut_function(text, pattern, replacement=''):
@@ -613,7 +632,7 @@ def product_code(name, text):
         text = once(text, '      // Insert after Origin if visible, otherwise after Get Started\n      const insertAfter = originEl.hidden ? getStartedEl : originEl\n      insertAfter.insertAdjacentElement',
                     '      getStartedEl.insertAdjacentElement')
     if name == 'browser/resources/settings/brave_routes.ts':
-        text = re.sub(r'^.*r\.ORIGIN = [^\n]*\n', '', text, flags=re.M)
+        text = cut_statement(text, r'^ *r\.ORIGIN = ')
     if name == 'browser/ui/webui/settings/brave_settings_localized_strings_provider.cc':
         text = cut_between(text, '      {"braveOriginTitle",', '      {"siteSettingsShields",')
     if name == 'browser/resources/settings/brave_system_page/brave_system_page_index.ts':

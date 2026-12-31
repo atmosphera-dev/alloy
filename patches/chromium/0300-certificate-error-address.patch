@@ -1,8 +1,8 @@
 diff --git a/net/http/http_network_transaction.cc b/net/http/http_network_transaction.cc
-index 8e2b2c7..a94c4a4 100644
+index fc09b8d..476d4e7 100644
 --- a/net/http/http_network_transaction.cc
 +++ b/net/http/http_network_transaction.cc
-@@ -952,7 +952,8 @@ void HttpNetworkTransaction::OnCertificateError(int result,
+@@ -1013,7 +1013,8 @@ void HttpNetworkTransaction::OnCertificateError(
  
    response_.ssl_info = ssl_info;
    if (ssl_info.cert) {
@@ -11,12 +11,12 @@ index 8e2b2c7..a94c4a4 100644
 +                                     ssl_info.cert_error_peer);
    }
  
-   // TODO(mbelshe):  For now, we're going to pass the error through, and that
+   SetProxyInfoInResponse(used_proxy_info, &response_);
 diff --git a/net/http/http_stream_pool_attempt_manager.cc b/net/http/http_stream_pool_attempt_manager.cc
-index 2e739c9..529b3ff 100644
+index 4d52827..40f4e9a 100644
 --- a/net/http/http_stream_pool_attempt_manager.cc
 +++ b/net/http/http_stream_pool_attempt_manager.cc
-@@ -247,6 +247,9 @@ HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
+@@ -248,6 +248,9 @@ HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
      // allowed. Once HEv3 supports proxied connections, renegotiation must
      // be disabled for connections tunneled through a proxy.
      ssl_config.renego_allowed_default = true;
@@ -27,7 +27,7 @@ index 2e739c9..529b3ff 100644
  
      base_ssl_config_.emplace(std::move(ssl_config));
 diff --git a/net/socket/ssl_client_socket_impl.cc b/net/socket/ssl_client_socket_impl.cc
-index 7f33f34..36e2d75 100644
+index bed58f5..5a3781c 100644
 --- a/net/socket/ssl_client_socket_impl.cc
 +++ b/net/socket/ssl_client_socket_impl.cc
 @@ -373,6 +373,15 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
@@ -54,7 +54,7 @@ index 7f33f34..36e2d75 100644
    ssl_info->signed_certificate_timestamps = server_cert_verify_result_.scts;
    ssl_info->ct_policy_compliance = server_cert_verify_result_.policy_compliance;
  #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
-@@ -1251,6 +1261,10 @@ ssl_verify_result_t SSLClientSocketImpl::HandleVerifyResult() {
+@@ -1254,6 +1264,10 @@ ssl_verify_result_t SSLClientSocketImpl::HandleVerifyResult() {
      return ssl_verify_ok;
    }
  
@@ -65,7 +65,7 @@ index 7f33f34..36e2d75 100644
    OpenSSLPutNetError(FROM_HERE, result);
    return ssl_verify_invalid;
  }
-@@ -1862,7 +1876,7 @@ bool SSLClientSocketImpl::IsAllowedBadCert(X509Certificate* cert,
+@@ -1900,7 +1914,7 @@ bool SSLClientSocketImpl::IsAllowedBadCert(X509Certificate* cert,
      // simplicity, we do not allow certificate exceptions for the public name.
      return false;
    }
@@ -75,7 +75,7 @@ index 7f33f34..36e2d75 100644
  
  }  // namespace net
 diff --git a/net/socket/ssl_client_socket_impl.h b/net/socket/ssl_client_socket_impl.h
-index 7e4fe70..5f4ba41 100644
+index bb507dd..c9780be 100644
 --- a/net/socket/ssl_client_socket_impl.h
 +++ b/net/socket/ssl_client_socket_impl.h
 @@ -24,6 +24,7 @@
@@ -86,7 +86,7 @@ index 7e4fe70..5f4ba41 100644
  #include "net/cert/cert_verifier.h"
  #include "net/cert/cert_verify_result.h"
  #include "net/log/net_log_with_source.h"
-@@ -312,6 +313,13 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
+@@ -325,6 +326,13 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
    // and false otherwise.
    bool is_fatal_cert_error_ = false;
  
@@ -101,10 +101,10 @@ index 7e4fe70..5f4ba41 100644
    // |client_cert_| and |client_private_key_|, which may be null to continue
    // with no certificate. If false, client certificate requests will result in
 diff --git a/net/socket/ssl_connect_job.cc b/net/socket/ssl_connect_job.cc
-index 3776d69..6b2b616 100644
+index d439461..520e114 100644
 --- a/net/socket/ssl_connect_job.cc
 +++ b/net/socket/ssl_connect_job.cc
-@@ -394,6 +394,8 @@ int SSLConnectJob::DoSSLConnect() {
+@@ -410,6 +410,8 @@ int SSLConnectJob::DoSSLConnect() {
    ssl_config.ignore_certificate_errors =
        *common_connect_job_params()->ignore_certificate_errors;
    ssl_config.network_anonymization_key = params_->network_anonymization_key();
@@ -231,10 +231,10 @@ index fae1fe8..ca1e4f4 100644
    // The stable identifier of the root of the chain of `verified_cert`, or one
    // of the special values in CertVerifyResult::CrsRootIdSpecialValues.
 diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
-index 6ddae80..d602178 100644
+index 8901b88..06a0992 100644
 --- a/services/network/public/cpp/BUILD.gn
 +++ b/services/network/public/cpp/BUILD.gn
-@@ -381,6 +381,7 @@ component("network_param_mojom_support") {
+@@ -430,6 +430,7 @@ component("network_param_mojom_support") {
      "x509_certificate_mojom_traits.h",
    ]
    deps = [
@@ -296,10 +296,10 @@ index 008e96a..6463d1b 100644
    static bool Read(network::mojom::SSLInfoDataView data, net::SSLInfo* out);
  };
 diff --git a/services/network/public/mojom/BUILD.gn b/services/network/public/mojom/BUILD.gn
-index ead4a4e..d246d8e 100644
+index 8efb787..f53d2c5 100644
 --- a/services/network/public/mojom/BUILD.gn
 +++ b/services/network/public/mojom/BUILD.gn
-@@ -1228,6 +1228,7 @@ mojom("mojom_network_param") {
+@@ -1224,6 +1224,7 @@ mojom("mojom_network_param") {
    ]
  
    public_deps = [

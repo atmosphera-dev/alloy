@@ -3,8 +3,8 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 
-#ifndef BRAVE_COMPONENTS_BRAVE_SHIELDS_CONTENT_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_
-#define BRAVE_COMPONENTS_BRAVE_SHIELDS_CONTENT_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_
+#ifndef BRAVE_COMPONENTS_BRAVE_SHIELDS_CORE_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_
+#define BRAVE_COMPONENTS_BRAVE_SHIELDS_CORE_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_
 
 #include <map>
 #include <memory>
@@ -14,16 +14,16 @@
 
 #include "base/files/file_path.h"
 #include "base/callback_list.h"
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_filters_provider.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_filters_provider.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/observer_list.h"
 #include "base/sequence_checker.h"
 #include "base/time/time.h"
 #include "base/values.h"
-#include "brave/components/brave_shields/content/browser/ad_block_subscription_download_manager.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
 #include "brave/components/brave_shields/core/browser/ad_block_list_p3a.h"
+#include "brave/components/brave_shields/core/browser/ad_block_subscription_download_manager.h"
 #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
 #include "components/component_updater/timer_update_scheduler.h"
 #include "components/prefs/pref_service.h"
@@ -131,8 +131,7 @@ class AdBlockSubscriptionServiceManager {
   // subscription.
   base::FilePath GetSubscriptionPath(const GURL& subscription_url) const;
 
-  void OnUpdateTimer(
-      component_updater::TimerUpdateScheduler::OnFinishedCallback on_finished);
+  void OnUpdateTimer();
 
   void StartDownload(const GURL& sub_url, bool from_ui);
 
@@ -186,4 +185,4 @@ class AdBlockSubscriptionServiceManager {
 
 }  // namespace brave_shields
 
-#endif  // BRAVE_COMPONENTS_BRAVE_SHIELDS_CONTENT_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_
+#endif  // BRAVE_COMPONENTS_BRAVE_SHIELDS_CORE_BROWSER_AD_BLOCK_SUBSCRIPTION_SERVICE_MANAGER_H_

@@ -1,5 +1,5 @@
 diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
-index 9bd3d65..fa77034 100644
+index 9bd3d65..50bfc10 100644
 --- a/libcef/browser/download_manager_delegate_impl.cc
 +++ b/libcef/browser/download_manager_delegate_impl.cc
 @@ -266,14 +266,11 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {

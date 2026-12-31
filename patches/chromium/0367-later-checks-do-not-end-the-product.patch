@@ -1,0 +1,26 @@
+diff --git a/base/check.cc b/base/check.cc
+--- a/base/check.cc
++++ b/base/check.cc
+@@ -7,6 +7,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/alloy/buildflags.h"
+ #include "base/check_op.h"
+ #include "base/check_version_internal.h"
+ #include "base/debug/alias.h"
+@@ -80,6 +81,14 @@ LogSeverity GetNotFatalUntilSeverity(base::NotFatalUntil fatal_milestone) {
+       std::to_underlying(fatal_milestone) <= BASE_CHECK_VERSION_INTERNAL) {
+     return LOGGING_FATAL;
+   }
++#if !BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
++  // People use Alloy's product builds, though they are not "official" ones. A
++  // check that Chromium ships as not fatal before a later version must not end
++  // the browser there either. Verification builds stay strict.
++  if (fatal_milestone != base::NotFatalUntil::NoSpecifiedMilestoneInternal) {
++    return LOGGING_ERROR;
++  }
++#endif
+   return GetDumpSeverity();
+ }
+ 

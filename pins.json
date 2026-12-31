@@ -1,17 +1,17 @@
 {
   "brave-core": {
     "url": "https://github.com/brave/brave-core.git",
-    "revision": "8c49485d241cd5705f196cf7cefa55395a138947",
-    "version": "1.100.62"
+    "revision": "0b2859af02a504265866f50c4b6552d7f4aa09cb",
+    "version": "1.102.73"
   },
   "chromium": {
-    "tag": "158.0.8127.108",
-    "revision": "5ff9b21a37fbc784561076fb23670ae4694bb605"
+    "tag": "160.0.8195.60",
+    "revision": "c63758ea9983d2ff472db32bdb71892d3cae06c5"
   },
   "cef": {
     "url": "https://github.com/chromiumembedded/cef.git",
-    "branch": "8127",
-    "revision": "89004482e7003e635a6178275ac8c294c1512103"
+    "branch": "8195",
+    "revision": "2ac1e63c992fa2987abb5eb247cd9a2c794cd526"
   },
   "tooling": {
     "node": "v26.13.1",

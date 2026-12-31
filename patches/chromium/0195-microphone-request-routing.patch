@@ -11,7 +11,7 @@
  #include "content/browser/media/media_devices_permission_checker.h"
  #include "content/browser/renderer_host/media/audio_output_authorization_handler.h"
  #include "content/browser/renderer_host/media/media_stream_manager.h"
-@@ -518,6 +522,33 @@
+@@ -523,6 +527,33 @@ void MediaDevicesDispatcherHost::OnAudioGotSaltAndOrigin(
      GetAudioInputCapabilitiesCallback client_callback,
      const MediaDeviceSaltAndOrigin& salt_and_origin) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
@@ -47,7 +47,7 @@
                                      std::move(client_callback)});
 --- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
 +++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
-@@ -349,7 +349,8 @@
+@@ -355,7 +355,8 @@ void MediaStreamDispatcherHost::OnWebContentsFocused() {
              &MediaStreamDispatcherHost::OnDeviceCaptureHandleChange,
              weak_factory_.GetWeakPtr()),
          base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
@@ -57,7 +57,7 @@
      pending_requests_.pop_front();
    }
  }
-@@ -561,7 +562,8 @@
+@@ -584,7 +585,8 @@ void MediaStreamDispatcherHost::DoGenerateStreams(
            &MediaStreamDispatcherHost::OnDeviceCaptureHandleChange,
            weak_factory_.GetWeakPtr()),
        base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
@@ -69,7 +69,7 @@
  void MediaStreamDispatcherHost::CancelRequest(int page_request_id) {
 --- a/content/browser/renderer_host/media/media_stream_manager.cc
 +++ b/content/browser/renderer_host/media/media_stream_manager.cc
-@@ -38,6 +38,9 @@
+@@ -40,6 +40,9 @@
  #include "content/browser/renderer_host/media/audio_input_device_manager.h"
  #include "content/browser/renderer_host/media/in_process_video_capture_provider.h"
  #include "content/browser/renderer_host/media/media_capture_devices_impl.h"
@@ -79,7 +79,7 @@
  #include "content/browser/renderer_host/media/media_devices_manager.h"
  #include "content/browser/renderer_host/media/media_stream_metrics.h"
  #include "content/browser/renderer_host/media/media_stream_ui_proxy.h"
-@@ -928,6 +931,7 @@
+@@ -917,6 +920,7 @@ class MediaStreamManager::DeviceRequest {
    DeviceStoppedCallback device_stopped_callback;
  
    std::unique_ptr<MediaStreamUIProxy> ui_proxy;
@@ -87,7 +87,7 @@
  
    std::string tab_capture_device_id;
  
-@@ -1762,7 +1766,8 @@
+@@ -1688,7 +1692,8 @@ void MediaStreamManager::GenerateStreams(
      DeviceCaptureConfigurationChangeCallback
          device_capture_configuration_change_callback,
      DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
@@ -97,7 +97,7 @@
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
    SendLogMessage(GetGenerateStreamsLogString(render_frame_host_id, requester_id,
                                               page_request_id));
-@@ -1777,6 +1782,7 @@
+@@ -1703,6 +1708,7 @@ void MediaStreamManager::GenerateStreams(
            std::move(device_capture_handle_change_callback),
            std::move(zoom_level_change_callback),
            std::move(generate_streams_callback));
@@ -105,7 +105,7 @@
    DeviceRequests::const_iterator request_it = AddRequest(std::move(request));
    const std::string& label = request_it->first;
  
-@@ -2680,6 +2686,18 @@
+@@ -2570,6 +2576,18 @@ void MediaStreamManager::PostRequestToUI(
      request->SetState(video_type, MEDIA_REQUEST_STATE_PENDING_APPROVAL);
    }
  
@@ -124,7 +124,7 @@
    if (ShouldUseFakeUIProxy(*request)) {
      request->ui_proxy = MakeFakeUIProxy(label, enumeration, request);
    } else if (!request->ui_proxy) {
-@@ -2711,6 +2729,35 @@
+@@ -2601,6 +2619,35 @@ void MediaStreamManager::SetUpRequest(const std::string& label) {
    request->SetAudioType(request->stream_controls().audio.stream_type);
    request->SetVideoType(request->stream_controls().video.stream_type);
  
@@ -160,7 +160,7 @@
    const bool is_display_capture =
        request->video_type() == MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
        request->video_type() ==
-@@ -3778,7 +3825,11 @@
+@@ -3665,7 +3712,11 @@ void MediaStreamManager::HandleAccessRequestResponse(
        // per render frame. This is so that the permission to use a device can be
        // revoked by a single call to StopStreamDevice regardless of how many
        // MediaStreams it is being used in.
@@ -173,7 +173,7 @@
          MediaRequestState state;
          if (FindExistingRequestedDevice(*request, device, &device, &state)) {
            SetRequestDevice(
-@@ -3793,7 +3844,14 @@
+@@ -3680,7 +3731,14 @@ void MediaStreamManager::HandleAccessRequestResponse(
            continue;
          }
        }
@@ -191,7 +191,7 @@
        } else if (device.type == request->video_type()) {
 --- a/content/browser/renderer_host/media/media_stream_manager.h
 +++ b/content/browser/renderer_host/media/media_stream_manager.h
-@@ -240,7 +240,9 @@
+@@ -236,7 +236,9 @@ class CONTENT_EXPORT MediaStreamManager
        DeviceCaptureConfigurationChangeCallback
            device_capture_configuration_change_callback,
        DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
@@ -204,7 +204,7 @@
    // and associates it with a new DeviceRequest. This device is then returned by
 --- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
 +++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
-@@ -4,12 +4,17 @@
+@@ -4,6 +4,8 @@
  
  #include "content/browser/renderer_host/media/media_stream_ui_proxy.h"
  
@@ -213,8 +213,9 @@
  #include <utility>
  
  #include "base/command_line.h"
- #include "base/functional/bind.h"
+@@ -11,6 +13,9 @@
  #include "base/memory/raw_ptr.h"
+ #include "base/task/bind_post_task.h"
  #include "build/build_config.h"
 +#if BUILDFLAG(IS_LINUX)
 +#include "content/browser/alloy_microphone_capture.h"
@@ -222,7 +223,7 @@
  #include "content/browser/renderer_host/render_frame_host_delegate.h"
  #include "content/browser/renderer_host/render_frame_host_impl.h"
  #include "content/public/browser/browser_task_traits.h"
-@@ -53,6 +58,20 @@
+@@ -63,6 +68,20 @@ class MediaStreamUIProxy::Core {
  
    void RequestAccess(std::unique_ptr<MediaStreamRequest> request);
  
@@ -243,7 +244,7 @@
    void RequestSelectAudioOutput(
        std::unique_ptr<SelectAudioOutputRequest> request,
        SelectAudioOutputCallback callback);
-@@ -94,6 +113,15 @@
+@@ -104,6 +123,15 @@ class MediaStreamUIProxy::Core {
        blink::mojom::MediaStreamRequestResult result,
        std::unique_ptr<MediaStreamUI> stream_ui);
  
@@ -259,7 +260,7 @@
    base::WeakPtr<Core> GetWeakPtr() {
      CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
      // This weak pointer is created in the ctor, which runs on the IO thread.
-@@ -105,6 +133,11 @@
+@@ -115,6 +143,11 @@ class MediaStreamUIProxy::Core {
    }
  
   private:
@@ -271,7 +272,7 @@
    friend class FakeMediaStreamUIProxy;
    void ProcessStopRequestFromUI();
    void ProcessChangeSourceRequestFromUI(const DesktopMediaID& media_id,
-@@ -173,6 +206,75 @@
+@@ -196,6 +229,75 @@ void MediaStreamUIProxy::Core::RequestAccess(
                       request->url_origin));
  }
  
@@ -347,7 +348,7 @@
  void MediaStreamUIProxy::Core::RequestSelectAudioOutput(
      std::unique_ptr<SelectAudioOutputRequest> request,
      SelectAudioOutputCallback callback) {
-@@ -275,6 +377,18 @@
+@@ -327,6 +429,18 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponse(
      const blink::mojom::StreamDevicesSet& stream_devices_set,
      blink::mojom::MediaStreamRequestResult result,
      std::unique_ptr<MediaStreamUI> stream_ui) {
@@ -366,7 +367,7 @@
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M155);
    CHECK((result != blink::mojom::MediaStreamRequestResult::OK &&
           stream_devices_set.stream_devices.empty()) ||
-@@ -345,7 +459,7 @@
+@@ -410,7 +524,7 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponse(
        FROM_HERE,
        base::BindOnce(&MediaStreamUIProxy::ProcessAccessRequestResponse, proxy_,
                       std::move(filtered_devices_set), result,
@@ -375,7 +376,7 @@
  }
  
  void MediaStreamUIProxy::Core::ProcessStopRequestFromUI() {
-@@ -420,6 +534,20 @@
+@@ -485,6 +599,20 @@ void MediaStreamUIProxy::RequestAccess(
                                  std::move(request)));
  }
  
@@ -396,7 +397,7 @@
  void MediaStreamUIProxy::RequestSelectAudioOutput(
      std::unique_ptr<SelectAudioOutputRequest> request,
      SelectAudioOutputCallback callback) {
-@@ -501,10 +629,15 @@
+@@ -566,10 +694,15 @@ void MediaStreamUIProxy::SetFocus(const DesktopMediaID& media_id,
  void MediaStreamUIProxy::ProcessAccessRequestResponse(
      blink::mojom::StreamDevicesSetPtr stream_devices_set,
      blink::mojom::MediaStreamRequestResult result,
@@ -423,7 +424,7 @@
  #include "content/common/content_export.h"
  #include "content/public/browser/browser_thread.h"
  #include "content/public/browser/desktop_media_id.h"
-@@ -55,6 +56,18 @@
+@@ -55,6 +56,18 @@ class CONTENT_EXPORT MediaStreamUIProxy {
    virtual void RequestAccess(std::unique_ptr<MediaStreamRequest> request,
                               ResponseCallback response_callback);
  
@@ -442,7 +443,7 @@
    // Forwards the request to select an audio output device to the
    // RenderFrameHostDelegate associated with the given render frame.
    virtual void RequestSelectAudioOutput(
-@@ -127,7 +140,8 @@
+@@ -127,7 +140,8 @@ class CONTENT_EXPORT MediaStreamUIProxy {
    void ProcessAccessRequestResponse(
        blink::mojom::StreamDevicesSetPtr stream_devices_set,
        blink::mojom::MediaStreamRequestResult result,
@@ -452,7 +453,7 @@
    void ProcessStopRequestFromUI();
    void ProcessChangeSourceRequestFromUI(const DesktopMediaID& media_id,
                                          bool captured_surface_control_active);
-@@ -138,6 +152,7 @@
+@@ -138,6 +152,7 @@ class CONTENT_EXPORT MediaStreamUIProxy {
  
    std::unique_ptr<Core, content::BrowserThread::DeleteOnUIThread> core_;
    ResponseCallback response_callback_;

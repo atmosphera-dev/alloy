@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <algorithm>
 #include <thread>
 #include <functional>
 #include <atomic>
@@ -27,8 +28,8 @@
 #include "brave/alloy/site_records/record_stores.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/profile_filter_preferences.h"
-#include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
-#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/ad_block_custom_filters_provider.h"
+#include "brave/components/brave_shields/core/browser/ad_block_service.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
 #include "base/test/test_future.h"
 #include "components/prefs/pref_registry_simple.h"
@@ -283,7 +284,6 @@ TEST_F(ProfileSettingsLifecycleTest, FencedDualLayerWritersCannotPublishSyntheti
         EXPECT_EQ(FileStatus::kOk, status); EXPECT_TRUE(dual->ReadOnly());
         dual->SetValue(kNativeSetting, base::Value("refused"), 0);
         dual->SetValueSilently(kNativeSetting, base::Value("refused-silent"), 0);
-        dual->SetValueInAccountStoreOnly(kNativeSetting, base::Value("refused-account"), 0);
         base::Value* scratch = nullptr;
         ASSERT_TRUE(dual->GetMutableValue(kNativeSetting, &scratch));
         *scratch = base::Value("refused-mutable"); dual->ReportValueChanged(kNativeSetting, 0);
@@ -722,6 +722,37 @@ TEST_F(SiteStoreLifecycleTest, LockKeepsTheKeysUntilEveryStoreHasSaved) {
   tasks_.RunUntilIdle();
   EXPECT_TRUE(locked);
   EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+}
+
+// Nothing here waits for the time after which an unused store closes by itself.
+TEST_F(SiteStoreLifecycleTest, DamageAsksEveryStoreOfItsSiteToCloseAtOnce) {
+  std::vector<std::string> asked;
+  std::vector<scoped_refptr<RecordShard>> open;
+  for (const auto& [site, purpose, name] : {
+           std::tuple(a_, StorePurpose::kIndexedDb, "alpha databases"),
+           std::tuple(a_, StorePurpose::kDomStorage, "alpha values"),
+           std::tuple(b_, StorePurpose::kIndexedDb, "beta databases")}) {
+    base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> result;
+    stores_->Open(site, url::Origin::Create(site), purpose, RecordStores::Admission::kCreate,
+        base::BindLambdaForTesting([&asked, name = std::string(name)] { asked.push_back(name); }),
+        result.GetCallback());
+    ASSERT_EQ(FileStatus::kOk, result.Get<0>());
+    open.push_back(std::get<1>(result.Take()));
+  }
+  open[0]->ReportError(FileStatus::kIntegrity);
+  ASSERT_TRUE(base::test::RunUntil([&] { return asked.size() == 2; }));
+  tasks_.RunUntilIdle();
+  std::ranges::sort(asked);
+  EXPECT_EQ((std::vector<std::string>{"alpha databases", "alpha values"}), asked);
+  EXPECT_FALSE(open[1]->capability().active());
+  EXPECT_EQ(FileStatus::kOk, Write(*open[2], "goes on"));
+  open.clear();
+  // The site can be deleted, and starts again.
+  base::test::TestFuture<alloy_site_settings_result_t> deleted;
+  ASSERT_TRUE(profile_->DeleteSiteRecord(a_.spec(),
+      new DeletionReply([&](alloy_site_settings_result_t result) { deleted.SetValue(result); })));
+  EXPECT_EQ(ALLOY_SETTINGS_OK, deleted.Get());
+  EXPECT_EQ(FileStatus::kOk, Write(*OpenStore(a_), "new"));
 }
 
 // With and without sleep among the reasons that the app wants to lock for.

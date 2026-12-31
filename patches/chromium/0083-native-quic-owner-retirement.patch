@@ -1,6 +1,6 @@
 --- a/net/quic/quic_chromium_client_session.cc
 +++ b/net/quic/quic_chromium_client_session.cc
-@@ -3299,6 +3299,24 @@ void QuicChromiumClientSession::StartReading() {
+@@ -3417,6 +3417,24 @@ void QuicChromiumClientSession::StartReading() {
    }
  }
  
@@ -27,15 +27,15 @@
      quic::QuicErrorCode quic_error,
 --- a/net/quic/quic_chromium_client_session.h
 +++ b/net/quic/quic_chromium_client_session.h
-@@ -23,6 +23,7 @@
- #include "base/containers/flat_map.h"
+@@ -24,6 +24,7 @@
+ #include "base/containers/flat_set.h"
  #include "base/feature_list.h"
  #include "base/functional/callback.h"
 +#include "base/functional/callback_helpers.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/raw_ptr_exclusion.h"
  #include "base/memory/weak_ptr.h"
-@@ -844,6 +845,12 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
+@@ -883,6 +884,12 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
    // that this session has been closed, which will delete the session.
    // |behavior| will suggest whether we should send connection close packets
    // when closing the connection.
@@ -48,7 +48,7 @@
    void CloseSessionOnError(int net_error,
                             quic::QuicErrorCode quic_error,
                             quic::ConnectionCloseBehavior behavior);
-@@ -1187,6 +1194,10 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
+@@ -1276,6 +1283,10 @@ class NET_EXPORT_PRIVATE QuicChromiumClientSession
    // registering a new payload replace the previously registered one.
    virtual void UnregisterQuicConnectionClosePayload();
  
@@ -70,8 +70,8 @@
  #include <memory>
  #include <optional>
  #include <set>
-@@ -117,6 +119,17 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
-     }
+@@ -127,6 +129,17 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
+     return requests_.contains(request);
    }
  
 +  std::vector<base::OnceClosure> DetachNetworkRetirementRequests() {
@@ -88,7 +88,7 @@
    void OnOriginFrameMatched(QuicChromiumClientSession* session) {
      NotifyRequestsAndComplete(OK, session, NetErrorDetails());
      // `this` is deleted.
-@@ -213,6 +226,33 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
+@@ -250,6 +263,44 @@ class QuicSessionAttemptManager::Job : public QuicSessionAttempt::Delegate {
  QuicSessionAttemptManager::QuicSessionAttemptManager(QuicSessionPool* pool)
      : pool_(pool) {}
  
@@ -109,6 +109,17 @@
 +    } else
 +      ++it;
 +  }
++  // A completing job stays with the completion that is on the stack. Only its
++  // requests that were not notified yet are taken away from it.
++  for (const auto& job : completing_jobs_) {
++    const auto& key = job->GetKey().session_key();
++    if (matches.Run(key.network_anonymization_key(), key.server_id(),
++                    key.session_usage())) {
++      for (auto& callback : job->DetachNetworkRetirementRequests()) {
++        notify->push_back(std::move(callback));
++      }
++    }
++  }
 +  return base::BindOnce(
 +      [](std::vector<std::unique_ptr<Job>> jobs, base::OnceClosure drained) {
 +        base::ScopedClosureRunner finish(std::move(drained));
@@ -120,19 +131,19 @@
 +}
 +
  QuicSessionAttemptManager::~QuicSessionAttemptManager() {
-   // Clear the active jobs, first moving out of the instance variable so that
-   // calls to RemoveRequest for any pending requests do not cause recursion.
+   for (auto& [_, job] : active_jobs_) {
+     completing_jobs_.insert(std::move(job));
 --- a/net/quic/quic_session_attempt_manager.h
 +++ b/net/quic/quic_session_attempt_manager.h
-@@ -9,6 +9,7 @@
+@@ -8,6 +8,7 @@
+ #include <memory>
  #include <optional>
- #include <set>
  #include <string>
 +#include <vector>
  
  #include "base/containers/flat_map.h"
- #include "base/memory/raw_ptr.h"
-@@ -79,6 +80,10 @@ class NET_EXPORT_PRIVATE QuicSessionAttemptManager {
+ #include "base/containers/flat_set.h"
+@@ -80,6 +81,10 @@ class NET_EXPORT_PRIVATE QuicSessionAttemptManager {
    // can be used to satisfy any active jobs. All jobs that can be satisfied by
    // `session` are completed successfully.
    void OnOriginFrame(QuicChromiumClientSession* session);
@@ -146,9 +157,9 @@
 --- a/net/quic/quic_session_attempt_request.cc
 +++ b/net/quic/quic_session_attempt_request.cc
 @@ -10,6 +10,7 @@
- #include <utility>
  
  #include "base/check.h"
+ #include "base/containers/flat_set.h"
 +#include "base/functional/bind.h"
  #include "net/base/completion_once_callback.h"
  #include "net/base/net_error_details.h"
@@ -195,8 +206,8 @@
 --- a/net/quic/quic_session_attempt_request.h
 +++ b/net/quic/quic_session_attempt_request.h
 @@ -11,6 +11,7 @@
- 
  #include "base/check.h"
+ #include "base/containers/flat_set.h"
  #include "base/memory/raw_ptr.h"
 +#include "base/memory/weak_ptr.h"
  #include "net/base/completion_once_callback.h"
@@ -231,10 +242,10 @@
  #include <vector>
  
 +#include "base/barrier_closure.h"
+ #include "base/containers/flat_set.h"
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
- #include "base/functional/callback_helpers.h"
-@@ -413,6 +414,7 @@ std::optional<int> GetQuicSocketSendBufferSize() {
+@@ -446,6 +447,7 @@ bool IsEmulatedConnectForQuicEnabled() {
  QuicSessionRequest::QuicSessionRequest(QuicSessionPool* pool) : pool_(pool) {}
  
  QuicSessionRequest::~QuicSessionRequest() {
@@ -242,7 +253,7 @@
    if (pool_ && !callback_.is_null()) {
      pool_->CancelRequest(this);
    }
-@@ -441,6 +443,8 @@ int QuicSessionRequest::Request(
+@@ -474,6 +476,8 @@ int QuicSessionRequest::Request(
      CompletionOnceCallback failed_on_default_network_callback,
      CompletionOnceCallback callback,
      int originating_annotation_hash) {
@@ -251,7 +262,7 @@
    DCHECK_EQ(quic_version.IsKnown(), !require_dns_https_alpn);
    DCHECK(net_error_details);
    DCHECK(callback_.is_null());
-@@ -501,6 +505,8 @@ void QuicSessionRequest::OnHostResolutionComplete(
+@@ -534,6 +538,8 @@ void QuicSessionRequest::OnHostResolutionComplete(
      int rv,
      base::TimeTicks dns_resolution_start_time,
      base::TimeTicks dns_resolution_end_time) {
@@ -260,7 +271,7 @@
    DCHECK(expect_on_host_resolution_);
    expect_on_host_resolution_ = false;
    dns_resolution_start_time_ = dns_resolution_start_time;
-@@ -524,6 +530,8 @@ void QuicSessionRequest::ExpectQuicSessionCreation() {
+@@ -557,6 +563,8 @@ void QuicSessionRequest::ExpectQuicSessionCreation() {
  }
  
  void QuicSessionRequest::OnQuicSessionCreationComplete(int rv) {
@@ -269,7 +280,7 @@
    // DCHECK(expect_on_quic_session_creation_);
    expect_on_quic_session_creation_ = false;
    if (!create_session_callback_.is_null()) {
-@@ -531,7 +539,30 @@ void QuicSessionRequest::OnQuicSessionCreationComplete(int rv) {
+@@ -577,7 +585,31 @@ void QuicSessionRequest::OnAttemptFailure(int rv) {
    }
  }
  
@@ -280,6 +291,7 @@
 +  expect_on_host_resolution_ = false;
 +  expect_on_quic_session_creation_ = false;
 +  failed_on_default_network_callback_.Reset();
++  attempt_failure_callback_.Reset();
 +  return base::BindOnce(
 +      [](base::WeakPtr<QuicSessionRequest> alive, CompletionOnceCallback host,
 +         CompletionOnceCallback created, CompletionOnceCallback complete) {
@@ -298,10 +310,10 @@
 +  if (network_retired_)
 +    return;
    pool_ = nullptr;
+   attempt_failure_callback_.Reset();
    std::move(callback_).Run(rv);
- }
-@@ -580,7 +611,8 @@ QuicSessionPool::QuicCryptoClientConfigOwner::QuicCryptoClientConfigOwner(
-     size_t max_cache_entries,
+@@ -626,7 +658,8 @@ QuicSessionPool::QuicCryptoClientConfigOwner::QuicCryptoClientConfigOwner(
+     std::unique_ptr<quic::QuicClientSessionCache> session_cache,
      QuicSessionPool* quic_session_pool)
      : network_anonymization_key_(std::move(network_anonymization_key)),
 -      config_(std::move(proof_verifier), std::move(session_cache)),
@@ -310,7 +322,7 @@
        clock_(quic_session_pool->clock_for_testing_
                   ? quic_session_pool->clock_for_testing_.get()
                   : base::DefaultClock::GetInstance()),
-@@ -774,7 +806,34 @@ QuicSessionPool::QuicSessionPool(
+@@ -818,7 +851,34 @@ QuicSessionPool::QuicSessionPool(
  #endif
  }
  
@@ -345,7 +357,7 @@
    UMA_HISTOGRAM_COUNTS_1000("Net.NumQuicSessionsAtShutdown",
                              all_sessions_.size());
  
-@@ -1084,7 +1143,7 @@ void QuicSessionPool::OnSessionGoingAway(QuicChromiumClientSession* session) {
+@@ -1132,7 +1192,7 @@ void QuicSessionPool::OnSessionGoingAway(QuicChromiumClientSession* session) {
      DCHECK_EQ(session, active_sessions_[session_key]);
      // Track sessions which have recently gone away so that we can disable
      // port suggestions.
@@ -354,7 +366,7 @@
        gone_away_aliases_.insert(alias);
      }
  
-@@ -1146,6 +1205,111 @@ void QuicSessionPool::SetRequestPriority(QuicSessionRequest* request,
+@@ -1201,6 +1261,111 @@ void QuicSessionPool::SetRequestPriority(QuicSessionRequest* request,
    job_iter->second->SetPriority(priority);
  }
  
@@ -466,55 +478,55 @@
  void QuicSessionPool::CloseAllSessions(int error,
                                         quic::QuicErrorCode quic_error) {
    base::UmaHistogramSparse("Net.QuicSession.CloseAllSessionsError", -error);
-@@ -1225,7 +1389,8 @@ void QuicSessionPool::ConnectAndConfigureSocket(
-     DatagramClientSocket* socket,
+@@ -1281,7 +1446,8 @@ void QuicSessionPool::ConnectAndConfigureSocket(
      IPEndPoint addr,
      handles::NetworkHandle network,
--    const SocketTag& socket_tag) {
-+    const SocketTag& socket_tag,
+     const SocketTag& socket_tag,
+-    bool is_startup_check_socket) {
++    bool is_startup_check_socket,
 +    base::RepeatingCallback<bool()> is_live) {
    socket->UseNonBlockingIO();
  #if BUILDFLAG(ALLOY_ENABLE_CLASS_MARKING)
    socket->ApplySocketTag(socket_tag);
-@@ -1233,10 +1398,17 @@ void QuicSessionPool::ConnectAndConfigureSocket(
- 
+@@ -1290,9 +1456,17 @@ void QuicSessionPool::ConnectAndConfigureSocket(
    int rv;
    auto split_callback = base::SplitOnceCallback(std::move(callback));
--  CompletionOnceCallback connect_callback =
--      base::BindOnce(&QuicSessionPool::FinishConnectAndConfigureSocket,
--                     weak_factory_.GetWeakPtr(),
--                     std::move(split_callback.first), socket, socket_tag);
-+  CompletionOnceCallback connect_callback = base::BindOnce(
+   CompletionOnceCallback connect_callback = base::BindOnce(
+-      &QuicSessionPool::FinishConnectAndConfigureSocket,
+-      weak_factory_.GetWeakPtr(), std::move(split_callback.first), socket,
+-      socket_tag, is_startup_check_socket);
 +      [](base::WeakPtr<QuicSessionPool> pool,
 +         base::RepeatingCallback<bool()> is_live,
 +         ConnectAndConfigureCallback callback, DatagramClientSocket* socket,
-+         SocketTag tag, int rv) {
++         SocketTag tag, bool is_startup_check_socket, int rv) {
 +        if (pool && (!is_live || is_live.Run()))
 +          pool->FinishConnectAndConfigureSocket(std::move(callback), socket,
-+                                                tag, rv);
++                                                tag, is_startup_check_socket,
++                                                rv);
 +      },
 +      weak_factory_.GetWeakPtr(), is_live, std::move(split_callback.first),
-+      socket, socket_tag);
++      socket, socket_tag, is_startup_check_socket);
    if (!params_.migrate_sessions_on_network_change_v2) {
      rv = socket->ConnectAsync(addr, std::move(connect_callback));
    } else if (network == handles::kInvalidNetworkHandle) {
-@@ -1251,8 +1423,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(
+@@ -1307,8 +1481,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(
    // even if a Connect call returns synchronously. Therefore we always return
    // ERR_IO_PENDING.
    if (rv != ERR_IO_PENDING) {
 -    FinishConnectAndConfigureSocket(std::move(split_callback.second), socket,
--                                    socket_tag, rv);
+-                                    socket_tag, is_startup_check_socket, rv);
 +    if (!is_live || is_live.Run())
 +      FinishConnectAndConfigureSocket(std::move(split_callback.second), socket,
-+                                      socket_tag, rv);
++                                      socket_tag, is_startup_check_socket, rv);
    }
  }
  
-@@ -2266,34 +2439,45 @@ int QuicSessionPool::CreateSessionAsync(
-   // endpoint.
-   std::unique_ptr<DatagramClientSocket> socket(CreateSocket(
+@@ -2405,36 +2580,47 @@ int QuicSessionPool::CreateSessionAsync(
        key.session_key().target_network(), net_log.net_log(), net_log.source()));
+   const bool is_startup_check_socket = ConfigureEmulatedConnectIfEnabled(
+       socket.get(), key.session_key().target_network(), network);
 -  DatagramClientSocket* socket_ptr = socket.get();
+-  const SocketTag socket_tag = key.session_key().socket_tag();
 -  ConnectAndConfigureCallback connect_and_configure_callback = base::BindOnce(
 -      [](CompletionOnceCallback cb, int rv,
 -         std::optional<QuicSocketConfigStep> /*error_step*/) {
@@ -531,7 +543,8 @@
 -          // used due to connection migration via ConnectAndConfigureSocket.
 -          // Instead, rely on the new parameter in `CreateSocket`.
 -          network, std::move(socket), session_creation_initiator,
--          quic_connection_reuse_details, connection_management_config));
+-          quic_connection_reuse_details, connection_management_config,
+-          ip_address_change_count_));
 +  auto operation =
 +      std::make_unique<PendingSessionCreation>(this, key, std::move(socket));
 +  auto* creation = operation.get();
@@ -549,7 +562,8 @@
 +      // due to connection migration via ConnectAndConfigureSocket. Instead,
 +      // rely on the new parameter in `CreateSocket`.
 +      network, base::Unretained(creation), session_creation_initiator,
-+      quic_connection_reuse_details, connection_management_config);
++      quic_connection_reuse_details, connection_management_config,
++      ip_address_change_count_);
  
    // If migrate_sessions_on_network_change_v2 is on, passing in
    // handles::kInvalidNetworkHandle will bind the socket to the default network.
@@ -559,7 +573,7 @@
 -                            // network that should be used due to connection
 -                            // migration via ConnectAndConfigureSocket. Instead,
 -                            // rely on the new parameter in `CreateSocket`.
--                            network, key.session_key().socket_tag());
+-                            network, socket_tag, is_startup_check_socket);
 +  ConnectAndConfigureSocket(
 +      base::BindOnce(
 +          [](base::WeakPtr<PendingSessionCreation> live, int rv,
@@ -575,13 +589,14 @@
 +      // migration via ConnectAndConfigureSocket. Instead,
 +      // rely on the new parameter in `CreateSocket`.
 +      network, creation->key_.session_key().socket_tag(),
++      is_startup_check_socket,
 +      base::BindRepeating(
 +          [](base::WeakPtr<PendingSessionCreation> live) { return !!live; },
 +          live));
    return ERR_IO_PENDING;
  }
  
-@@ -2327,8 +2511,13 @@ int QuicSessionPool::CreateSessionOnProxyStream(
+@@ -2468,8 +2654,13 @@ int QuicSessionPool::CreateSessionOnProxyStream(
        url, key.session_key().proxy_chain(), user_agent, net_log,
        proxy_delegate_);
    QuicProxyDatagramClientSocket* socket_ptr = socket.get();
@@ -596,7 +611,7 @@
  
    // No host resolution took place, so pass an empty metadata,
    // pretend resolution started and ended right now, and pass an
-@@ -2354,20 +2543,22 @@ int QuicSessionPool::CreateSessionOnProxyStream(
+@@ -2495,21 +2686,22 @@ int QuicSessionPool::CreateSessionOnProxyStream(
            ? guaranteed_largest_message_payload - overhead
            : 0;
  
@@ -612,7 +627,7 @@
 +      // rely on the new parameter in `CreateSocket`.
 +      network, base::Unretained(creation), session_creation_initiator,
 +      quic_connection_reuse_details,
-+      /*connection_management_config=*/std::nullopt);
++      /*connection_management_config=*/std::nullopt, ip_address_change_count_);
    auto [on_connected_via_stream_async, on_connected_via_stream_sync] =
 -      base::SplitOnceCallback(base::BindOnce(
 -          &QuicSessionPool::FinishCreateSession, weak_factory_.GetWeakPtr(),
@@ -626,13 +641,14 @@
 -          // rely on the new parameter in `CreateSocket`.
 -          network, std::move(socket), session_creation_initiator,
 -          quic_connection_reuse_details,
--          /*connection_management_config=*/std::nullopt));
+-          /*connection_management_config=*/std::nullopt,
+-          ip_address_change_count_));
 +      base::SplitOnceCallback(
 +          base::BindOnce(&PendingSessionCreation::Complete, live));
  
    int rv = socket_ptr->ConnectViaStream(
        std::move(local_address), std::move(proxy_peer_address),
-@@ -2396,11 +2587,12 @@ void QuicSessionPool::FinishCreateSession(
+@@ -2538,12 +2730,13 @@ void QuicSessionPool::FinishCreateSession(
      quic::QuicPacketLength session_max_packet_length,
      const NetLogWithSource& net_log,
      handles::NetworkHandle network,
@@ -641,12 +657,13 @@
      MultiplexedSessionCreationInitiator session_creation_initiator,
      QuicConnectionReuseDetails quic_connection_reuse_details,
      std::optional<ConnectionManagementConfig> connection_management_config,
+     uint64_t ip_address_change_count,
      int rv) {
 +  auto socket = std::move(creation->socket_);
    if (rv != OK) {
      CHECK_NE(rv, ERR_IO_PENDING);
      std::move(callback).Run(base::unexpected(rv));
-@@ -2844,7 +3036,7 @@ void QuicSessionPool::ProcessGoingAwaySession(
+@@ -3047,7 +3240,7 @@ void QuicSessionPool::ProcessGoingAwaySession(
      QuicChromiumClientSession* session,
      const quic::QuicServerId& server_id,
      bool session_was_active) {
@@ -657,15 +674,15 @@
  
 --- a/net/quic/quic_session_pool.h
 +++ b/net/quic/quic_session_pool.h
-@@ -237,6 +237,7 @@ class NET_EXPORT_PRIVATE QuicSessionRequest {
-   void OnQuicSessionCreationComplete(int rv);
+@@ -253,6 +253,7 @@ class NET_EXPORT_PRIVATE QuicSessionRequest {
+   void OnAttemptFailure(int rv);
  
    void OnRequestComplete(int rv);
 +  base::OnceClosure PrepareNetworkRetirement();
  
    // Called when the original connection created on the default network for
    // |this| fails and a new connection has been created on the alternate
-@@ -298,6 +299,7 @@ class NET_EXPORT_PRIVATE QuicSessionRequest {
+@@ -314,6 +315,7 @@ class NET_EXPORT_PRIVATE QuicSessionRequest {
    }
  
   private:
@@ -673,10 +690,10 @@
    raw_ptr<QuicSessionPool> pool_;
    QuicSessionKey session_key_;
    NetLogWithSource net_log_;
-@@ -333,6 +335,13 @@ class NET_EXPORT_PRIVATE QuicSessionPool
-       public CertVerifier::Observer,
-       public SSLConfigService::Observer {
-  public:
+@@ -363,6 +365,13 @@ class NET_EXPORT_PRIVATE QuicSessionPool
+   };
+   // LINT.ThenChange(//tools/metrics/histograms/metadata/net/enums.xml:QuicStartupLocalAddressCheck)
+ 
 +  using NetworkRecordMatcher =
 +      base::RepeatingCallback<bool(const NetworkAnonymizationKey&,
 +                                   const quic::QuicServerId&,
@@ -687,17 +704,17 @@
    QuicSessionPool(
        NetLog* net_log,
        HostResolver* host_resolver,
-@@ -470,7 +479,8 @@ class NET_EXPORT_PRIVATE QuicSessionPool
-                                  DatagramClientSocket* socket,
+@@ -501,7 +510,8 @@ class NET_EXPORT_PRIVATE QuicSessionPool
                                   IPEndPoint addr,
                                   handles::NetworkHandle network,
--                                 const SocketTag& socket_tag);
-+                                 const SocketTag& socket_tag,
+                                  const SocketTag& socket_tag,
+-                                 bool is_startup_check_socket = false);
++                                 bool is_startup_check_socket = false,
 +                                 base::RepeatingCallback<bool()> is_live = {});
  
    // Helper method that configures a DatagramClientSocket once
    // DatagramClientSocket::ConnectAsync completes. Posts a task to run
-@@ -606,6 +616,7 @@ class NET_EXPORT_PRIVATE QuicSessionPool
+@@ -647,6 +657,7 @@ class NET_EXPORT_PRIVATE QuicSessionPool
    class DirectJob;
    class EndpointConnector;
    class ProxyJob;
@@ -705,7 +722,7 @@
    class QuicCryptoClientConfigOwner;
    class CryptoClientConfigHandle;
    friend class QuicSessionAttempt;
-@@ -753,7 +764,7 @@ class NET_EXPORT_PRIVATE QuicSessionPool
+@@ -794,7 +805,7 @@ class NET_EXPORT_PRIVATE QuicSessionPool
        quic::QuicPacketLength session_max_packet_length,
        const NetLogWithSource& net_log,
        handles::NetworkHandle network,
@@ -714,7 +731,7 @@
        MultiplexedSessionCreationInitiator session_creation_initiator,
        QuicConnectionReuseDetails quic_connection_reuse_details,
        std::optional<ConnectionManagementConfig> connection_management_config,
-@@ -1060,6 +1071,8 @@ class NET_EXPORT_PRIVATE QuicSessionPool
+@@ -1128,6 +1139,8 @@ class NET_EXPORT_PRIVATE QuicSessionPool
  #endif
  
    SEQUENCE_CHECKER(sequence_checker_);
@@ -723,7 +740,7 @@
    base::WeakPtrFactory<QuicSessionPool> weak_factory_{this};
  };
  
-@@ -1084,6 +1097,11 @@ class QuicSessionPool::QuicCryptoClientConfigOwner
+@@ -1151,6 +1164,11 @@ class QuicSessionPool::QuicCryptoClientConfigOwner
    ~QuicCryptoClientConfigOwner() override;
  
    quic::QuicCryptoClientConfig* config() { return &config_; }
@@ -735,7 +752,7 @@
  
    int num_refs() const { return num_refs_; }
  
-@@ -1109,6 +1127,8 @@ class QuicSessionPool::QuicCryptoClientConfigOwner
+@@ -1176,6 +1194,8 @@ class QuicSessionPool::QuicCryptoClientConfigOwner
  
    const NetworkAnonymizationKey network_anonymization_key_;
    int num_refs_ = 0;
@@ -743,7 +760,7 @@
 +  std::shared_ptr<quic::QuicClientSessionCache> session_cache_;
    quic::QuicCryptoClientConfig config_;
    raw_ptr<base::Clock> clock_;
-   const size_t max_cache_entries_;
+   const raw_ptr<QuicSessionPool> quic_session_pool_;
 --- a/net/third_party/quiche/src/quiche/quic/core/crypto/quic_crypto_client_config.cc
 +++ b/net/third_party/quiche/src/quiche/quic/core/crypto/quic_crypto_client_config.cc
 @@ -423,6 +423,28 @@ void QuicCryptoClientConfig::ClearCachedStates(const ServerIdFilter& filter) {

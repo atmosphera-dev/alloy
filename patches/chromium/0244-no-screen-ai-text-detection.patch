@@ -1,15 +1,15 @@
 diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
 --- a/chrome/browser/chrome_browser_interface_binders.cc
 +++ b/chrome/browser/chrome_browser_interface_binders.cc
-@@ -93,7 +93,6 @@
-     BUILDFLAG(IS_CHROMEOS)
- #include "chrome/browser/screen_ai/screen_ai_service_router.h"
- #include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
+@@ -106,7 +106,6 @@
+ #include "chrome/browser/screen_ai/main_content_extraction_service_handler_factory.h"
+ #include "chrome/browser/screen_ai/ocr_service_handler.h"
+ #include "chrome/browser/screen_ai/ocr_service_handler_factory.h"
 -#include "chrome/browser/text_detection/text_detection_impl.h"
- #include "chrome/browser/web_applications/sub_apps/sub_apps_service_impl.h"
  #include "services/shape_detection/public/mojom/textdetection.mojom.h"
- #endif
-@@ -426,7 +425,8 @@ void BindScreen2xMainContentExtractor(
+ #endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
+ 
+@@ -481,7 +480,8 @@ void BindScreen2xMainContentExtractor(
  void BindTextDetection(
      content::RenderFrameHost* frame_host,
      mojo::PendingReceiver<shape_detection::mojom::TextDetection> receiver) {
@@ -17,5 +17,5 @@ diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser
 +  // Dropping the receiver tells the page that no detector exists. Chromium's
 +  // would register Screen AI for download and record when it was last used.
  }
- #endif
+ #endif  // BUILDFLAG(ENABLE_SCREEN_AI_SERVICE)
  

@@ -1071,7 +1071,7 @@ TEST_F(GuestNativeFilesTest, RoundTwoPartiallyFilteredSelectionDoesNotPinTheLast
   content::FileBackedBlobFactoryFrameImpl::CreateForCurrentDocument(frame, factory.BindNewEndpointAndPassDedicatedReceiver());
   mojo::Remote<blink::mojom::Blob> blob; base::test::TestFuture<const std::string&> registered;
   factory->RegisterBlob(blob.BindNewPipeAndPassReceiver(), "text/plain",
-      blink::mojom::DataElementFile::New(accepted, 0, 6, std::nullopt), /*block_on_registration=*/true,
+      blink::mojom::DataElementFile::New(accepted, 0, 6, std::nullopt),
       registered.GetCallback());
   ASSERT_TRUE(registered.Wait()); listener->files.clear(); content::RunAllTasksUntilIdle();
   std::string bytes; EXPECT_TRUE(base::ReadFileToString(accepted, &bytes)); EXPECT_EQ(bytes, "abcdef");
@@ -1210,7 +1210,7 @@ TEST_F(GuestNativeFilesTest, ReviewUploadBackingEndsAtLastNativeBlobConsumerNotD
   mojo::Remote<blink::mojom::Blob> blob, clone;
   base::test::TestFuture<const std::string&> registered;
   factory->RegisterBlob(blob.BindNewPipeAndPassReceiver(), "text/plain",
-      blink::mojom::DataElementFile::New(path, 0, 6, std::nullopt), /*block_on_registration=*/true,
+      blink::mojom::DataElementFile::New(path, 0, 6, std::nullopt),
       registered.GetCallback());
   ASSERT_TRUE(registered.Wait());
   // Release the source handoff only after the real native Blob acquired it.

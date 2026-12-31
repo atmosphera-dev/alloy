@@ -1,6 +1,6 @@
 --- a/components/download/internal/common/in_progress_download_manager.cc
 +++ b/components/download/internal/common/in_progress_download_manager.cc
-@@ -140,7 +140,7 @@ void CreateDownloadHandlerForNavigation(
+@@ -134,7 +134,7 @@ void CreateDownloadHandlerForNavigation(
      const URLSecurityPolicy& url_security_policy,
      mojo::PendingRemote<device::mojom::WakeLockProvider> wake_lock_provider,
      const scoped_refptr<base::SingleThreadTaskRunner>& main_task_runner,
@@ -9,7 +9,7 @@
    DCHECK(GetIOTaskRunner()->BelongsToCurrentThread());
  
    ResourceDownloader::InterceptNavigationResponse(
-@@ -152,7 +152,7 @@ void CreateDownloadHandlerForNavigation(
+@@ -146,7 +146,7 @@ void CreateDownloadHandlerForNavigation(
        network::SharedURLLoaderFactory::Create(
            std::move(pending_url_loader_factory)),
        url_security_policy, std::move(wake_lock_provider), main_task_runner,
@@ -18,7 +18,7 @@
  }
  
  #if BUILDFLAG(IS_ANDROID)
-@@ -350,7 +350,7 @@ void InProgressDownloadManager::InterceptDownloadFromNavigation(
+@@ -344,7 +344,7 @@ void InProgressDownloadManager::InterceptDownloadFromNavigation(
      network::mojom::URLLoaderClientEndpointsPtr url_loader_client_endpoints,
      std::unique_ptr<network::PendingSharedURLLoaderFactory>
          pending_url_loader_factory,
@@ -27,7 +27,7 @@
    mojo::PendingRemote<device::mojom::WakeLockProvider> wake_lock_provider;
    if (wake_lock_provider_binder_) {
      wake_lock_provider_binder_.Run(
-@@ -368,7 +368,7 @@ void InProgressDownloadManager::InterceptDownloadFromNavigation(
+@@ -362,7 +362,7 @@ void InProgressDownloadManager::InterceptDownloadFromNavigation(
            std::move(url_loader_client_endpoints),
            std::move(pending_url_loader_factory), url_security_policy_,
            std::move(wake_lock_provider),
@@ -125,7 +125,7 @@
                       std::unique_ptr<InputStream> stream,
 --- a/content/browser/download/download_manager_impl.cc
 +++ b/content/browser/download/download_manager_impl.cc
-@@ -877,7 +877,7 @@ void DownloadManagerImpl::StartDownloadItem(
+@@ -879,7 +879,7 @@ void DownloadManagerImpl::StartDownloadItem(
      download::InProgressDownloadManager::StartDownloadItemCallback callback) {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
    if (alloy_guest_is_runtime() && info->result == download::DOWNLOAD_INTERRUPT_REASON_NONE)
@@ -134,7 +134,7 @@
  
    download::DownloadItemImpl* download =
        static_cast<download::DownloadItemImpl*>(GetDownloadByGuid(info->guid));
-@@ -955,6 +955,7 @@ void DownloadManagerImpl::CreateNewDownloadItemToStart(
+@@ -957,6 +957,7 @@ void DownloadManagerImpl::CreateNewDownloadItemToStart(
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
  
    download::DownloadItemImpl* download = CreateActiveItem(id, *info);
@@ -142,7 +142,7 @@
    if (delegate_ && info->save_info) {
      info->needs_obfuscation = delegate_->ShouldObfuscateDownload(download);
      info->save_info->needs_obfuscation = info->needs_obfuscation;
-@@ -1205,6 +1206,10 @@ void DownloadManagerImpl::InterceptNavigation(
+@@ -1207,6 +1208,10 @@ void DownloadManagerImpl::InterceptNavigation(
      FrameTreeNodeId frame_tree_node_id,
      bool from_download_cross_origin_redirect) {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -153,7 +153,7 @@
    if (!delegate_) {
      DropDownload();
      return;
-@@ -1237,7 +1242,7 @@ void DownloadManagerImpl::InterceptNavigation(
+@@ -1239,7 +1244,7 @@ void DownloadManagerImpl::InterceptNavigation(
    base::OnceCallback<void(bool /* download allowed */)>
        on_download_checks_done = base::BindOnce(
            &DownloadManagerImpl::InterceptNavigationOnChecksComplete,
@@ -162,7 +162,7 @@
            std::move(resource_request), std::move(url_chain), cert_status,
            std::move(response_head), std::move(response_body),
            std::move(url_loader_client_endpoints), storage_partition_config);
-@@ -1607,6 +1612,7 @@ void DownloadManagerImpl::DropDownload() {
+@@ -1609,6 +1614,7 @@ void DownloadManagerImpl::DropDownload() {
  
  void DownloadManagerImpl::InterceptNavigationOnChecksComplete(
      FrameTreeNodeId frame_tree_node_id,
@@ -170,7 +170,7 @@
      std::unique_ptr<network::ResourceRequest> resource_request,
      std::vector<GURL> url_chain,
      net::CertStatus cert_status,
-@@ -1663,7 +1669,7 @@ void DownloadManagerImpl::InterceptNavigationOnChecksComplete(
+@@ -1665,7 +1671,7 @@ void DownloadManagerImpl::InterceptNavigationOnChecksComplete(
        std::move(response_head), std::move(response_body),
        std::move(url_loader_client_endpoints),
        CreatePendingSharedURLLoaderFactory(storage_partition, render_frame_host),
@@ -179,7 +179,7 @@
  }
  
  void DownloadManagerImpl::BeginResourceDownloadOnChecksComplete(
-@@ -1908,6 +1914,8 @@ void DownloadManagerImpl::BeginDownloadInternal(
+@@ -1927,6 +1933,8 @@ void DownloadManagerImpl::BeginDownloadInternal(
    auto* rfh = RenderFrameHost::FromID(params->render_process_host_id(),
                                        params->render_frame_host_routing_id());
  
@@ -208,7 +208,7 @@
  
  #include <algorithm>
  #include <memory>
-@@ -86,6 +87,13 @@ void FileSystemAccessObserverHost::DidResolveTransferTokenToObserve(
+@@ -87,6 +88,13 @@ void FileSystemAccessObserverHost::DidResolveTransferTokenToObserve(
      return;
    }
  
@@ -219,6 +219,6 @@
 +        blink::mojom::FileSystemAccessStatus::kNotSupportedError), mojo::NullReceiver());
 +    return;
 +  }
-   if (FileSystemAccessHandleBase::IsThirdPartyContext(
-           resolved_token->url(), binding_context_.storage_key)) {
+   if (FileSystemAccessHandleBase::IsThirdPartyContext(resolved_token->url(),
+                                                       binding_context_)) {
      std::move(callback).Run(

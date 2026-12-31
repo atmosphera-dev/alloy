@@ -1,6 +1,6 @@
 --- a/components/services/storage/public/mojom/blob_storage_context.mojom
 +++ b/components/services/storage/public/mojom/blob_storage_context.mojom
-@@ -86,4 +86,10 @@ interface BlobStorageContext {
+@@ -70,4 +70,10 @@ interface BlobStorageContext {
  
    // Binds another Mojo connection to this context.
    Clone(pending_receiver<BlobStorageContext> receiver);
@@ -44,7 +44,7 @@
        bool* succeeded,
 --- a/content/browser/indexed_db/instance/transaction.cc
 +++ b/content/browser/indexed_db/instance/transaction.cc
-@@ -791,11 +791,20 @@ bool Transaction::CreateExternalObjects(
+@@ -787,11 +787,20 @@ bool Transaction::CreateExternalObjects(
  
          total_blob_size += info->size;
  
@@ -69,7 +69,7 @@
            (*external_objects)[i] = IndexedDBExternalObject(
                std::move(info->blob), info->file->name, info->mime_type,
                info->file->last_modified, info->size);
-@@ -1237,8 +1246,8 @@ void Transaction::OnInactivityTimeout() {
+@@ -1233,8 +1242,8 @@ void Transaction::OnInactivityTimeout() {
  
  void Transaction::SetState(State state) {
    state_ = state;
@@ -79,6 +79,43 @@
 +      connection_->scheduling_priority();
    if (!IsAcceptingRequests()) {
      CloseOpenCursors();
+   }
+--- a/storage/browser/blob/blob_data_builder.cc
++++ b/storage/browser/blob/blob_data_builder.cc
+@@ -378,6 +378,21 @@ void BlobDataBuilder::AppendMojoDataItem(mojom::BlobDataItemPtr item_ptr) {
+   items_.push_back(std::move(shareable_item));
+ }
+ 
++void BlobDataBuilder::AppendReadableDataHandle(
++    scoped_refptr<BlobDataItem::DataHandle> data_handle) {
++  const uint64_t length = data_handle->GetSize();
++  if (length == 0ul) {
++    return;
++  }
++  auto item = BlobDataItem::CreateReadableDataHandle(std::move(data_handle),
++                                                     /*offset=*/0u, length);
++
++  total_size_ += item->length();
++  items_.push_back(base::MakeRefCounted<ShareableBlobDataItem>(
++      std::move(item), ShareableBlobDataItem::POPULATED_WITHOUT_QUOTA,
++      creator_identity_));
++}
++
+ std::unique_ptr<BlobDataSnapshot> BlobDataBuilder::CreateSnapshot() const {
+   std::vector<scoped_refptr<BlobDataItem>> items;
+   items.reserve(items_.size());
+--- a/storage/browser/blob/blob_data_builder.h
++++ b/storage/browser/blob/blob_data_builder.h
+@@ -167,6 +167,10 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataBuilder {
+ 
+   void AppendMojoDataItem(mojom::BlobDataItemPtr item);
+ 
++  // Of Alloy, for blobs of another context and files of a guest.
++  void AppendReadableDataHandle(
++      scoped_refptr<BlobDataItem::DataHandle> data_handle);
++
+   void set_content_type(const std::string& content_type) {
+     content_type_ = content_type;
    }
 --- a/storage/browser/blob/blob_storage_context.cc
 +++ b/storage/browser/blob/blob_storage_context.cc
@@ -101,7 +138,7 @@
  #include "storage/browser/blob/blob_data_builder.h"
  #include "storage/browser/blob/blob_data_item.h"
  #include "storage/browser/blob/blob_data_snapshot.h"
-@@ -45,6 +49,88 @@ namespace storage {
+@@ -45,6 +49,63 @@ namespace storage {
  namespace {
  using ItemCopyEntry = BlobEntry::ItemCopyEntry;
  using QuotaAllocationTask = BlobMemoryController::QuotaAllocationTask;
@@ -142,13 +179,9 @@
 +class RemoteBlobDataHandle final : public BlobDataItem::DataHandle {
 + public:
 +  RemoteBlobDataHandle(mojo::PendingRemote<blink::mojom::Blob> source,
-+                       uint64_t size,
-+                       uint64_t side_data_size)
-+      : source_(std::move(source)),
-+        size_(size),
-+        side_data_size_(side_data_size) {}
++                       uint64_t size)
++      : source_(std::move(source)), size_(size) {}
 +  uint64_t GetSize() const override { return size_; }
-+  uint64_t GetSideDataSize() const override { return side_data_size_; }
 +  void Read(mojo::ScopedDataPipeProducerHandle producer,
 +            uint64_t offset,
 +            uint64_t length,
@@ -160,37 +193,16 @@
 +    source_->ReadRange(offset, length, std::move(producer),
 +                       std::move(completion));
 +  }
-+  void ReadSideData(
-+      base::OnceCallback<void(int, mojo_base::BigBuffer)> callback) override {
-+    source_->ReadSideData(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-+        base::BindOnce(
-+            [](base::OnceCallback<void(int, mojo_base::BigBuffer)> callback,
-+               std::optional<mojo_base::BigBuffer> data) {
-+              const int status =
-+                  data && data->size() <= static_cast<size_t>(
-+                                              std::numeric_limits<int>::max())
-+                      ? static_cast<int>(data->size())
-+                      : net::ERR_FAILED;
-+              std::move(callback).Run(
-+                  status, data ? std::move(*data) : mojo_base::BigBuffer());
-+            },
-+            std::move(callback)),
-+        std::optional<mojo_base::BigBuffer>()));
-+  }
-+  void PrintTo(::std::ostream* os) const override {
-+    *os << "<RemoteBlobDataHandle>";
-+  }
 +
 + private:
 +  ~RemoteBlobDataHandle() override = default;
 +  mojo::Remote<blink::mojom::Blob> source_;
 +  const uint64_t size_;
-+  const uint64_t side_data_size_;
 +};
  }  // namespace
  
  BlobStorageContext::BlobStorageContext()
-@@ -680,6 +766,48 @@ void BlobStorageContext::RegisterFromDataItem(
+@@ -680,6 +741,27 @@ void BlobStorageContext::RegisterFromDataItem(
    BlobImpl::Create(std::move(handle), std::move(blob));
  }
  
@@ -207,33 +219,12 @@
 +    remote->Clone(std::move(blob));
 +    return;
 +  }
-+  auto* input = remote.get();
-+  input->ReadSideData(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-+      base::BindOnce(
-+          [](base::WeakPtr<BlobStorageContext> context,
-+             mojo::Remote<blink::mojom::Blob> source,
-+             mojo::PendingReceiver<blink::mojom::Blob> blob,
-+             std::string content_type, uint64_t size,
-+             std::optional<mojo_base::BigBuffer> side_data) {
-+            if (!context || !context->IsStorageAccessAllowed()) {
-+              return;
-+            }
-+            if (side_data &&
-+                side_data->size() >
-+                    static_cast<size_t>(std::numeric_limits<int>::max())) {
-+              return;
-+            }
-+            auto builder = std::make_unique<BlobDataBuilder>(
-+                base::Uuid::GenerateRandomV4().AsLowercaseString());
-+            builder->set_content_type(content_type);
-+            builder->AppendReadableDataHandle(
-+                base::MakeRefCounted<RemoteBlobDataHandle>(
-+                    source.Unbind(), size, side_data ? side_data->size() : 0));
-+            BlobImpl::Create(context->AddFinishedBlob(std::move(builder)),
-+                             std::move(blob));
-+          },
-+          AsWeakPtr(), std::move(remote), std::move(blob), content_type, size),
-+      std::optional<mojo_base::BigBuffer>()));
++  auto builder = std::make_unique<BlobDataBuilder>(
++      base::Uuid::GenerateRandomV4().AsLowercaseString());
++  builder->set_content_type(content_type);
++  builder->AppendReadableDataHandle(
++      base::MakeRefCounted<RemoteBlobDataHandle>(remote.Unbind(), size));
++  BlobImpl::Create(AddFinishedBlob(std::move(builder)), std::move(blob));
 +}
 +
  void BlobStorageContext::WriteBlobToFile(

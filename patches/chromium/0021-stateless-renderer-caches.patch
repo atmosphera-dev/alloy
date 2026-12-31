@@ -1,6 +1,6 @@
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -2048,12 +2048,17 @@
+@@ -2065,12 +2065,17 @@ bool RenderProcessHostImpl::Init() {
    uint64_t trace_id = base::Token::CreateRandom().high();
    TRACE_EVENT("navigation", "RenderProcessHostImpl::Init",
                perfetto::Flow::Global(trace_id));
@@ -21,7 +21,7 @@
      CHECK(g_renderer_main_thread_factory, base::NotFatalUntil::M152);
 --- a/content/common/renderer.mojom
 +++ b/content/common/renderer.mojom
-@@ -171,5 +171,5 @@
+@@ -165,5 +165,5 @@ interface Renderer {
                       array<string> cors_exempt_header_list,
                       blink.mojom.OriginTrialsSettings? origin_trials_settings,
                       blink.mojom.PerformanceTier cpu_performance_tier,
@@ -30,7 +30,7 @@
  };
 --- a/content/renderer/render_thread_impl.cc
 +++ b/content/renderer/render_thread_impl.cc
-@@ -858,7 +858,11 @@
+@@ -882,7 +882,11 @@ void RenderThreadImpl::InitializeRenderer(
      const std::vector<std::string>& cors_exempt_header_list,
      blink::mojom::OriginTrialsSettingsPtr origin_trials_settings,
      blink::mojom::PerformanceTier cpu_performance_tier,
@@ -45,7 +45,7 @@
    DCHECK(user_agent_.IsNull());
 --- a/content/renderer/render_thread_impl.h
 +++ b/content/renderer/render_thread_impl.h
-@@ -406,7 +406,7 @@
+@@ -415,7 +415,7 @@ class CONTENT_EXPORT RenderThreadImpl
        const std::vector<std::string>& cors_exempt_header_list,
        blink::mojom::OriginTrialsSettingsPtr origin_trial_settings,
        blink::mojom::PerformanceTier cpu_performance_tier,
@@ -64,7 +64,7 @@
  #include <optional>
  #include <string>
  #include <string_view>
-@@ -277,6 +278,12 @@
+@@ -283,6 +284,12 @@ class CONTENT_EXPORT RendererBlinkPlatformImpl : public BlinkPlatformImpl {
    // Tells this platform that the renderer is locked to a site (i.e., a scheme
    // plus eTLD+1, such as https://google.com), or to a more specific origin.
    void SetIsLockedToSite();
@@ -75,9 +75,9 @@
 +    return alloy_stateless_.load(std::memory_order_acquire);
 +  }
  
-   void set_webui_resource_to_code_cache_id_map(
-       const base::flat_map<GURL, int>& resource_map) {
-@@ -299,6 +306,7 @@
+  private:
+   bool CheckPreparsedJsCachingEnabled() const;
+@@ -300,6 +307,7 @@ class CONTENT_EXPORT RendererBlinkPlatformImpl : public BlinkPlatformImpl {
  
    // If true, the renderer process is locked to a site.
    bool is_locked_to_site_;
@@ -87,7 +87,7 @@
    raw_ptr<blink::scheduler::WebThreadScheduler> main_thread_scheduler_;
 --- a/third_party/blink/public/platform/platform.h
 +++ b/third_party/blink/public/platform/platform.h
-@@ -154,6 +154,9 @@
+@@ -154,6 +154,9 @@ class ServiceWorkerContainerHostInterfaceBase;
  
  class BLINK_PLATFORM_EXPORT Platform {
   public:
@@ -99,7 +99,7 @@
    // the embedder. InitializeBlink must be called before WebThreadScheduler is
 --- a/third_party/blink/public/platform/web_cache.h
 +++ b/third_party/blink/public/platform/web_cache.h
-@@ -43,6 +43,8 @@
+@@ -43,6 +43,8 @@ class BLINK_PLATFORM_EXPORT WebCache {
    // cleared if they are actively referenced). Note that this method
    // only removes resources from live list, w/o releasing cache memory.
    static void Clear();
@@ -118,7 +118,7 @@
  
  #include <algorithm>
  #include <memory>
-@@ -150,6 +151,9 @@
+@@ -150,6 +151,9 @@ v8::Isolate* V8PerIsolateData::Initialize(
    DCHECK(data);
  
    v8::Isolate* isolate = data->GetIsolate();
@@ -142,23 +142,23 @@
  
  #include "third_party/blink/renderer/platform/loader/fetch/memory_cache.h"
  
-@@ -41,6 +46,13 @@
-   to.count = from.count;
-   to.size = from.size;
+@@ -43,6 +48,13 @@ static void ToResourceTypeStat(const MemoryCache::TypeStatistic& from,
    to.decoded_size = from.decoded_size;
-+}
-+
+ }
+ 
 +void WebCache::DisableForAlloyStateless() {
 +  Thread::MainThread()->Scheduler()->ToMainThreadScheduler()
 +      ->ForEachMainThreadIsolate([](v8::Isolate* isolate) {
 +        v8::AlloyDisableCompilationCaches(isolate);
 +      });
- }
- 
++}
++
  void WebCache::Clear() {
+   MemoryCache* cache = MemoryCache::Get();
+   if (cache)
 --- a/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
 +++ b/third_party/blink/renderer/platform/loader/fetch/memory_cache.cc
-@@ -243,6 +243,7 @@
+@@ -245,6 +245,7 @@ MemoryCache::ResourceMap* MemoryCache::EnsureResourceMap(
  }
  
  void MemoryCache::Add(Resource* resource) {
@@ -166,7 +166,7 @@
    DCHECK(resource);
    ResourceMap* resources = EnsureResourceMap(resource->CacheIdentifier());
    AddInternal(resources, MakeGarbageCollected<MemoryCacheEntry>(resource));
-@@ -350,6 +351,7 @@
+@@ -352,6 +353,7 @@ Resource* MemoryCache::ResourceForURLForTesting(const KURL& resource_url) {
  
  Resource* MemoryCache::ResourceForURL(const KURL& resource_url,
                                        const String& cache_identifier) {
@@ -176,7 +176,7 @@
      return nullptr;
 --- a/v8/BUILD.gn
 +++ b/v8/BUILD.gn
-@@ -3850,6 +3850,7 @@
+@@ -4105,6 +4105,7 @@ v8_header_set("v8_headers") {
      "include/v8-initialization.h",
      "include/v8-internal.h",
      "include/v8-isolate.h",
@@ -194,7 +194,7 @@
  
  #include <algorithm>  // For min
  #include <cmath>      // For isnan.
-@@ -12736,6 +12737,11 @@
+@@ -12707,6 +12708,11 @@ std::string SourceLocation::ToString() const {
        .str();
  }
  
@@ -208,7 +208,7 @@
  #ifdef ENABLE_SLOW_DCHECKS
 --- a/v8/src/codegen/compilation-cache.cc
 +++ b/v8/src/codegen/compilation-cache.cc
-@@ -249,6 +249,7 @@
+@@ -252,6 +252,7 @@ void CompilationCache::UpdateEval(DirectHandle<String> source,
                                    DirectHandle<SharedFunctionInfo> outer_info,
                                    DirectHandle<JSFunction> js_function,
                                    LanguageMode language_mode, int position) {
@@ -216,7 +216,7 @@
    if (IsNativeContext(js_function->context())) {
      eval_global_.UpdateEval(source, outer_info, js_function, language_mode,
                              position);
-@@ -291,6 +292,7 @@
+@@ -294,6 +295,7 @@ InfoCellPair CompilationCache::LookupEval(
  
  MaybeDirectHandle<RegExpData> CompilationCache::LookupRegExp(
      DirectHandle<String> original_source, JSRegExp::Flags flags) {
@@ -224,7 +224,7 @@
    return reg_exp_.Lookup(original_source, flags);
  }
  
-@@ -325,6 +327,7 @@
+@@ -328,6 +330,7 @@ void CompilationCache::PutEval(DirectHandle<String> source,
  void CompilationCache::PutRegExp(DirectHandle<String> original_source,
                                   JSRegExp::Flags flags,
                                   DirectHandle<RegExpData> data) {
@@ -234,7 +234,7 @@
  
 --- a/v8/src/codegen/compilation-cache.h
 +++ b/v8/src/codegen/compilation-cache.h
-@@ -211,6 +211,10 @@
+@@ -211,6 +211,10 @@ class V8_EXPORT_PRIVATE CompilationCache {
    // to just fix the pressing performance problem for RegExp individually first.
    void EnableScriptAndEval();
    void DisableScriptAndEval();
@@ -245,7 +245,7 @@
  
   private:
    explicit CompilationCache(Isolate* isolate);
-@@ -219,7 +223,8 @@
+@@ -219,7 +223,8 @@ class V8_EXPORT_PRIVATE CompilationCache {
    base::HashMap* EagerOptimizingSet();
  
    bool IsEnabledScriptAndEval() const {
@@ -255,7 +255,7 @@
    }
    bool IsEnabledScript(LanguageMode language_mode) {
      // Tests can change v8_flags.use_strict at runtime. The compilation cache
-@@ -238,6 +243,7 @@
+@@ -238,6 +243,7 @@ class V8_EXPORT_PRIVATE CompilationCache {
  
    // Current enable state of the compilation cache for scripts and eval.
    bool enabled_script_and_eval_;

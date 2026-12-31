@@ -1,8 +1,8 @@
 diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
-index 33a3b38..520030c 100644
+index ca52815..5271956 100644
 --- a/chrome/app/chrome_main_delegate.cc
 +++ b/chrome/app/chrome_main_delegate.cc
-@@ -40,6 +40,7 @@
+@@ -41,6 +41,7 @@
  #include "base/time/time.h"
  #include "base/timer/timer.h"
  #include "build/build_config.h"
@@ -10,15 +10,15 @@ index 33a3b38..520030c 100644
  #include "chrome/common/buildflags.h"
  #include "chrome/common/channel_info.h"
  #include "chrome/common/chrome_constants.h"
-@@ -651,6 +652,7 @@ struct MainFunction {
- };
+@@ -658,6 +659,7 @@ void RemoveDisableWebSecuritySwitch() {
+       switches::kDisableWebSecurity);
+ }
  
- #if !defined(BUILDING_CHROME_RENDERER)
 +#if !BUILDFLAG(ENABLE_CEF)
  // Initializes the user data dir. Must be called before InitializeLocalState().
  void InitializeUserDataDir(base::CommandLine* command_line) {
  #if BUILDFLAG(IS_WIN)
-@@ -796,6 +798,7 @@ void RecordMainStartupMetrics(const StartupTimestamps& timestamps) {
+@@ -831,6 +833,7 @@ void RecordMainStartupMetrics(const StartupTimestamps& timestamps) {
  
    startup_metric_utils::GetCommon().RecordChromeMainEntryTime(now);
  }
@@ -26,7 +26,7 @@ index 33a3b38..520030c 100644
  
  #if BUILDFLAG(IS_WIN) && !defined(BUILDING_CHROME_RENDERER)
  constexpr wchar_t kOnResourceExhaustedMessage[] =
-@@ -874,6 +877,10 @@ ChromeMainDelegate::~ChromeMainDelegate() {
+@@ -917,6 +920,10 @@ ChromeMainDelegate::~ChromeMainDelegate() {
  ChromeMainDelegate::~ChromeMainDelegate() = default;
  #endif  // !BUILDFLAG(IS_ANDROID)
  
@@ -37,7 +37,7 @@ index 33a3b38..520030c 100644
  std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
      InvokedIn invoked_in) {
    DUMP_WILL_BE_CHECK(base::ThreadPoolInstance::Get());
-@@ -900,7 +907,7 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
+@@ -943,7 +950,7 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
      // future session's metrics.
      DeferBrowserMetrics(user_data_dir);
  
@@ -46,7 +46,7 @@ index 33a3b38..520030c 100644
      // In the case the process is not the singleton process, the uninstall tasks
      // need to be executed here. A window will be displayed asking to close all
      // running instances.
-@@ -984,8 +991,9 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
+@@ -1033,8 +1040,9 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
    CommonEarlyInitialization();
  
    // Initializes the resource bundle and determines the locale.
@@ -58,7 +58,7 @@ index 33a3b38..520030c 100644
    chrome_feature_list_creator->SetApplicationLocale(actual_locale);
  
  #if BUILDFLAG(CHROME_FOR_TESTING)
-@@ -1008,6 +1016,8 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
+@@ -1057,6 +1065,8 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
        new net::NetworkChangeNotifierFactoryAndroid());
  #endif
  
@@ -67,7 +67,7 @@ index 33a3b38..520030c 100644
    bool record = true;
  #if BUILDFLAG(IS_ANDROID)
    record =
-@@ -1016,6 +1026,7 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
+@@ -1065,6 +1075,7 @@ std::optional<int> ChromeMainDelegate::PostEarlyInitialization(
    if (record) {
      chrome_content_browser_client_->startup_data()->RecordCoreSystemProfile();
    }
@@ -75,7 +75,7 @@ index 33a3b38..520030c 100644
  
  #if BUILDFLAG(IS_ANDROID)
    UmaSessionStats::OnStartup();
-@@ -1086,8 +1097,8 @@ void ChromeMainDelegate::CreateThreadPool(std::string_view name) {
+@@ -1132,8 +1143,8 @@ void ChromeMainDelegate::CreateThreadPool(std::string_view name) {
        std::make_unique<ChromeThreadProfilerClient>());
  
  // `ChromeMainDelegateAndroid::PreSandboxStartup` creates the profiler a little
@@ -86,7 +86,7 @@ index 33a3b38..520030c 100644
    // Start the sampling profiler as early as possible - namely, once the thread
    // pool has been created.
    sampling_profiler_ = std::make_unique<MainThreadStackSamplingProfiler>();
-@@ -1192,7 +1203,9 @@ void ChromeMainDelegate::SetupTracing() {
+@@ -1238,7 +1249,9 @@ void ChromeMainDelegate::SetupTracing() {
  }
  
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
@@ -96,24 +96,25 @@ index 33a3b38..520030c 100644
  
  #if BUILDFLAG(IS_CHROMEOS)
    ash::BootTimesRecorder::Get()->SaveChromeMainStats();
-@@ -1579,23 +1592,29 @@ void ChromeMainDelegate::PreSandboxStartup() {
-   }
- #endif
+@@ -1619,11 +1632,12 @@ void ChromeMainDelegate::PreSandboxStartup() {
+   std::string process_type =
+       command_line.GetSwitchValueASCII(switches::kProcessType);
  
-+#if !BUILDFLAG(ENABLE_CEF)
- #if BUILDFLAG(IS_POSIX)
+-#if BUILDFLAG(IS_POSIX)
++#if BUILDFLAG(IS_POSIX) && !BUILDFLAG(ENABLE_CEF)
    ChromeCrashReporterClient::Create();
  #endif
-+#endif  // !BUILDFLAG(ENABLE_CEF)
  
  #if !defined(BUILDING_CHROME_RENDERER)
 +#if !BUILDFLAG(ENABLE_CEF)
    // Initialize the user data dir for any process type that needs it.
    if (chrome::ProcessNeedsProfileDir(process_type)) {
      InitializeUserDataDir(base::CommandLine::ForCurrentProcess());
+@@ -1641,13 +1655,16 @@ void ChromeMainDelegate::PreSandboxStartup() {
+     }
    }
-+#endif  // !BUILDFLAG(ENABLE_CEF)
  
++#endif  // !BUILDFLAG(ENABLE_CEF)
    // Register component_updater PathProvider after DIR_USER_DATA overridden by
    // command line flags. Maybe move the chrome PathProvider down here also?
    component_updater::RegisterPathProvider(chrome::DIR_COMPONENTS,
@@ -126,7 +127,7 @@ index 33a3b38..520030c 100644
  #endif  // !defined(BUILDING_CHROME_RENDERER)
  
  #if BUILDFLAG(IS_MAC)
-@@ -1603,9 +1622,11 @@ void ChromeMainDelegate::PreSandboxStartup() {
+@@ -1655,9 +1672,11 @@ void ChromeMainDelegate::PreSandboxStartup() {
    // resolves chrome::DIR_USER_DATA via GetCrashMetricsLocation() and
    // GetCollectStatsConsent(), and SetUpInstallerPreferences() may also update
    // upload consent in chrome::DIR_USER_DATA.
@@ -138,7 +139,7 @@ index 33a3b38..520030c 100644
  
  #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_WIN)
    // Android does InitLogging when library is loaded. Skip here.
-@@ -1702,7 +1723,8 @@ void ChromeMainDelegate::PreSandboxStartup() {
+@@ -1747,7 +1766,8 @@ void ChromeMainDelegate::PreSandboxStartup() {
  #else
      const std::string loaded_locale =
          ui::ResourceBundle::InitSharedInstanceWithLocale(
@@ -148,7 +149,7 @@ index 33a3b38..520030c 100644
  
      base::FilePath resources_pack_path;
      base::PathService::Get(chrome::FILE_RESOURCES_PACK, &resources_pack_path);
-@@ -1724,6 +1746,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+@@ -1769,6 +1789,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
      CHECK(!loaded_locale.empty()) << "Locale could not be found for " << locale;
    }
  
@@ -156,7 +157,7 @@ index 33a3b38..520030c 100644
  #if BUILDFLAG(IS_POSIX) && !BUILDFLAG(IS_MAC)
    // Zygote needs to call InitCrashReporter() in RunZygote().
    if (process_type != switches::kZygoteProcess &&
-@@ -1760,6 +1783,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
+@@ -1805,6 +1826,7 @@ void ChromeMainDelegate::PreSandboxStartup() {
    // After all the platform Breakpads have been initialized, store the command
    // line for crash reporting.
    crash_keys::SetCrashKeysFromCommandLine(command_line);
@@ -164,7 +165,7 @@ index 33a3b38..520030c 100644
  
  #if BUILDFLAG(ENABLE_PDF) && !defined(BUILDING_CHROME_RENDERER)
    MaybePatchGdiGetFontData();
-@@ -1892,6 +1916,7 @@ void ChromeMainDelegate::ZygoteForked() {
+@@ -1937,6 +1959,7 @@ void ChromeMainDelegate::ZygoteForked() {
    }
  #endif  // !defined(BUILDING_CHROME_RENDERER)
  
@@ -172,7 +173,7 @@ index 33a3b38..520030c 100644
    // Needs to be called after we have chrome::DIR_USER_DATA.  BrowserMain sets
    // this up for the browser process in a different manner.
    const base::CommandLine* command_line =
-@@ -1904,6 +1929,7 @@ void ChromeMainDelegate::ZygoteForked() {
+@@ -1949,6 +1972,7 @@ void ChromeMainDelegate::ZygoteForked() {
  
    // Reset the command line for the newly spawned process.
    crash_keys::SetCrashKeysFromCommandLine(*command_line);
@@ -180,15 +181,15 @@ index 33a3b38..520030c 100644
  }
  
  #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
-@@ -2030,6 +2056,7 @@ void ChromeMainDelegate::InitializeMemorySystem() {
+@@ -2075,6 +2099,7 @@ void ChromeMainDelegate::InitializeMemorySystem() {
                               : memory_system::DispatcherParameters::
                                     AllocationTraceRecorderInclusion::kIgnore;
  
 +  memory_system_ = std::make_unique<memory_system::MemorySystem>();
-   memory_system::Initializer()
-       .SetGwpAsanParameters(gwp_asan_boost_sampling, process_type)
-       .SetProfilingClientParameters(chrome::GetChannel(),
-@@ -2037,7 +2064,7 @@ void ChromeMainDelegate::InitializeMemorySystem() {
+   memory_system::Initializer initializer;
+   if (EXPENSIVE_TEST_LOGIC_IS_ON() ||
+       !command_line->HasSwitch(switches::kTestType)) {
+@@ -2086,7 +2111,7 @@ void ChromeMainDelegate::InitializeMemorySystem() {
        .SetDispatcherParameters(memory_system::DispatcherParameters::
                                     PoissonAllocationSamplerInclusion::kEnforce,
                                 allocation_recorder_inclusion, process_type)
@@ -196,12 +197,12 @@ index 33a3b38..520030c 100644
 +      .Initialize(*memory_system_);
  }
  
- bool ChromeMainDelegate::IsInitFeatureListEarly() {
+ bool ChromeMainDelegate::DidPerformEarlyInitialization() {
 diff --git a/chrome/app/chrome_main_delegate.h b/chrome/app/chrome_main_delegate.h
-index ecca995..0e28edf 100644
+index 0cae31e..c5c20f4 100644
 --- a/chrome/app/chrome_main_delegate.h
 +++ b/chrome/app/chrome_main_delegate.h
-@@ -17,6 +17,7 @@
+@@ -18,6 +18,7 @@
  #include "chrome/common/chrome_content_client.h"
  #include "components/memory_system/memory_system.h"
  #include "content/public/app/content_main_delegate.h"
@@ -209,7 +210,7 @@ index ecca995..0e28edf 100644
  
  namespace base {
  class CommandLine;
-@@ -54,6 +55,8 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
+@@ -57,6 +58,8 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
  
    ~ChromeMainDelegate() override;
  
@@ -218,9 +219,9 @@ index ecca995..0e28edf 100644
   protected:
  #if !BUILDFLAG(IS_ANDROID)
    // Does not record startup metrics; for use in tests where
-@@ -108,6 +111,10 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
+@@ -111,6 +114,10 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
  
-   bool IsInitFeatureListEarly() override;
+   bool DidPerformEarlyInitialization() override;
  
 +  virtual ui::ResourceBundle::Delegate* GetResourceBundleDelegate() {
 +    return nullptr;
@@ -229,7 +230,7 @@ index ecca995..0e28edf 100644
  #if !defined(BUILDING_CHROME_RENDERER)
    std::unique_ptr<ChromeContentBrowserClient> chrome_content_browser_client_;
    std::unique_ptr<ChromeContentUtilityClient> chrome_content_utility_client_;
-@@ -116,7 +123,7 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
+@@ -124,7 +131,7 @@ class ChromeMainDelegate : public content::ContentMainDelegate {
  
    BraveContentClient chrome_content_client_;
  
@@ -239,7 +240,7 @@ index ecca995..0e28edf 100644
  #if !BUILDFLAG(IS_ANDROID)
    // The sampling profiler exists until the `ChromeContentBrowserClient` is
 diff --git a/chrome/app_shim/BUILD.gn b/chrome/app_shim/BUILD.gn
-index 56439cc..4ba2790 100644
+index f01ba7f..e6e24de 100644
 --- a/chrome/app_shim/BUILD.gn
 +++ b/chrome/app_shim/BUILD.gn
 @@ -28,6 +28,7 @@ source_set("app_shim") {
@@ -248,8 +249,8 @@ index 56439cc..4ba2790 100644
      "//build:chromeos_buildflags",
 +    "//cef/libcef/features:buildflags",
      "//chrome:strings",
+     "//chrome/app:chrome_crash_user_streams",
      "//chrome/app:command_ids",
-     "//chrome/browser/renderer_host:history_swiper",
 diff --git a/chrome/app_shim/app_shim_main_delegate.mm b/chrome/app_shim/app_shim_main_delegate.mm
 index 35bfc1d..7482421 100644
 --- a/chrome/app_shim/app_shim_main_delegate.mm
@@ -273,7 +274,7 @@ index 35bfc1d..7482421 100644
  
    // Initialize features and field trials, either from command line or from
 diff --git a/chrome/browser/browser_about_handler.cc b/chrome/browser/browser_about_handler.cc
-index 08949a6..e417f50 100644
+index 55f00f3..9c4d5a9 100644
 --- a/chrome/browser/browser_about_handler.cc
 +++ b/chrome/browser/browser_about_handler.cc
 @@ -25,6 +25,10 @@
@@ -298,7 +299,7 @@ index 08949a6..e417f50 100644
  }
  
  }  // namespace
-@@ -102,5 +106,8 @@ bool HandleNonNavigationAboutURL(const GURL& url,
+@@ -104,5 +108,8 @@ bool HandleNonNavigationAboutURL(const GURL& url,
          FROM_HERE, base::BindOnce(&chrome::AttemptExit));
      return true;
    }
@@ -308,10 +309,10 @@ index 08949a6..e417f50 100644
    NOTREACHED();
  }
 diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
-index 5956658..734b20d 100644
+index 0bcbb16..7348b19 100644
 --- a/chrome/browser/chrome_browser_main.cc
 +++ b/chrome/browser/chrome_browser_main.cc
-@@ -29,6 +29,7 @@
+@@ -30,6 +30,7 @@
  #include "base/values.h"
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
@@ -319,7 +320,7 @@ index 5956658..734b20d 100644
  #include "chrome/browser/active_use_util.h"
  #include "chrome/browser/after_startup_task_utils.h"
  #include "chrome/browser/browser_features.h"
-@@ -546,7 +547,7 @@ void ProcessSingletonNotificationCallbackImpl(
+@@ -551,7 +552,7 @@ void ProcessSingletonNotificationCallbackImpl(
      return;
    }
  
@@ -328,16 +329,16 @@ index 5956658..734b20d 100644
    // The uninstall command-line switch is handled by the origin process; see
    // ChromeMainDelegate::PostEarlyInitialization(...). The other process won't
    // be able to become the singleton process and will display a window asking
-@@ -1179,7 +1180,7 @@ int ChromeBrowserMainParts::OnLocalStateLoaded(
-       browser_process_->local_state());
-   platform_management_service->RefreshCache(base::NullCallback());
+@@ -1220,7 +1221,7 @@ int ChromeBrowserMainParts::OnLocalStateLoaded(
+   browser_process_->browser_policy_connector()->RefreshManagementServiceCache(
+       platform_management_service);
  
 -#if BUILDFLAG(IS_WIN)
 +#if BUILDFLAG(IS_WIN) && !BUILDFLAG(ENABLE_CEF)
    if (first_run::IsChromeFirstRun()) {
      bool stats_default;
      if (GoogleUpdateSettings::GetCollectStatsConsentDefault(&stats_default)) {
-@@ -1223,6 +1224,7 @@ int ChromeBrowserMainParts::ApplyFirstRunPrefs() {
+@@ -1264,6 +1265,7 @@ int ChromeBrowserMainParts::ApplyFirstRunPrefs() {
  #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
    master_prefs_ = std::make_unique<first_run::MasterPrefs>();
  
@@ -345,7 +346,7 @@ index 5956658..734b20d 100644
    std::unique_ptr<installer::InitialPreferences> installer_initial_prefs =
        startup_data_->chrome_feature_list_creator()->TakeInitialPrefs();
    if (!installer_initial_prefs) {
-@@ -1258,6 +1260,7 @@ int ChromeBrowserMainParts::ApplyFirstRunPrefs() {
+@@ -1299,6 +1301,7 @@ int ChromeBrowserMainParts::ApplyFirstRunPrefs() {
                              master_prefs_->confirm_to_quit);
    }
  #endif
@@ -353,7 +354,7 @@ index 5956658..734b20d 100644
  #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
    return content::RESULT_CODE_NORMAL_EXIT;
  }
-@@ -1335,6 +1338,7 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
+@@ -1376,6 +1379,7 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
  
    browser_process_->browser_policy_connector()->OnResourceBundleCreated();
  
@@ -361,7 +362,7 @@ index 5956658..734b20d 100644
  // Android does first run in Java instead of native.
  // Chrome OS has its own out-of-box-experience code.
  #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
-@@ -1345,6 +1349,7 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
+@@ -1386,6 +1390,7 @@ int ChromeBrowserMainParts::PreCreateThreadsImpl() {
      }
    }
  #endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS)
@@ -369,7 +370,7 @@ index 5956658..734b20d 100644
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE) &&                                   \
      (BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
-@@ -1783,7 +1788,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1828,7 +1833,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
  #endif
  
    // Should be done before starting metrics recording.
@@ -378,7 +379,7 @@ index 5956658..734b20d 100644
    // On Linux, the EULA dialog requires Views, so it is shown here rather than
    // when applying the first-run prefs.
    if (first_run::IsChromeFirstRun() && master_prefs_->eula_required &&
-@@ -1800,6 +1805,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1845,6 +1850,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    browser_process_->PreMainMessageLoopRun();
  
  #if BUILDFLAG(IS_WIN)
@@ -386,7 +387,7 @@ index 5956658..734b20d 100644
    // If the command line specifies 'uninstall' then we need to work here
    // unless we detect another chrome browser running.
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kUninstall)) {
-@@ -1811,6 +1817,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1856,6 +1862,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
      return ChromeBrowserMainPartsWin::HandleIconsCommands(
          *base::CommandLine::ForCurrentProcess());
    }
@@ -394,7 +395,7 @@ index 5956658..734b20d 100644
  
    ui::SelectFileDialog::SetFactory(
        std::make_unique<ChromeSelectFileDialogFactory>());
-@@ -1833,6 +1840,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1878,6 +1885,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    }
  #endif
  
@@ -402,7 +403,7 @@ index 5956658..734b20d 100644
    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
            switches::kMakeDefaultBrowser)) {
      bool is_managed = g_browser_process->local_state()->IsManagedPreference(
-@@ -1846,6 +1854,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1891,6 +1899,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
                 ? static_cast<int>(content::RESULT_CODE_NORMAL_EXIT)
                 : static_cast<int>(CHROME_RESULT_CODE_SHELL_INTEGRATION_FAILED);
    }
@@ -410,7 +411,7 @@ index 5956658..734b20d 100644
  
  #if defined(USE_AURA)
    // Make sure aura::Env has been initialized.
-@@ -1892,7 +1901,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -1937,7 +1946,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    }
  #endif
  
@@ -419,7 +420,7 @@ index 5956658..734b20d 100644
    // Check if there is any machine level Chrome installed on the current
    // machine. If yes and the current Chrome process is user level, we do not
    // allow the user level Chrome to run. So we notify the user and uninstall
-@@ -1969,7 +1978,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -2024,7 +2033,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    // Call `PostProfileInit()`and set it up for profiles created later.
    profile_init_manager_ = std::make_unique<ProfileInitManager>(this, profile);
  
@@ -428,7 +429,7 @@ index 5956658..734b20d 100644
    // Execute first run specific code after the PrefService has been initialized
    // and preferences have been registered since some of the import code depends
    // on preferences.
-@@ -2010,7 +2019,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -2065,7 +2074,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    }
  #endif
  
@@ -437,7 +438,7 @@ index 5956658..734b20d 100644
    // Registers Chrome with the Windows Restart Manager, which will restore the
    // Chrome session when the computer is restarted after a system update.
    // This could be run as late as WM_QUERYENDSESSION for system update reboots,
-@@ -2124,6 +2133,10 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -2173,6 +2182,10 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
    }
  #endif
  
@@ -448,7 +449,7 @@ index 5956658..734b20d 100644
    // This step is costly.
    if (browser_creator_->Start(*base::CommandLine::ForCurrentProcess(),
                                base::FilePath(), profile_info,
-@@ -2156,6 +2169,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
+@@ -2205,6 +2218,7 @@ int ChromeBrowserMainParts::PreMainMessageLoopRunImpl() {
      browser_process_->SetQuitClosure(
          GetMainRunLoopInstance()->QuitWhenIdleClosure());
    }
@@ -457,7 +458,7 @@ index 5956658..734b20d 100644
  #endif  // BUILDFLAG(IS_ANDROID)
  
 diff --git a/chrome/browser/chrome_browser_main_mac.mm b/chrome/browser/chrome_browser_main_mac.mm
-index 0f634bf..a2eb198 100644
+index 0af10db..af0ca86 100644
 --- a/chrome/browser/chrome_browser_main_mac.mm
 +++ b/chrome/browser/chrome_browser_main_mac.mm
 @@ -21,6 +21,7 @@
@@ -468,15 +469,15 @@ index 0f634bf..a2eb198 100644
  #import "chrome/browser/app_controller_mac.h"
  #include "chrome/browser/apps/app_shim/app_shim_listener.h"
  #include "chrome/browser/browser_process.h"
-@@ -155,6 +156,7 @@ int ChromeBrowserMainPartsMac::PreCreateThreads() {
-     return ret;
-   }
+@@ -160,6 +161,7 @@ int ChromeBrowserMainPartsMac::PreCreateThreads() {
+   // setting.
+   NSWindow.allowsAutomaticWindowTabbing = NO;
  
 +#if !BUILDFLAG(ENABLE_CEF)
    // Create the app delegate by requesting the shared AppController.
    CHECK_EQ(nil, NSApp.delegate);
    AppController* app_controller = AppController.sharedController;
-@@ -165,6 +167,7 @@ int ChromeBrowserMainPartsMac::PreCreateThreads() {
+@@ -170,6 +172,7 @@ int ChromeBrowserMainPartsMac::PreCreateThreads() {
                          /*is_pwa=*/false,
                          /*is_rtl=*/base::i18n::IsRTL());
    [app_controller mainMenuCreated];
@@ -484,7 +485,7 @@ index 0f634bf..a2eb198 100644
  
    return content::RESULT_CODE_NORMAL_EXIT;
  }
-@@ -183,5 +186,7 @@ void ChromeBrowserMainPartsMac::PostProfileInit(Profile* profile,
+@@ -188,5 +191,7 @@ void ChromeBrowserMainPartsMac::PostProfileInit(Profile* profile,
  }
  
  void ChromeBrowserMainPartsMac::DidEndMainMessageLoop() {
@@ -493,7 +494,7 @@ index 0f634bf..a2eb198 100644
 +#endif
  }
 diff --git a/chrome/browser/chrome_browser_main_win.cc b/chrome/browser/chrome_browser_main_win.cc
-index 7784475..b29dcca 100644
+index 8d24e9a..380d4ee 100644
 --- a/chrome/browser/chrome_browser_main_win.cc
 +++ b/chrome/browser/chrome_browser_main_win.cc
 @@ -54,6 +54,7 @@
@@ -504,7 +505,7 @@ index 7784475..b29dcca 100644
  #include "chrome/browser/about_flags.h"
  #include "chrome/browser/active_use_util.h"
  #include "chrome/browser/browser_features.h"
-@@ -380,6 +381,7 @@ void UpdatePwaLaunchersForProfile(const base::FilePath& profile_dir) {
+@@ -373,6 +374,7 @@ void UpdatePwaLaunchersForProfile(const base::FilePath& profile_dir) {
  }
  
  void MigratePinnedTaskBarShortcutsIfNeeded() {
@@ -512,7 +513,7 @@ index 7784475..b29dcca 100644
    PrefService* local_state = g_browser_process->local_state();
    if (!local_state) {
      return;
-@@ -427,6 +429,7 @@ void MigratePinnedTaskBarShortcutsIfNeeded() {
+@@ -420,6 +422,7 @@ void MigratePinnedTaskBarShortcutsIfNeeded() {
          },
          base::Unretained(local_state)));
    }
@@ -520,7 +521,7 @@ index 7784475..b29dcca 100644
  }
  
  void MaybeBlockDynamicCodeForBrowserProcess() {
-@@ -717,6 +720,7 @@ int ChromeBrowserMainPartsWin::PreCreateThreads() {
+@@ -702,6 +705,7 @@ int ChromeBrowserMainPartsWin::PreCreateThreads() {
  }
  
  int ChromeBrowserMainPartsWin::PostCreateThreads() {
@@ -528,7 +529,7 @@ index 7784475..b29dcca 100644
    const base::CommandLine& command_line =
        *base::CommandLine::ForCurrentProcess();
  
-@@ -731,6 +735,7 @@ int ChromeBrowserMainPartsWin::PostCreateThreads() {
+@@ -716,6 +720,7 @@ int ChromeBrowserMainPartsWin::PostCreateThreads() {
    if (upgrade_util::DoUpgradeTasks(command_line)) {
      return CHROME_RESULT_CODE_NORMAL_EXIT_UPGRADE_RELAUNCHED;
    }
@@ -536,16 +537,16 @@ index 7784475..b29dcca 100644
  
    performance_manager::InitializeDllPrereadPolicy();
  
-@@ -1112,4 +1117,3 @@ void ChromeBrowserMainPartsWin::SetupModuleDatabase(
+@@ -1097,4 +1102,3 @@ void ChromeBrowserMainPartsWin::SetupModuleDatabase(
    *module_watcher = ModuleWatcher::Create(base::BindRepeating(
        &ChromeBrowserMainPartsWin::OnModuleEvent, base::Unretained(this)));
  }
 -
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 68c5c92..5ea4423 100644
+index bec3a63..f23d360 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -57,6 +57,7 @@
+@@ -59,6 +59,7 @@
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
  #include "build/config/chromebox_for_meetings/buildflags.h"  // PLATFORM_CFM
@@ -553,7 +554,7 @@ index 68c5c92..5ea4423 100644
  #include "chrome/browser/accessibility/caption_settings_dialog.h"
  #include "chrome/browser/accessibility/page_colors_controller.h"
  #include "chrome/browser/actor/actor_commit_deferring_condition.h"
-@@ -1576,6 +1577,8 @@ ChromeContentBrowserClient::GetPopupNavigationDelegateFactoryForTesting() {
+@@ -1704,6 +1705,8 @@ ChromeContentBrowserClient::GetPopupNavigationDelegateFactoryForTesting() {
  }
  
  ChromeContentBrowserClient::ChromeContentBrowserClient() {
@@ -562,7 +563,7 @@ index 68c5c92..5ea4423 100644
  #if BUILDFLAG(ENABLE_PLUGINS)
    extra_parts_.push_back(
        std::make_unique<ChromeContentBrowserClientPluginsPart>());
-@@ -1616,6 +1619,11 @@ ChromeContentBrowserClient::~ChromeContentBrowserClient() {
+@@ -1744,6 +1747,11 @@ ChromeContentBrowserClient::~ChromeContentBrowserClient() {
    }
  }
  
@@ -574,7 +575,7 @@ index 68c5c92..5ea4423 100644
  // static
  void ChromeContentBrowserClient::RegisterLocalStatePrefs(
      PrefRegistrySimple* registry) {
-@@ -5251,9 +5259,11 @@ void ChromeContentBrowserClient::BrowserURLHandlerCreated(
+@@ -5377,9 +5385,11 @@ void ChromeContentBrowserClient::BrowserURLHandlerCreated(
                            &search::HandleNewTabURLReverseRewrite);
  #endif  // BUILDFLAG(IS_ANDROID)
  
@@ -586,7 +587,7 @@ index 68c5c92..5ea4423 100644
  }
  
  base::FilePath ChromeContentBrowserClient::GetDefaultDownloadDirectory() {
-@@ -7236,7 +7246,7 @@ void ChromeContentBrowserClient::OnNetworkServiceCreated(
+@@ -7380,7 +7390,7 @@ void ChromeContentBrowserClient::OnNetworkServiceCreated(
                                                         local_state);
  }
  
@@ -595,16 +596,16 @@ index 68c5c92..5ea4423 100644
      content::BrowserContext* context,
      bool in_memory,
      const base::FilePath& relative_partition_path,
-@@ -7254,6 +7264,8 @@ void ChromeContentBrowserClient::ConfigureNetworkContextParams(
-     network_context_params->user_agent = GetUserAgent();
-     network_context_params->accept_language = GetApplicationLocale();
+@@ -7399,6 +7409,8 @@ void ChromeContentBrowserClient::ConfigureNetworkContextParams(
+     network_context_params->accept_language =
+         std::string(GetApplicationLocale().tag_string());
    }
 +
 +  return true;
  }
  
  std::vector<base::FilePath>
-@@ -8638,12 +8650,12 @@ void ChromeContentBrowserClient::OnKeepaliveRequestStarted(
+@@ -8900,12 +8912,12 @@ void ChromeContentBrowserClient::OnKeepaliveRequestStarted(
    const auto now = base::TimeTicks::Now();
    const auto timeout = GetKeepaliveTimerTimeout(context);
    keepalive_deadline_ = std::max(keepalive_deadline_, now + timeout);
@@ -619,7 +620,7 @@ index 68c5c92..5ea4423 100644
            FROM_HERE, keepalive_deadline_ - now,
            base::BindOnce(
                &ChromeContentBrowserClient::OnKeepaliveTimerFired,
-@@ -8665,7 +8677,9 @@ void ChromeContentBrowserClient::OnKeepaliveRequestFinished() {
+@@ -8927,7 +8939,9 @@ void ChromeContentBrowserClient::OnKeepaliveRequestFinished() {
    --num_keepalive_requests_;
    if (num_keepalive_requests_ == 0) {
      DVLOG(1) << "Stopping the keepalive timer";
@@ -630,7 +631,7 @@ index 68c5c92..5ea4423 100644
      // This deletes the keep alive handle attached to the timer function and
      // unblock the shutdown sequence.
    }
-@@ -8887,7 +8901,7 @@ void ChromeContentBrowserClient::OnKeepaliveTimerFired(
+@@ -9154,7 +9168,7 @@ void ChromeContentBrowserClient::OnKeepaliveTimerFired(
    const auto now = base::TimeTicks::Now();
    const auto then = keepalive_deadline_;
    if (now < then) {
@@ -640,10 +641,10 @@ index 68c5c92..5ea4423 100644
          base::BindOnce(&ChromeContentBrowserClient::OnKeepaliveTimerFired,
                         weak_factory_.GetWeakPtr(),
 diff --git a/chrome/browser/chrome_content_browser_client.h b/chrome/browser/chrome_content_browser_client.h
-index f363c71..24693b9 100644
+index c8852e2..cd39ca8 100644
 --- a/chrome/browser/chrome_content_browser_client.h
 +++ b/chrome/browser/chrome_content_browser_client.h
-@@ -176,6 +176,8 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -187,6 +187,8 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
  
    ~ChromeContentBrowserClient() override;
  
@@ -652,7 +653,7 @@ index f363c71..24693b9 100644
    // TODO(crbug.com/41356866): This file is about calls from content/ out
    // to chrome/ to get values or notify about events, but both of these
    // functions are from chrome/ to chrome/ and don't involve content/ at all.
-@@ -776,7 +778,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -788,7 +790,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
        override;
    void OnNetworkServiceCreated(
        network::mojom::NetworkService* network_service) override;
@@ -661,7 +662,7 @@ index f363c71..24693b9 100644
        content::BrowserContext* context,
        bool in_memory,
        const base::FilePath& relative_partition_path,
-@@ -1037,7 +1039,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -1055,7 +1057,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
    static base::TimeDelta GetKeepaliveTimerTimeout(
        content::BrowserContext* context);
    bool IsKeepaliveTimerRunningForTesting() const {
@@ -670,7 +671,7 @@ index f363c71..24693b9 100644
    }
  #endif  // !BUILDFLAG(IS_ANDROID)
  
-@@ -1450,7 +1452,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
+@@ -1469,7 +1471,7 @@ class ChromeContentBrowserClient : public content::ContentBrowserClient {
  
  #if !BUILDFLAG(IS_ANDROID)
    uint64_t num_keepalive_requests_ = 0;
@@ -680,10 +681,10 @@ index f363c71..24693b9 100644
  
    // Keeps the browser process and relevant profiles alive while browser-side
 diff --git a/chrome/browser/devtools/devtools_window.cc b/chrome/browser/devtools/devtools_window.cc
-index cf99479..ba77837 100644
+index e4b424d..e8011e7 100644
 --- a/chrome/browser/devtools/devtools_window.cc
 +++ b/chrome/browser/devtools/devtools_window.cc
-@@ -134,6 +134,10 @@
+@@ -140,6 +140,10 @@
  #include "components/keep_alive_registry/scoped_keep_alive.h"
  #endif
  
@@ -694,7 +695,7 @@ index cf99479..ba77837 100644
  using blink::WebInputEvent;
  using content::BrowserThread;
  using content::DevToolsAgentHost;
-@@ -865,6 +869,12 @@ Profile* DevToolsWindow::GetProfileForDevToolsWindow(
+@@ -922,6 +926,12 @@ Profile* DevToolsWindow::GetProfileForDevToolsWindow(
    if (profile->IsPrimaryOTRProfile() || profile->IsDevToolsOTRProfile()) {
      return profile;
    }
@@ -707,7 +708,7 @@ index cf99479..ba77837 100644
    return profile->GetOriginalProfile();
  }
  
-@@ -1421,6 +1431,13 @@ DevToolsWindow* DevToolsWindow::Create(
+@@ -1523,6 +1533,13 @@ DevToolsWindow* DevToolsWindow::Create(
      if (!devtools_ui_controller || !devtools_ui_controller->CanDockDevtools()) {
        can_dock = false;
      }
@@ -721,7 +722,7 @@ index cf99479..ba77837 100644
    }
  #endif  // !BUILDFLAG(IS_ANDROID)
  
-@@ -1920,7 +1937,9 @@ void DevToolsWindow::OpenInNewTab(const GURL& url) {
+@@ -2099,7 +2116,9 @@ void DevToolsWindow::OpenInNewTab(
                                         /*navigation_handle_callback=*/{})) {
  #if BUILDFLAG(IS_ANDROID)
      NOTIMPLEMENTED();
@@ -732,7 +733,7 @@ index cf99479..ba77837 100644
      // Either there is no inspected WebContents, or its delegate did not handle
      // the request. Navigate through NavigateParams, which carries the
      // attribution from `params`, rather than through AddSelectedTabWithURL(),
-@@ -2136,12 +2155,30 @@ void DevToolsWindow::CreateDevToolsBrowser() {
+@@ -2328,12 +2347,30 @@ void DevToolsWindow::CreateDevToolsBrowser() {
        BrowserWindowInterface::CreationStatus::kOk) {
      return;
    }
@@ -769,11 +770,174 @@ index cf99479..ba77837 100644
  #endif
    OverrideAndSyncDevToolsRendererPrefs();
  }
+diff --git a/chrome/browser/file_select_helper.cc b/chrome/browser/file_select_helper.cc
+index ce7baae..bc596c8 100644
+--- a/chrome/browser/file_select_helper.cc
++++ b/chrome/browser/file_select_helper.cc
+@@ -338,6 +338,12 @@ void FileSelectHelper::OnListDone(int error) {
+   }
+ 
+   if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
++    if (run_from_cef_) {
++      // Don't show the upload confirmation dialog when triggered via CEF
++      // (initially or recursively).
++      PerformContentAnalysisIfNeeded(std::move(chooser_files));
++      return;
++    }
+     auto model = CreateConfirmationDialog(
+         entry->display_name_, std::move(chooser_files),
+         base::BindOnce(&FileSelectHelper::PerformContentAnalysisIfNeeded,
+@@ -604,31 +610,51 @@ FileSelectHelper::GetFileTypesFromAcceptType(
+   std::vector<base::FilePath::StringType>* extensions =
+       &file_type->extensions.back();
+ 
++  // Create individual filters for each accept type.
++  std::vector<std::vector<base::FilePath::StringType>> all_extensions;
++  std::vector<std::u16string> all_overrides;
++  std::vector<std::u16string> all_mimetypes;
++
+   // Find the corresponding extensions.
+   int valid_type_count = 0;
+   int description_id = 0;
++  std::string ascii_type;
+   for (const auto& accept_type : accept_types) {
++    std::vector<base::FilePath::StringType> current_extensions;
++    description_id = 0;
++    ascii_type.clear();
++
+     size_t old_extension_size = extensions->size();
+     if (accept_type[0] == '.') {
+       // If the type starts with a period it is assumed to be a file extension
+       // so we just have to add it to the list.
+       base::FilePath::StringType ext =
+           base::FilePath::FromUTF16Unsafe(accept_type).value();
+-      extensions->push_back(ext.substr(1));
++      current_extensions.push_back(ext.substr(1));
+     } else {
+       if (!base::IsStringASCII(accept_type))
+         continue;
+-      std::string ascii_type = base::UTF16ToASCII(accept_type);
++      ascii_type = base::UTF16ToASCII(accept_type);
+       if (ascii_type == "image/*")
+         description_id = IDS_IMAGE_FILES;
+       else if (ascii_type == "audio/*")
+         description_id = IDS_AUDIO_FILES;
+       else if (ascii_type == "video/*")
+         description_id = IDS_VIDEO_FILES;
+-
+-      net::GetExtensionsForMimeType(ascii_type, extensions);
++      net::GetExtensionsForMimeType(ascii_type, &current_extensions);
+     }
+ 
++    if (!current_extensions.empty()) {
++      all_extensions.push_back(current_extensions);
++      all_overrides.push_back(description_id != 0
++                                  ? l10n_util::GetStringUTF16(description_id)
++                                  : std::u16string());
++      all_mimetypes.push_back(ascii_type.empty() ? std::u16string()
++                                                 : accept_type);
++
++      extensions->insert(extensions->end(), current_extensions.begin(),
++                         current_extensions.end());
++    }
+     if (extensions->size() > old_extension_size)
+       valid_type_count++;
+   }
+@@ -644,13 +670,29 @@ FileSelectHelper::GetFileTypesFromAcceptType(
+   //    "ehtml,shtml,htm,html" for "text/html". On Windows, the select file
+   //    dialog uses the first extension in the list to form the description,
+   //    like "EHTML Files". This is not what we want.
+-  if (valid_type_count > 1 ||
+-      (valid_type_count == 1 && description_id == 0 && extensions->size() > 1))
++  if (valid_type_count > 1 || (valid_type_count == 1 && description_id == 0 &&
++                               extensions->size() > 1)) {
+     description_id = IDS_CUSTOM_FILES;
++    ascii_type.clear();
++  }
+ 
+-  if (description_id) {
+-    file_type->extension_description_overrides.push_back(
+-        l10n_util::GetStringUTF16(description_id));
++  file_type->extension_description_overrides.push_back(
++      description_id != 0 ? l10n_util::GetStringUTF16(description_id)
++                          : std::u16string());
++  file_type->extension_mimetypes.push_back(
++      ascii_type.empty() ? std::u16string() : base::ASCIIToUTF16(ascii_type));
++
++  if (all_extensions.size() > 1) {
++    // Add filters for the specific accept types after the combined filter so
++    // that the combined filter is selected by default.
++    file_type->extensions.insert(file_type->extensions.end(),
++                                 all_extensions.begin(), all_extensions.end());
++    file_type->extension_description_overrides.insert(
++        file_type->extension_description_overrides.end(), all_overrides.begin(),
++        all_overrides.end());
++    file_type->extension_mimetypes.insert(file_type->extension_mimetypes.end(),
++                                          all_mimetypes.begin(),
++                                          all_mimetypes.end());
+   }
+ 
+   return file_type;
+@@ -660,7 +702,8 @@ FileSelectHelper::GetFileTypesFromAcceptType(
+ void FileSelectHelper::RunFileChooser(
+     content::RenderFrameHost* render_frame_host,
+     scoped_refptr<content::FileSelectListener> listener,
+-    const FileChooserParams& params) {
++    const FileChooserParams& params,
++    bool run_from_cef) {
+   // An actor task acting on this tab may handle the chooser request (either
+   // answering it with staged files or suppressing it while controlling the
+   // tab), in which case no file picker is shown.
+@@ -678,6 +721,7 @@ void FileSelectHelper::RunFileChooser(
+   // message.
+   scoped_refptr<FileSelectHelper> file_select_helper(
+       new FileSelectHelper(profile));
++  file_select_helper->run_from_cef_ = run_from_cef;
+   file_select_helper->RunFileChooser(render_frame_host, std::move(listener),
+                                      params.Clone());
+ }
+@@ -835,8 +879,11 @@ void FileSelectHelper::RunFileChooserOnUIThread(
+       NOTREACHED();
+   }
+ 
++  auto native_view = web_contents_->GetNativeView();
++  // |native_view| will be nullptr with CEF windowless rendering.
+   gfx::NativeWindow owning_window =
+-      platform_util::GetTopLevel(web_contents_->GetNativeView());
++      native_view ? platform_util::GetTopLevel(native_view)
++                  : gfx::NativeWindow();
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   select_file_dialog_->SetAcceptTypes(params->accept_types);
+diff --git a/chrome/browser/file_select_helper.h b/chrome/browser/file_select_helper.h
+index 3f4a143..20cca6f 100644
+--- a/chrome/browser/file_select_helper.h
++++ b/chrome/browser/file_select_helper.h
+@@ -71,7 +71,8 @@ class FileSelectHelper : public base::RefCountedThreadSafe<
+   static void RunFileChooser(
+       content::RenderFrameHost* render_frame_host,
+       scoped_refptr<content::FileSelectListener> listener,
+-      const blink::mojom::FileChooserParams& params);
++      const blink::mojom::FileChooserParams& params,
++      bool run_from_cef = false);
+ 
+   // Enumerates all the files in directory.
+   static void EnumerateDirectory(
+@@ -367,6 +368,9 @@ class FileSelectHelper : public base::RefCountedThreadSafe<
+   std::unique_ptr<ScopedTuckPictureInPicture> scoped_tuck_picture_in_picture_;
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
++  // Set to true if this dialog was triggered via CEF.
++  bool run_from_cef_ = false;
++
+   base::WeakPtrFactory<FileSelectHelper> weak_ptr_factory_{this};
+ };
+ 
 diff --git a/chrome/browser/picture_in_picture/picture_in_picture_window_manager.cc b/chrome/browser/picture_in_picture/picture_in_picture_window_manager.cc
-index 811bac8..5631c3a 100644
+index d96d3a7..14a35d2 100644
 --- a/chrome/browser/picture_in_picture/picture_in_picture_window_manager.cc
 +++ b/chrome/browser/picture_in_picture/picture_in_picture_window_manager.cc
-@@ -140,12 +140,22 @@ PictureInPictureWindowManager* PictureInPictureWindowManager::GetInstance() {
+@@ -142,12 +142,22 @@ PictureInPictureWindowManager* PictureInPictureWindowManager::GetInstance() {
    return base::Singleton<PictureInPictureWindowManager>::get();
  }
  
@@ -797,7 +961,7 @@ index 811bac8..5631c3a 100644
  
    pip_window_controller_ = pip_window_controller;
  
-@@ -459,7 +469,8 @@ gfx::Rect PictureInPictureWindowManager::CalculateOuterWindowBounds(
+@@ -475,7 +485,8 @@ gfx::Rect PictureInPictureWindowManager::CalculateOuterWindowBounds(
      // Ignore the result if we're asked to do so.  Note that we still have to
      // ask the cache, so that it's set up to accept position updates later for
      // this request.
@@ -807,7 +971,7 @@ index 811bac8..5631c3a 100644
        // Cache hit!  Just return it as the window bounds.
        return *cached_window_bounds;
      }
-@@ -513,6 +524,11 @@ gfx::Rect PictureInPictureWindowManager::CalculateOuterWindowBounds(
+@@ -529,6 +540,11 @@ gfx::Rect PictureInPictureWindowManager::CalculateOuterWindowBounds(
    }
  #endif
    // Position the window.
@@ -820,7 +984,7 @@ index 811bac8..5631c3a 100644
    int window_diff_height = work_area.bottom() - window_bounds.height();
  
 diff --git a/chrome/browser/picture_in_picture/picture_in_picture_window_manager.h b/chrome/browser/picture_in_picture/picture_in_picture_window_manager.h
-index 2786953..6ebcbd0 100644
+index ed7c793..56b4352 100644
 --- a/chrome/browser/picture_in_picture/picture_in_picture_window_manager.h
 +++ b/chrome/browser/picture_in_picture/picture_in_picture_window_manager.h
 @@ -66,6 +66,12 @@ class PictureInPictureWindowManager {
@@ -858,10 +1022,10 @@ index 98bacca..5682ed8 100644
  #endif
          return true;
 diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
-index 4de535f..356a23b 100644
+index d13b8e8..99c1bf3 100644
 --- a/chrome/browser/prefs/browser_prefs.cc
 +++ b/chrome/browser/prefs/browser_prefs.cc
-@@ -18,6 +18,7 @@
+@@ -20,6 +20,7 @@
  #include "build/android_buildflags.h"
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
@@ -869,7 +1033,7 @@ index 4de535f..356a23b 100644
  #include "chrome/browser/about_flags.h"
  #include "chrome/browser/accessibility/accessibility_labels_service.h"
  #include "chrome/browser/accessibility/invert_bubble_prefs.h"
-@@ -268,6 +269,10 @@
+@@ -270,6 +271,10 @@
  #include "extensions/browser/pref_names.h"
  #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
  
@@ -880,7 +1044,7 @@ index 4de535f..356a23b 100644
  #if BUILDFLAG(ENABLE_EXTENSIONS)
  #include "chrome/browser/accessibility/animation_policy_prefs.h"
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -2044,6 +2049,11 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+@@ -2146,6 +2151,11 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
  
    // This is intentionally last.
    RegisterLocalStatePrefsForMigration(registry);
@@ -893,10 +1057,10 @@ index 4de535f..356a23b 100644
  
  // Register prefs applicable to all profiles.
 diff --git a/chrome/browser/profiles/off_the_record_profile_impl.cc b/chrome/browser/profiles/off_the_record_profile_impl.cc
-index d25e530..3b34364 100644
+index 1d1fa82..96206d9 100644
 --- a/chrome/browser/profiles/off_the_record_profile_impl.cc
 +++ b/chrome/browser/profiles/off_the_record_profile_impl.cc
-@@ -656,7 +656,9 @@ std::unique_ptr<Profile> Profile::CreateOffTheRecordProfile(
+@@ -643,7 +643,9 @@ std::unique_ptr<Profile> Profile::CreateOffTheRecordProfile(
  #endif
    if (!profile)
      profile = std::make_unique<OffTheRecordProfileImpl>(parent, otr_profile_id);
@@ -947,10 +1111,10 @@ index 8986f4d..941b1e1 100644
  
  std::unique_ptr<sync_preferences::PrefServiceSyncable> CreateProfilePrefService(
 diff --git a/chrome/browser/profiles/profile.cc b/chrome/browser/profiles/profile.cc
-index dd477e6..b89892e 100644
+index 1b98649..4d723ef 100644
 --- a/chrome/browser/profiles/profile.cc
 +++ b/chrome/browser/profiles/profile.cc
-@@ -105,6 +105,7 @@ constexpr char kPrimaryOTRProfileID[] = "profile::primary_otr";
+@@ -107,6 +107,7 @@ constexpr char kPrimaryOTRProfileID[] = "profile::primary_otr";
  // differentiated by such prefixes. Consult with the profile owners before
  // proceeding if you believe a new prefix is strictly necessary.
  // See `chrome/browser/PRESUBMIT.py` which enforces this via a warning.
@@ -958,7 +1122,7 @@ index dd477e6..b89892e 100644
  constexpr char kDevToolsOTRProfileIDPrefix[] = "Devtools::BrowserContext";
  constexpr char kMediaRouterOTRProfileIDPrefix[] = "MediaRouter::Presentation";
  constexpr char kTestOTRProfileIDPrefix[] = "Test::OTR";
-@@ -125,6 +126,8 @@ bool Profile::OTRProfileID::AllowsBrowserWindows() const {
+@@ -134,6 +135,8 @@ bool Profile::OTRProfileID::AllowsBrowserWindows() const {
    // DevTools::BrowserContext, MediaRouter::Presentation, and
    // CaptivePortal::Signin are exceptions to this ban.
    if (*this == PrimaryID() || IsDevTools() || *this == TorID() ||
@@ -967,7 +1131,7 @@ index dd477e6..b89892e 100644
        base::StartsWith(profile_id_, kMediaRouterOTRProfileIDPrefix,
                         base::CompareCase::SENSITIVE)) {
      return true;
-@@ -165,6 +168,16 @@ Profile::OTRProfileID Profile::OTRProfileID::CreateUnique(
+@@ -174,6 +177,16 @@ Profile::OTRProfileID Profile::OTRProfileID::CreateUnique(
        base::Uuid::GenerateRandomV4().AsLowercaseString().c_str()));
  }
  
@@ -985,7 +1149,7 @@ index dd477e6..b89892e 100644
  Profile::OTRProfileID Profile::OTRProfileID::CreateUniqueForDevTools() {
    return CreateUnique(kDevToolsOTRProfileIDPrefix);
 diff --git a/chrome/browser/profiles/profile.h b/chrome/browser/profiles/profile.h
-index 9b97164..2bbb9d8 100644
+index cacf0d6..084c918 100644
 --- a/chrome/browser/profiles/profile.h
 +++ b/chrome/browser/profiles/profile.h
 @@ -94,6 +94,10 @@ class Profile : public content::BrowserContext {
@@ -999,7 +1163,7 @@ index 9b97164..2bbb9d8 100644
      // Creates a unique OTR profile id to be used for DevTools browser contexts.
      static OTRProfileID CreateUniqueForDevTools();
  
-@@ -526,6 +530,8 @@ class Profile : public content::BrowserContext {
+@@ -540,6 +544,8 @@ class Profile : public content::BrowserContext {
    virtual void AckCrashForTracking() = 0;
  #endif
  
@@ -1008,16 +1172,16 @@ index 9b97164..2bbb9d8 100644
    LifecycleState lifecycle_state() const { return lifecycle_state_; }
    void set_lifecycle_state(LifecycleState lifecycle_state) {
      lifecycle_state_ = lifecycle_state;
-@@ -546,7 +552,6 @@ class Profile : public content::BrowserContext {
+@@ -560,7 +566,6 @@ class Profile : public content::BrowserContext {
        Profile*,
        bool incognito_pref_store);
  
 -  void NotifyOffTheRecordProfileCreated(Profile* off_the_record);
    void NotifyProfileInitializationComplete();
  
-   // Returns whether the user has signed in this profile to an account.
+   // Posts a `BEST_EFFORT` task via `AfterStartupTaskUtils` to create the
 diff --git a/chrome/browser/profiles/profile_impl.cc b/chrome/browser/profiles/profile_impl.cc
-index fa344f3..4354913 100644
+index c23d4a9..b40f23b 100644
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
 @@ -40,6 +40,7 @@
@@ -1025,10 +1189,10 @@ index fa344f3..4354913 100644
  #include "build/build_config.h"
  #include "build/chromeos_buildflags.h"
 +#include "cef/libcef/features/features.h"
- #include "chrome/browser/after_startup_task_utils.h"
- #include "chrome/browser/autocomplete/autocomplete_scoring_model_service_factory.h"
- #include "chrome/browser/autocomplete/on_device_tail_model_service_factory.h"
-@@ -249,6 +250,10 @@
+ #include "chrome/browser/background/background_contents_service_factory.h"
+ #include "chrome/browser/background_fetch/background_fetch_delegate_factory.h"
+ #include "chrome/browser/background_fetch/background_fetch_delegate_impl.h"
+@@ -236,6 +237,10 @@
  #include "chrome/browser/background/extensions/background_mode_manager.h"  // nogncheck crbug.com/40147906
  #endif
  
@@ -1039,7 +1203,7 @@ index fa344f3..4354913 100644
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
  #include "chrome/browser/extensions/chrome_content_browser_client_extensions_part.h"  // nogncheck crbug.com/40147906
  #include "chrome/browser/extensions/extension_special_storage_policy.h"  // nogncheck crbug.com/40147906
-@@ -301,6 +306,12 @@ class ScopedAllowBlockingForProfile : public base::ScopedAllowBlocking {};
+@@ -288,6 +293,12 @@ class ScopedAllowBlockingForProfile : public base::ScopedAllowBlocking {};
  
  namespace {
  
@@ -1052,7 +1216,7 @@ index fa344f3..4354913 100644
  #if BUILDFLAG(ENABLE_SESSION_SERVICE)
  // Delay before we explicitly create the SessionService.
  static constexpr base::TimeDelta kCreateSessionServiceDelay =
-@@ -1156,7 +1167,10 @@ Profile* ProfileImpl::GetOffTheRecordProfile(const OTRProfileID& otr_profile_id,
+@@ -1102,7 +1113,10 @@ Profile* ProfileImpl::GetOffTheRecordProfile(const OTRProfileID& otr_profile_id,
  
    otr_profiles_[otr_profile_id] = std::move(otr_profile);
  
@@ -1064,7 +1228,7 @@ index fa344f3..4354913 100644
  
    return raw_otr_profile;
  }
-@@ -1503,6 +1517,12 @@ ProfileImpl::GetStorageNotificationService() {
+@@ -1449,6 +1463,12 @@ ProfileImpl::GetStorageNotificationService() {
  #if BUILDFLAG(IS_ANDROID)
    return nullptr;
  #else
@@ -1078,11 +1242,11 @@ index fa344f3..4354913 100644
  #endif
  }
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index c7929be9..895273b 100644
+index cddd745..c4b89b4 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -504,6 +504,18 @@ ui::ImageModel GetLensContextMenuIcon() {
-   );
+@@ -531,6 +531,18 @@ ReadingListModel* GetLoadedReadingListModelForUrl(
+   return model;
  }
  
 +RenderViewContextMenu_Chromium::MenuCreatedCallback* GetMenuCreatedCallback() {
@@ -1100,7 +1264,7 @@ index c7929be9..895273b 100644
  enum class UmaEnumIdLookupType {
    GeneralEnumId,
    ContextSpecificEnumId,
-@@ -520,7 +532,7 @@ int UmaEnumForCommand(int key, UmaEnumIdLookupType type) {
+@@ -547,7 +559,7 @@ int UmaEnumForCommand(int key, UmaEnumIdLookupType type) {
    // the RenderViewContextMenu.Shown and RenderViewContextMenu.Used histograms.
    static constexpr auto kGeneralMap = base::MakeFixedFlatMap<int, int>(
        {// NB: UMA values for 0 and 1 are detected using
@@ -1109,7 +1273,7 @@ index c7929be9..895273b 100644
         // ContextMenuMatcher::IsExtensionsCustomCommandId()
         {IDC_CONTENT_CONTEXT_PROTOCOL_HANDLER_FIRST, 2},
         {IDC_CONTENT_CONTEXT_OPENLINKNEWTAB, 3},
-@@ -799,6 +811,10 @@ int FindUMAEnumValueForCommand(int id, UmaEnumIdLookupType type) {
+@@ -829,6 +841,10 @@ int FindUMAEnumValueForCommand(int id, UmaEnumIdLookupType type) {
      return 1;
    }
  
@@ -1120,7 +1284,7 @@ index c7929be9..895273b 100644
    id = CollapseCommandsForUMA(id);
    return UmaEnumForCommand(id, type);
  }
-@@ -1157,6 +1173,14 @@ RenderViewContextMenu_Chromium::RenderViewContextMenu_Chromium(
+@@ -1194,6 +1210,14 @@ RenderViewContextMenu_Chromium::RenderViewContextMenu_Chromium(
    system_app_ = app_controller ? app_controller->system_app() : nullptr;
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
@@ -1135,7 +1299,7 @@ index c7929be9..895273b 100644
    observers_.AddObserver(&autofill_context_menu_manager_);
  }
  
-@@ -1622,6 +1646,14 @@ void RenderViewContextMenu_Chromium::InitMenu() {
+@@ -1669,6 +1693,14 @@ void RenderViewContextMenu_Chromium::InitMenu() {
        AppendReadAnythingItem();
      }
    }
@@ -1150,7 +1314,7 @@ index c7929be9..895273b 100644
  }
  
  Profile* RenderViewContextMenu_Chromium::GetProfile() const {
-@@ -4525,6 +4557,26 @@ void RenderViewContextMenu_Chromium::RemoveObserverForTesting(
+@@ -4629,6 +4661,26 @@ void RenderViewContextMenu_Chromium::RemoveObserverForTesting(
    observers_.RemoveObserver(observer);
  }
  
@@ -1178,7 +1342,7 @@ index c7929be9..895273b 100644
  RenderViewContextMenu_Chromium::GetHandlersForLinkUrl() {
    custom_handlers::ProtocolHandlerRegistry::ProtocolHandlerList handlers =
 diff --git a/chrome/browser/renderer_context_menu/render_view_context_menu.h b/chrome/browser/renderer_context_menu/render_view_context_menu.h
-index 571dfa6..acec1b5 100644
+index 3f70324..7ef4660 100644
 --- a/chrome/browser/renderer_context_menu/render_view_context_menu.h
 +++ b/chrome/browser/renderer_context_menu/render_view_context_menu.h
 @@ -183,7 +183,24 @@ class RenderViewContextMenu_Chromium
@@ -1215,7 +1379,7 @@ index 571dfa6..acec1b5 100644
    void RecordShownItem(int id, bool is_submenu) override;
  #if BUILDFLAG(ENABLE_PLUGINS)
    void HandleAuthorizeAllPlugins() override;
-@@ -585,6 +602,9 @@ class RenderViewContextMenu_Chromium
+@@ -600,6 +617,9 @@ class RenderViewContextMenu_Chromium
    // Video frame sub-menu handling.
    ui::SimpleMenuModel video_frame_submenu_model_;
  
@@ -1226,18 +1390,18 @@ index 571dfa6..acec1b5 100644
    // "Use enhanced spell check" items.
    std::unique_ptr<SpellingMenuObserver> spelling_suggestions_menu_observer_;
 diff --git a/chrome/browser/ui/BUILD.gn b/chrome/browser/ui/BUILD.gn
-index 6677f5c..cc0437d 100644
+index 0cef39a..37ffa0c 100644
 --- a/chrome/browser/ui/BUILD.gn
 +++ b/chrome/browser/ui/BUILD.gn
-@@ -9,6 +9,7 @@ import("//build/config/compiler/compiler.gni")
- import("//build/config/features.gni")
+@@ -6,6 +6,7 @@ import("//build/config/chrome_build.gni")
+ import("//build/config/chromeos/args.gni")
  import("//build/config/ozone.gni")
  import("//build/config/ui.gni")
 +import("//cef/libcef/features/features.gni")
- import("//chrome/browser/buildflags.gni")
  import("//chrome/common/features.gni")
  import("//components/captive_portal/core/features.gni")
-@@ -1369,6 +1370,9 @@ if (!is_android) {
+ import("//components/signin/features.gni")
+@@ -1299,6 +1300,9 @@ if (!is_android) {
  
    source_set("core") {
      sources = [ "browser.cc" ]
@@ -1247,15 +1411,15 @@ index 6677f5c..cc0437d 100644
      deps = [
        ":browser_command_controller",
        ":browser_header",
-@@ -1387,6 +1391,7 @@ if (!is_android) {
+@@ -1317,6 +1321,7 @@ if (!is_android) {
        ":view_ids",
        "//base",
        "//build:buildflag_header_h",
 +      "//cef/libcef/features:buildflags",
        "//chrome/app:branded_strings",
        "//chrome/app:generated_resources",
-       "//chrome/browser:buildflags",
-@@ -1487,6 +1492,15 @@ if (!is_android) {
+       "//chrome/browser:browser_process",
+@@ -1419,6 +1424,15 @@ if (!is_android) {
      if (enable_captive_portal_detection) {
        deps += [ "//components/captive_portal/content" ]
      }
@@ -1271,11 +1435,32 @@ index 6677f5c..cc0437d 100644
    }
  }
  
+diff --git a/chrome/browser/ui/bookmarks/bookmark_stats.cc b/chrome/browser/ui/bookmarks/bookmark_stats.cc
+index ecaaf4e..edcaf90 100644
+--- a/chrome/browser/ui/bookmarks/bookmark_stats.cc
++++ b/chrome/browser/ui/bookmarks/bookmark_stats.cc
+@@ -33,10 +33,14 @@ auto GetMetricProfile(const Profile* profile) {
+   // TODO(crbug.com/580150197): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+   DCHECK(profile->IsRegularProfile() ||
+-         profile->IsPrimaryOTRProfileWithRegularParent());
++         profile->IsPrimaryOTRProfileWithRegularParent() ||
++         (profile->IsOffTheRecord() &&
++          profile->GetOTRProfileID().IsUniqueForCEF()));
+   if (profile->IsRegularProfile()) {
+     return profile_metrics::BrowserProfileType::kRegular;
+-  } else if (profile->IsIncognitoProfile()) {
++  } else if (profile->IsIncognitoProfile() ||
++             (profile->IsOffTheRecord() &&
++              profile->GetOTRProfileID().IsUniqueForCEF())) {
+     return profile_metrics::BrowserProfileType::kIncognito;
+   }
+   return profile_metrics::BrowserProfileType::kEnterpriseIsolated;
 diff --git a/chrome/browser/ui/browser.cc b/chrome/browser/ui/browser.cc
-index 45a0015..f956c2f 100644
+index e73d35f..b7bd02f 100644
 --- a/chrome/browser/ui/browser.cc
 +++ b/chrome/browser/ui/browser.cc
-@@ -266,6 +266,10 @@ Browser::Browser(BrowserWindowCreateParams params)
+@@ -267,6 +267,10 @@ Browser::Browser(BrowserWindowCreateParams params)
      : type_(params.type),
        profile_(&*params.profile),
        window_(nullptr),
@@ -1286,7 +1471,7 @@ index 45a0015..f956c2f 100644
        tab_strip_model_delegate_(
            std::make_unique<chrome::BraveTabStripModelDelegate>(this)),
        tab_strip_model_(std::make_unique<BraveTabStripModel>(
-@@ -304,9 +308,6 @@ Browser::Browser(BrowserWindowCreateParams params)
+@@ -305,9 +309,6 @@ Browser::Browser(BrowserWindowCreateParams params)
    features_ = std::make_unique<BrowserWindowFeatures>();
    features_->Init(this);
  
@@ -1296,7 +1481,7 @@ index 45a0015..f956c2f 100644
    window_ =
        custom_window
            ? std::unique_ptr<BrowserWindow, BrowserWindowDeleter>(custom_window)
-@@ -324,9 +325,19 @@ Browser::Browser(BrowserWindowCreateParams params)
+@@ -325,9 +326,19 @@ Browser::Browser(BrowserWindowCreateParams params)
      session_service->WindowOpened(this);
    }
  
@@ -1319,7 +1504,7 @@ index 45a0015..f956c2f 100644
  
    // All initialization is complete; after this point, the browser should be on
    // the browser list until it is marked for destruction.
-@@ -502,6 +513,10 @@ BrowserWindowInterface::Type Browser::GetType() const {
+@@ -504,6 +515,10 @@ BrowserWindowInterface::Type Browser::GetType() const {
    return type_;
  }
  
@@ -1330,7 +1515,7 @@ index 45a0015..f956c2f 100644
  std::vector<tabs::TabInterface*> Browser::GetAllTabInterfaces() {
    std::vector<tabs::TabInterface*> results;
    results.reserve(tab_strip_model_->count());
-@@ -893,6 +908,12 @@ void Browser::OnTabReplacedAt(WebContents* old_contents,
+@@ -917,6 +932,12 @@ void Browser::PersistFocusedTabGroup() {
  // Browser, Assorted utility functions (private):
  
  void Browser::SetAsDelegate(WebContents* web_contents, bool set_delegate) {
@@ -1344,7 +1529,7 @@ index 45a0015..f956c2f 100644
        set_delegate ? BrowserWebContentsDelegate::From(this) : nullptr;
  
 diff --git a/chrome/browser/ui/browser.h b/chrome/browser/ui/browser.h
-index 7869ed1..09fce91 100644
+index 6a069bf..845398d 100644
 --- a/chrome/browser/ui/browser.h
 +++ b/chrome/browser/ui/browser.h
 @@ -24,6 +24,7 @@
@@ -1366,7 +1551,7 @@ index 7869ed1..09fce91 100644
  namespace web_app {
  class AppBrowserController;
  }
-@@ -158,6 +163,7 @@ class Browser : public TabStripModelObserver,
+@@ -160,6 +165,7 @@ class Browser : public TabStripModelObserver,
        DidBecomeInactiveCallback callback) override;
    Type GetType() const override;
    std::vector<tabs::TabInterface*> GetAllTabInterfaces() override;
@@ -1374,7 +1559,7 @@ index 7869ed1..09fce91 100644
    bool IsTabModalPopup() const override;
    void SetIsTabModalPopup(
        bool is_tab_modal_popup,
-@@ -168,6 +174,22 @@ class Browser : public TabStripModelObserver,
+@@ -170,6 +176,22 @@ class Browser : public TabStripModelObserver,
    DesktopBrowserWindowCapabilities* capabilities() override;
    const DesktopBrowserWindowCapabilities* capabilities() const override;
  
@@ -1395,9 +1580,9 @@ index 7869ed1..09fce91 100644
 +#endif
 +
   private:
-   friend class BookmarkPrefsService;
-   friend class BraveBrowser;
-@@ -266,6 +288,10 @@ class Browser : public TabStripModelObserver,
+   friend BrowserWindowInterface* CreateBrowserWindow(
+       BrowserWindowCreateParams create_params);
+@@ -271,6 +293,10 @@ class Browser : public TabStripModelObserver,
    // This Browser's window.
    std::unique_ptr<BrowserWindow, BrowserWindowDeleter> window_;
  
@@ -1408,7 +1593,7 @@ index 7869ed1..09fce91 100644
    std::unique_ptr<TabStripModelDelegate> const tab_strip_model_delegate_;
    std::unique_ptr<TabStripModel> const tab_strip_model_;
  
-@@ -278,6 +304,8 @@ class Browser : public TabStripModelObserver,
+@@ -283,6 +309,8 @@ class Browser : public TabStripModelObserver,
  
    WebContentsCollection web_contents_collection_{this};
  
@@ -1418,12 +1603,12 @@ index 7869ed1..09fce91 100644
    bool is_tab_modal_popup_ = false;
  
 diff --git a/chrome/browser/ui/browser_command_controller.cc b/chrome/browser/ui/browser_command_controller.cc
-index e12e43e..158f27b 100644
+index d9c2776..a01ec52 100644
 --- a/chrome/browser/ui/browser_command_controller.cc
 +++ b/chrome/browser/ui/browser_command_controller.cc
-@@ -206,6 +206,10 @@
- #include "chrome/browser/ui/signin/signin_view_controller.h"
- #endif  // BUILDFLAG(ENABLE_DICE_SUPPORT)
+@@ -109,6 +109,10 @@
+ #include "chrome/browser/ui/shortcuts/desktop_shortcuts_utils.h"
+ #endif  // BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
  
 +#if BUILDFLAG(ENABLE_CEF)
 +#include "cef/libcef/browser/chrome/browser_util.h"
@@ -1432,7 +1617,7 @@ index e12e43e..158f27b 100644
  static_assert(BUILDFLAG(ENABLE_EXTENSIONS));
  
  using Extension = extensions::Extension;
-@@ -573,6 +577,12 @@ void BrowserCommandController::ContentRestrictionsChanged() {
+@@ -445,6 +449,12 @@ void BrowserCommandController::ContentRestrictionsChanged() {
  
  void BrowserCommandController::FullscreenStateChanged() {
    UpdateCommandsForFullscreenMode();
@@ -1445,7 +1630,7 @@ index e12e43e..158f27b 100644
  }
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -660,6 +670,7 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+@@ -532,6 +542,7 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
      std::optional<actions::ActionInvocationContext> context,
      base::TimeTicks time_stamp) {
    if (!SupportsCommand(id) || !IsCommandEnabled(id)) {
@@ -1453,21 +1638,21 @@ index e12e43e..158f27b 100644
      return false;
    }
  
-@@ -686,6 +697,13 @@ void BrowserCommandController::HandleCommandWithDisposition(
-     base::TimeTicks time_stamp) {
+@@ -548,6 +559,13 @@ bool BrowserCommandController::ExecuteCommandWithDispositionAndContext(
+ 
    DCHECK(IsCommandEnabled(id)) << "Invalid/disabled command " << id;
  
 +#if BUILDFLAG(ENABLE_CEF)
 +  if (browser_->cef_delegate() &&
 +      browser_->cef_delegate()->HandleCommand(id, disposition)) {
-+    return;
++    return true;
 +  }
 +#endif
 +
-   // LINT.IfChange
-   // ===========================================================================
-   // When adding a new command below, you MUST also create a corresponding
-@@ -1792,12 +1810,14 @@ void BrowserCommandController::OnProfileAiSubscriptionTierUpdated(
+   return command_updater_->ExecuteCommandWithDisposition(
+       id, disposition, std::move(context), time_stamp);
+ }
+@@ -666,12 +684,14 @@ void BrowserCommandController::OnProfileAiSubscriptionTierUpdated(
  
  bool BrowserCommandController::IsShowingMainUI() {
    return WindowFeatureController::From(browser_)->SupportsWindowFeature(
@@ -1526,11 +1711,11 @@ index c9ca880..390c116 100644
  
    // If we're exiting, send out the APP_TERMINATING notification to allow other
 diff --git a/chrome/browser/ui/browser_tabstrip.cc b/chrome/browser/ui/browser_tabstrip.cc
-index 4c0c8dd..4c19089 100644
+index 351ef28..72c694c 100644
 --- a/chrome/browser/ui/browser_tabstrip.cc
 +++ b/chrome/browser/ui/browser_tabstrip.cc
 @@ -29,6 +29,10 @@
- #include "ui/base/window_open_disposition.h"
+ #include "ui/base/page_transition_types.h"
  #include "url/gurl.h"
  
 +#if BUILDFLAG(ENABLE_CEF)
@@ -1551,11 +1736,11 @@ index 4c0c8dd..4c19089 100644
 +      browser, resolved_url,
 +      static_cast<ui::PageTransition>(ui::PAGE_TRANSITION_TYPED |
 +                                      ui::PAGE_TRANSITION_FROM_ADDRESS_BAR));
-   params.disposition = foreground ? WindowOpenDisposition::kNewForegroundTab
-                                   : WindowOpenDisposition::kNewBackgroundTab;
-   if (window_action) {
-@@ -111,6 +120,17 @@ content::WebContents* AddWebContents(
-   CHECK(disposition != WindowOpenDisposition::kCurrentTab,
+   params.disposition =
+       foreground ? ui::mojom::WindowOpenDisposition::kNewForegroundTab
+                  : ui::mojom::WindowOpenDisposition::kNewBackgroundTab;
+@@ -112,6 +121,17 @@ content::WebContents* AddWebContents(
+   CHECK(disposition != ui::mojom::WindowOpenDisposition::kCurrentTab,
          base::NotFatalUntil::M162);
  
 +#if BUILDFLAG(ENABLE_CEF)
@@ -1572,7 +1757,7 @@ index 4c0c8dd..4c19089 100644
    NavigateParams params(browser, std::move(new_contents));
    params.source_contents = source_contents;
    params.url = target_url;
-@@ -133,8 +153,9 @@ void CloseWebContents(BrowserWindowInterface* browser,
+@@ -134,8 +154,9 @@ void CloseWebContents(BrowserWindowInterface* browser,
                        content::WebContents* contents,
                        bool add_to_history) {
    int index = browser->GetTabStripModel()->GetIndexOfWebContents(contents);
@@ -1585,7 +1770,7 @@ index 4c0c8dd..4c19089 100644
    uint32_t close_types = TabCloseTypes::CLOSE_NONE;
    if (auto* data = TabCloseTypesData::FromWebContents(contents)) {
 diff --git a/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc b/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc
-index 517656e..66fe67a 100644
+index 38784d3..0f54970 100644
 --- a/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc
 +++ b/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc
 @@ -12,8 +12,10 @@
@@ -1612,7 +1797,7 @@ index 517656e..66fe67a 100644
      // The status bubble needs to be updated during INVALIDATE_TYPE_LOAD too,
      // but we do that asynchronously by not stripping INVALIDATE_TYPE_LOAD from
      // changed_flags.
-@@ -276,9 +282,11 @@ void BrowserUiController::NotifyTabUIChanged(tabs::TabInterface* tab,
+@@ -280,9 +286,11 @@ void BrowserUiController::NotifyTabUIChanged(tabs::TabInterface* tab,
  }
  
  std::vector<StatusBubble*> BrowserUiController::GetStatusBubbles() {
@@ -1625,7 +1810,7 @@ index 517656e..66fe67a 100644
    }
  
    // We hide the status bar for web apps windows as this matches native
-@@ -288,6 +296,16 @@ std::vector<StatusBubble*> BrowserUiController::GetStatusBubbles() {
+@@ -292,6 +300,16 @@ std::vector<StatusBubble*> BrowserUiController::GetStatusBubbles() {
        web_app::AppBrowserController::From(&*browser_);
    if (app_browser_controller &&
        !app_browser_controller->HasMinimalUiButtons()) {
@@ -1643,10 +1828,10 @@ index 517656e..66fe67a 100644
    }
  
 diff --git a/chrome/browser/ui/browser_window/internal/browser_window_features.cc b/chrome/browser/ui/browser_window/internal/browser_window_features.cc
-index 34efccf..d78974d 100644
+index f10746c..6db9a75 100644
 --- a/chrome/browser/ui/browser_window/internal/browser_window_features.cc
 +++ b/chrome/browser/ui/browser_window/internal/browser_window_features.cc
-@@ -12,6 +12,7 @@
+@@ -11,6 +11,7 @@
  #include "base/memory/ptr_util.h"
  #include "base/metrics/histogram_functions.h"
  #include "base/no_destructor.h"
@@ -1654,7 +1839,7 @@ index 34efccf..d78974d 100644
  #include "chrome/browser/actor/ui/actor_border_view_controller.h"
  #include "chrome/browser/actor/ui/actor_ui_window_controller.h"
  #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
-@@ -247,6 +248,17 @@
+@@ -264,6 +265,17 @@
  BrowserWindowFeatures::BrowserWindowFeatures() = default;
  BrowserWindowFeatures::~BrowserWindowFeatures() = default;
  
@@ -1672,7 +1857,7 @@ index 34efccf..d78974d 100644
  void BrowserWindowFeatures::Init(BrowserWindowInterface* browser) {
    brave_focus_mode_controller_ =
        CreateBraveFocusModeController(GetUserDataFactory(), browser);
-@@ -319,8 +331,8 @@ void BrowserWindowFeatures::Init(BrowserWindowInterface* browser) {
+@@ -336,8 +348,8 @@ void BrowserWindowFeatures::Init(BrowserWindowInterface* browser) {
            *browser, *browser, *browser->GetTabStripModel());
    window_feature_controller_ =
        GetUserDataFactory().CreateInstance<WindowFeatureController>(
@@ -1683,7 +1868,7 @@ index 34efccf..d78974d 100644
            BrowserInitState::From(browser)
                ->browser_window_create_params()
                .is_trusted_source,
-@@ -666,6 +678,9 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
+@@ -701,6 +713,9 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
    // Foundational state used throughout this function. Computed/assigned early
    // so the alphabetical sections below can rely on them.
    Profile* const profile = browser_->GetProfile();
@@ -1693,7 +1878,7 @@ index 34efccf..d78974d 100644
    BrowserView* const browser_view =
        BrowserView::GetBrowserViewForBrowser(browser);
    WebUIBrowserWindow* const webui_browser_window =
-@@ -733,18 +748,6 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
+@@ -768,18 +783,6 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
          std::make_unique<ContentsBorderController>(browser_view);
    }
  
@@ -1712,7 +1897,7 @@ index 34efccf..d78974d 100644
  #if BUILDFLAG(ENABLE_EXTENSIONS) && (BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC))
    if (browser_view) {
      if (!browser_->GetProfile()->IsOffTheRecord()) {
-@@ -795,7 +798,12 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
+@@ -834,7 +837,12 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
  
    // Must be after exclusive_access_manager_,
    // desktop_browser_window_capabilities_, and browser_ui_controller_.
@@ -1725,7 +1910,7 @@ index 34efccf..d78974d 100644
        browser, *exclusive_access_manager_, *browser_command_controller_,
        *unload_controller_, app_browser_controller_.get(),
        *BrowserWindow::FromBrowser(browser),
-@@ -943,7 +951,7 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
+@@ -984,7 +992,7 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
            *browser, browser, browser->GetTabStripModel(),
            browser->GetSessionID(), browser->GetType());
  
@@ -1734,7 +1919,7 @@ index 34efccf..d78974d 100644
        browser->GetType() == BrowserWindowInterface::Type::TYPE_APP) {
      toast_service_ =
          GetUserDataFactory().CreateInstance<ToastService>(*browser, browser);
-@@ -988,7 +996,7 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
+@@ -1035,7 +1043,7 @@ void BrowserWindowFeatures::InitPostWindowConstruction(
    // omnibox and a tab strip). By default most new features should be
    // instantiated in this block (please keep this list ordered without taking
    // into consideration buildflags, repeating buildflags is ok):
@@ -1743,7 +1928,7 @@ index 34efccf..d78974d 100644
      if (browser_view) {
        if (base::FeatureList::IsEnabled(features::kGlicActorUi)) {
          std::vector<std::pair<views::WebView*, ActorOverlayWebView*>>
-@@ -1148,6 +1156,38 @@ void BrowserWindowFeatures::InitPostBrowserViewConstruction(
+@@ -1216,6 +1224,38 @@ void BrowserWindowFeatures::InitPostBrowserViewConstruction(
        browser_view);
  }
  
@@ -1783,10 +1968,10 @@ index 34efccf..d78974d 100644
    // Tear down in reverse order of construction: embedder first, then
    // InitPostWindowConstruction, then Init. Within each section, members are
 diff --git a/chrome/browser/ui/browser_window/public/browser_window_features.h b/chrome/browser/ui/browser_window/public/browser_window_features.h
-index de0377c..73b4653 100644
+index 9012eb5..92396fb 100644
 --- a/chrome/browser/ui/browser_window/public/browser_window_features.h
 +++ b/chrome/browser/ui/browser_window/public/browser_window_features.h
-@@ -163,6 +163,9 @@ namespace content_settings {
+@@ -176,6 +176,9 @@ namespace content_settings {
  class CookieControlsController;
  }  // namespace content_settings
  
@@ -1796,7 +1981,7 @@ index de0377c..73b4653 100644
  namespace contextual_tasks {
  class ContextualTasksBrowserController;
  }  // namespace contextual_tasks
-@@ -276,6 +279,8 @@ class BrowserWindowFeatures {
+@@ -293,6 +296,8 @@ class BrowserWindowFeatures {
    BrowserWindowFeatures();
    ~BrowserWindowFeatures();
  
@@ -1805,7 +1990,7 @@ index de0377c..73b4653 100644
    BrowserWindowFeatures(const BrowserWindowFeatures&) = delete;
    BrowserWindowFeatures& operator=(const BrowserWindowFeatures&) = delete;
  
-@@ -292,6 +297,16 @@ class BrowserWindowFeatures {
+@@ -309,6 +314,16 @@ class BrowserWindowFeatures {
    // hierarchy in BrowserView.
    void InitPostBrowserViewConstruction(BrowserView* browser_view);
  
@@ -1823,7 +2008,7 @@ index de0377c..73b4653 100644
    void TearDownPreBrowserWindowDestruction();
  
 diff --git a/chrome/browser/ui/browser_window/public/browser_window_interface.h b/chrome/browser/ui/browser_window/public/browser_window_interface.h
-index 823da92..23959db 100644
+index 85b35e5..3d24d41 100644
 --- a/chrome/browser/ui/browser_window/public/browser_window_interface.h
 +++ b/chrome/browser/ui/browser_window/public/browser_window_interface.h
 @@ -9,6 +9,7 @@
@@ -1964,10 +2149,10 @@ index ec7a5fd..ba77275 100644
    runner_->Cancel();
  }
 diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
-index 3179b96..f0c119c 100644
+index 3e08071..64a51c7 100644
 --- a/chrome/browser/ui/navigator/browser_navigator.cc
 +++ b/chrome/browser/ui/navigator/browser_navigator.cc
-@@ -31,6 +31,7 @@
+@@ -34,6 +34,7 @@
  #include "chrome/browser/ui/browser_init_state.h"
  #include "chrome/browser/ui/browser_ui_controller/browser_ui_controller.h"
  #include "chrome/browser/ui/browser_window.h"
@@ -1975,7 +2160,7 @@ index 3179b96..f0c119c 100644
  #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
  #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
  #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
-@@ -387,6 +388,12 @@ std::tuple<BrowserWindowInterface*, int> GetBrowserAndTabForDisposition(
+@@ -401,6 +402,12 @@ std::tuple<BrowserWindowInterface*, int> GetBrowserAndTabForDisposition(
  
        browser_params.pip_options = pip_options;
  
@@ -1988,7 +2173,7 @@ index 3179b96..f0c119c 100644
        const ui::BaseWindow* const browser_window = params.browser->GetWindow();
        const gfx::NativeWindow native_window =
            browser_window ? browser_window->GetNativeWindow()
-@@ -605,7 +612,13 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
+@@ -619,7 +626,13 @@ std::unique_ptr<content::WebContents> CreateTargetContents(
    }
  #endif
  
@@ -2003,7 +2188,7 @@ index 3179b96..f0c119c 100644
  }
  
  }  // namespace
-@@ -1068,6 +1081,11 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
+@@ -1154,6 +1167,11 @@ base::WeakPtr<content::NavigationHandle> NavigateImpl(
      // navigation happens in a different tab to the link click.
      apps::SetLinkCapturingSourceDisposition(tab_to_insert->GetContents(),
                                              params->disposition);
@@ -2015,11 +2200,42 @@ index 3179b96..f0c119c 100644
    }
  
    if (params->source_contents == contents_to_navigate_or_insert) {
+diff --git a/chrome/browser/ui/permission_bubble/permission_prompt.h b/chrome/browser/ui/permission_bubble/permission_prompt.h
+index 6e9bba3..26f4c47 100644
+--- a/chrome/browser/ui/permission_bubble/permission_prompt.h
++++ b/chrome/browser/ui/permission_bubble/permission_prompt.h
+@@ -12,6 +12,13 @@ namespace content {
+ class WebContents;
+ }
+ 
++using CreatePermissionPromptFunctionPtr =
++    std::unique_ptr<permissions::PermissionPrompt> (*)(
++        content::WebContents* web_contents,
++        permissions::PermissionPrompt::Delegate* delegate,
++        bool* default_handling);
++void SetCreatePermissionPromptFunction(CreatePermissionPromptFunctionPtr);
++
+ // Factory function to create permission prompts for chrome.
+ std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
+     content::WebContents* web_contents,
+diff --git a/chrome/browser/ui/select_file_policy/chrome_select_file_policy.h b/chrome/browser/ui/select_file_policy/chrome_select_file_policy.h
+index 993b89d..d82becc 100644
+--- a/chrome/browser/ui/select_file_policy/chrome_select_file_policy.h
++++ b/chrome/browser/ui/select_file_policy/chrome_select_file_policy.h
+@@ -30,6 +30,8 @@ class ChromeSelectFilePolicy : public ui::SelectFilePolicy {
+   // Returns true if local state allows showing file pickers.
+   static bool FileSelectDialogsAllowed();
+ 
++  content::WebContents* source_contents() const { return source_contents_; }
++
+  private:
+   raw_ptr<content::WebContents, AcrossTasksDanglingUntriaged> source_contents_;
+ };
 diff --git a/chrome/browser/ui/tabs/public/tab_features.h b/chrome/browser/ui/tabs/public/tab_features.h
-index b6dafaa..6e72195 100644
+index 5f2894c..d892f84 100644
 --- a/chrome/browser/ui/tabs/public/tab_features.h
 +++ b/chrome/browser/ui/tabs/public/tab_features.h
-@@ -538,6 +538,9 @@ class TabFeatures {
+@@ -450,6 +450,9 @@ class TabFeatures {
  
   private:
    friend class BraveTabFeatures;
@@ -2030,18 +2246,18 @@ index b6dafaa..6e72195 100644
  
    // Returns the factory used to create owned components.
 diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
-index 5b0269f..f462dc2 100644
+index bc80913..fcd8f16 100644
 --- a/chrome/browser/ui/tabs/tab_features.cc
 +++ b/chrome/browser/ui/tabs/tab_features.cc
-@@ -13,6 +13,7 @@
+@@ -16,6 +16,7 @@
  #include "base/no_destructor.h"
  #include "base/task/sequenced_task_runner.h"
  #include "base/time/default_tick_clock.h"
 +#include "cef/libcef/features/features.h"
  #include "chrome/browser/actor/actor_keyed_service.h"
  #include "chrome/browser/actor/actor_surface_tab_helper.h"
- #include "chrome/browser/actor/actor_tab_data.h"
-@@ -424,7 +425,9 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+ #include "chrome/browser/actor/ui/actor_ui_tab_controller.h"
+@@ -429,7 +430,9 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
  
    // In tests you may want to disable TabFeatures initialization.
    // See tabs::TabModel::PreventFeatureInitializationForTesting
@@ -2051,7 +2267,7 @@ index 5b0269f..f462dc2 100644
  
    tab_subscriptions_.push_back(
        tab.RegisterWillDiscardContents(base::BindRepeating(
-@@ -481,6 +484,21 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+@@ -486,6 +489,21 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
  
    InitializePageLoadMetricsForWebContents(tab.GetContents());
  
@@ -2073,7 +2289,7 @@ index 5b0269f..f462dc2 100644
    // TODO(crbug.com/346148554): Do not create a SidePanelRegistry or
    // dependencies for non-normal browsers.
    side_panel_registry_ =
-@@ -535,9 +553,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+@@ -540,9 +558,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
              .CreateInstance<IntentPickerViewPageActionController>(tab, tab);
    }
  
@@ -2082,8 +2298,8 @@ index 5b0269f..f462dc2 100644
 -          .CreateInstance<FileSystemAccessPermissionRequestManager>(tab, tab);
    if (page_action_controller_->ActionExists(kActionShowFileSystemAccess)) {
      file_system_access_page_action_controller_ =
-         std::make_unique<FileSystemAccessPageActionController>(tab);
-@@ -888,8 +903,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+         GetUserDataFactory()
+@@ -923,8 +938,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
  
    tab_ui_helper_ = GetUserDataFactory().CreateInstance<TabUIHelper>(tab, tab);
  
@@ -2092,7 +2308,7 @@ index 5b0269f..f462dc2 100644
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
    desktop_session_duration_observer_ =
        metrics::DesktopSessionDurationObserver::MaybeCreate(tab.GetContents());
-@@ -981,10 +994,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+@@ -1022,10 +1035,6 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
    vr_tab_helper_ =
        GetUserDataFactory().CreateInstance<vr::VrTabHelper>(tab, tab);
  
@@ -2103,7 +2319,7 @@ index 5b0269f..f462dc2 100644
    child_tab_alert_helper_ =
        GetUserDataFactory().CreateInstance<ChildTabAlertHelper>(tab, tab);
  
-@@ -1120,6 +1129,10 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+@@ -1162,6 +1171,10 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
                  tab, tab, tab.GetContents());
    }
  #endif
@@ -2115,7 +2331,7 @@ index 5b0269f..f462dc2 100644
  #if BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
    captive_portal::CaptivePortalTabHelper::CreateForWebContents(
 diff --git a/chrome/browser/ui/tabs/tab_strip_api/tab_strip_model_impl/tab_strip_model_adapter_impl.cc b/chrome/browser/ui/tabs/tab_strip_api/tab_strip_model_impl/tab_strip_model_adapter_impl.cc
-index 672635e..42c8fa9 100644
+index 9613147..40495ba 100644
 --- a/chrome/browser/ui/tabs/tab_strip_api/tab_strip_model_impl/tab_strip_model_adapter_impl.cc
 +++ b/chrome/browser/ui/tabs/tab_strip_api/tab_strip_model_impl/tab_strip_model_adapter_impl.cc
 @@ -16,6 +16,8 @@
@@ -2141,10 +2357,10 @@ index 672635e..42c8fa9 100644
  }
  
 diff --git a/chrome/browser/ui/toolbar/app_menu_model.cc b/chrome/browser/ui/toolbar/app_menu_model.cc
-index 49ef721..0bb86ab 100644
+index 707f991..d92a597 100644
 --- a/chrome/browser/ui/toolbar/app_menu_model.cc
 +++ b/chrome/browser/ui/toolbar/app_menu_model.cc
-@@ -202,6 +202,10 @@
+@@ -204,6 +204,10 @@
  #include "chrome/browser/lifetime/scheduled_restart_manager.h"
  #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
  
@@ -2155,7 +2371,7 @@ index 49ef721..0bb86ab 100644
  using base::UserMetricsAction;
  using content::WebContents;
  
-@@ -795,18 +799,20 @@ FindAndEditSubMenuModel::FindAndEditSubMenuModel(
+@@ -827,22 +831,24 @@ FindAndEditSubMenuModel::FindAndEditSubMenuModel(
    AddItemWithStringIdAndVectorIcon(
        this, IDC_FIND, IDS_FIND,
        features::IsRoundedIconsEnabled() ? kFindInPageIcon : kSearchMenuOldIcon);
@@ -2171,6 +2387,10 @@ index 49ef721..0bb86ab 100644
 -                                   features::IsRoundedIconsEnabled()
 -                                       ? kContentPasteIcon
 -                                       : kPasteMenuOldIcon);
+-  SetElementIdentifierAt(GetIndexOfCommandId(IDC_CUT).value(),
+-                         AppMenuModel::kCutMenuItem);
+-  SetElementIdentifierAt(GetIndexOfCommandId(IDC_PASTE).value(),
+-                         AppMenuModel::kPasteMenuItem);
 +  if (delegate->IsCommandIdVisible(AppMenuModel::kEditMenuPlaceholder)) {
 +    AddSeparator(ui::NORMAL_SEPARATOR);
 +    AddItemWithStringIdAndVectorIcon(
@@ -2184,11 +2404,15 @@ index 49ef721..0bb86ab 100644
 +                                     features::IsRoundedIconsEnabled()
 +                                         ? kContentPasteIcon
 +                                         : kPasteMenuOldIcon);
++    SetElementIdentifierAt(GetIndexOfCommandId(IDC_CUT).value(),
++                           AppMenuModel::kCutMenuItem);
++    SetElementIdentifierAt(GetIndexOfCommandId(IDC_PASTE).value(),
++                           AppMenuModel::kPasteMenuItem);
 +  }
  }
  
  class SaveAndShareSubMenuModel : public ui::SimpleMenuModel {
-@@ -917,6 +923,57 @@ bool ArePromotionsEnabled() {
+@@ -953,6 +959,57 @@ bool ArePromotionsEnabled() {
    return local_state && local_state->GetBoolean(prefs::kPromotionsEnabled);
  }
  
@@ -2246,7 +2470,7 @@ index 49ef721..0bb86ab 100644
  }  // namespace
  
  ////////////////////////////////////////////////////////////////////////////////
-@@ -2052,7 +2109,7 @@ bool AppMenuModel::IsCommandIdChecked(int command_id) const {
+@@ -2099,7 +2156,7 @@ bool AppMenuModel::IsCommandIdChecked(int command_id) const {
    return false;
  }
  
@@ -2255,7 +2479,7 @@ index 49ef721..0bb86ab 100644
    GlobalError* error =
        GlobalErrorServiceFactory::GetForProfile(browser_->GetProfile())
            ->GetGlobalErrorByMenuItemCommandID(command_id);
-@@ -2072,6 +2129,30 @@ bool AppMenuModel::IsCommandIdEnabled(int command_id) const {
+@@ -2122,6 +2179,30 @@ bool AppMenuModel::IsCommandIdEnabled(int command_id) const {
    }
  }
  
@@ -2286,7 +2510,7 @@ index 49ef721..0bb86ab 100644
  bool AppMenuModel::IsCommandIdAlerted(int command_id) const {
    if (command_id == IDC_VIEW_PASSWORDS ||
        command_id == IDC_SHOW_PASSWORD_MANAGER) {
-@@ -2332,8 +2413,10 @@ void AppMenuModel::Build() {
+@@ -2387,8 +2468,10 @@ void AppMenuModel::Build() {
    SetElementIdentifierAt(GetIndexOfCommandId(IDC_CLEAR_BROWSING_DATA).value(),
                           kClearBrowsingDataMenuItem);
  
@@ -2299,7 +2523,7 @@ index 49ef721..0bb86ab 100644
    AddSeparator(ui::NORMAL_SEPARATOR);
  
    AddItemWithStringIdAndVectorIcon(
-@@ -2526,6 +2609,11 @@ void AppMenuModel::Build() {
+@@ -2580,6 +2663,11 @@ void AppMenuModel::Build() {
    }
  #endif  // !BUILDFLAG(IS_CHROMEOS)
  
@@ -2312,10 +2536,10 @@ index 49ef721..0bb86ab 100644
  }
  
 diff --git a/chrome/browser/ui/toolbar/app_menu_model.h b/chrome/browser/ui/toolbar/app_menu_model.h
-index 0278148..601a216 100644
+index 4f38f4d..08276d3 100644
 --- a/chrome/browser/ui/toolbar/app_menu_model.h
 +++ b/chrome/browser/ui/toolbar/app_menu_model.h
-@@ -342,6 +342,7 @@ class AppMenuModel : public ui::SimpleMenuModel,
+@@ -352,6 +352,7 @@ class AppMenuModel : public ui::SimpleMenuModel,
    void ExecuteCommand(int command_id, int event_flags) override;
    bool IsCommandIdChecked(int command_id) const override;
    bool IsCommandIdEnabled(int command_id) const override;
@@ -2323,7 +2547,7 @@ index 0278148..601a216 100644
    bool IsCommandIdAlerted(int command_id) const override;
    bool GetAcceleratorForCommandId(int command_id,
                                    ui::Accelerator* accelerator) const override;
-@@ -381,6 +382,8 @@ class AppMenuModel : public ui::SimpleMenuModel,
+@@ -394,6 +395,8 @@ class AppMenuModel : public ui::SimpleMenuModel,
    void LogSafetyHubInteractionMetrics(safety_hub::SafetyHubModuleType sh_module,
                                        int event_flags);
  
@@ -2333,7 +2557,7 @@ index 0278148..601a216 100644
    // Adds the "Relaunch later..." menu item if a pending update is eligible for
    // scheduled restart. Returns whether the menu item was added.
 diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc
-index 7e36ae8..b5634ca 100644
+index 90152b0..7969e2c 100644
 --- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc
 +++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_linux.cc
 @@ -9,6 +9,7 @@
@@ -2341,10 +2565,10 @@ index 7e36ae8..b5634ca 100644
  #include "base/no_destructor.h"
  #include "build/build_config.h"
 +#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/themes/theme_service_aura_linux.h"
  #include "chrome/browser/ui/browser_init_state.h"
  #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
- #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
-@@ -183,7 +184,10 @@ void BrowserDesktopWindowTreeHostLinux::UpdateFrameHints() {
+@@ -211,7 +212,10 @@ void BrowserDesktopWindowTreeHostLinux::UpdateFrameHints() {
    if (ui::OzonePlatform::GetInstance()->IsWindowCompositingSupported()) {
      // Set the opaque region.
      std::vector<gfx::Rect> opaque_region;
@@ -2357,7 +2581,7 @@ index 7e36ae8..b5634ca 100644
            views::GetRestoredOpaqueRegion(view->GetRestoredClipRegion(), scale,
                                           view->GetTranslucentTopAreaHeight());
 diff --git a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
-index 234e7a3..8998b8d 100644
+index 3519817..e0dc30a 100644
 --- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
 +++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
 @@ -20,6 +20,7 @@
@@ -2368,8 +2592,8 @@ index 234e7a3..8998b8d 100644
  #include "chrome/browser/profiles/profile_avatar_icon_util.h"
  #include "chrome/browser/profiles/profile_manager.h"
  #include "chrome/browser/themes/theme_service.h"
-@@ -544,6 +545,10 @@ bool BrowserDesktopWindowTreeHostWin::ShouldUseNativeFrame() const {
- bool BrowserDesktopWindowTreeHostWin::ShouldWindowContentsBeTransparent()
+@@ -544,6 +545,10 @@ bool BrowserDesktopWindowTreeHostWin_ChromiumImpl::ShouldUseNativeFrame() const
+ bool BrowserDesktopWindowTreeHostWin_ChromiumImpl::ShouldWindowContentsBeTransparent()
      const {
    CHECK(browser_view_);
 +  if (PictureInPictureWindowManager::IsTransparentDocumentPictureInPicture(
@@ -2380,18 +2604,18 @@ index 234e7a3..8998b8d 100644
  }
  
 diff --git a/chrome/browser/ui/views/frame/browser_view.cc b/chrome/browser/ui/views/frame/browser_view.cc
-index dbd08af..ef3a54b 100644
+index 928ebb5..1199655 100644
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -55,6 +55,7 @@
- #include "chrome/browser/feature_engagement/tracker_factory.h"
+@@ -54,6 +54,7 @@
  #include "chrome/browser/glic/public/features.h"
  #include "chrome/browser/headless/headless_mode_util.h"
+ #include "chrome/browser/history/history_service_factory.h"
 +#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
- #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager_uma_helper.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/profiles/profile_attributes_entry.h"
-@@ -422,6 +423,10 @@
+@@ -417,6 +418,10 @@
  #undef LoadAccelerators
  #endif
  
@@ -2402,18 +2626,15 @@ index dbd08af..ef3a54b 100644
  using base::UserMetricsAction;
  using content::WebContents;
  using input::NativeWebKeyboardEvent;
-@@ -899,11 +904,21 @@ class BrowserView::PipExclusionObserverImpl
+@@ -669,8 +674,19 @@ class BrowserView::PipExclusionObserverImpl
  ///////////////////////////////////////////////////////////////////////////////
  // BrowserView, public:
  
 +BrowserView::BrowserView() : BrowserView(nullptr) {}
 +
  BrowserView::BrowserView(BrowserWindowInterface* browser)
-     : views::ClientView(nullptr, nullptr),
-       exclusive_access_context_(
--          std::make_unique<ExclusiveAccessContextImpl>(*this)),
--      browser_(browser) {
-+          std::make_unique<ExclusiveAccessContextImpl>(*this)) {
+-    : views::ClientView(nullptr, nullptr), browser_(browser) {
++    : views::ClientView(nullptr, nullptr) {
 +  if (browser) {
 +    InitBrowser(browser);
 +  }
@@ -2426,7 +2647,7 @@ index dbd08af..ef3a54b 100644
    if (auto* manager = InitialWebUIWindowMetricsManager::From(browser_.get())) {
      manager->OnBrowserWindowCreated();
    }
-@@ -931,7 +946,8 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -701,7 +717,8 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
      SetCanMinimize(false);
      SetCanMaximize(false);
      SetCanFullscreen(false);
@@ -2436,7 +2657,7 @@ index dbd08af..ef3a54b 100644
    } else {
      SetCanResize(
          BrowserInitState::From(&*browser_)->create_params().can_resize);
-@@ -955,8 +971,16 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -725,8 +742,16 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
    top_container_ = AddChildView(std::make_unique<TopContainerView>(this));
    top_container_insertion_index_ = GetIndexOf(top_container_.get());
  
@@ -2455,7 +2676,7 @@ index dbd08af..ef3a54b 100644
  
    top_container_separator_ = top_container_->AddChildView(
        ContentsSeparator::CreateContentsSeparator());
-@@ -1123,6 +1147,10 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
+@@ -892,6 +917,10 @@ BrowserView::BrowserView(BrowserWindowInterface* browser)
  }
  
  BrowserView::~BrowserView() {
@@ -2466,7 +2687,7 @@ index dbd08af..ef3a54b 100644
    // Remove the layout manager to avoid dangling. This needs to be earlier than
    // other cleanups that destroy views referenced in the layout manager.
    SetLayoutManager(nullptr);
-@@ -1137,7 +1165,10 @@ BrowserView::~BrowserView() {
+@@ -906,7 +935,10 @@ BrowserView::~BrowserView() {
  
    // All the tabs should have been destroyed already. If we were closed by the
    // OS with some tabs than the BrowserNativeWidget should have destroyed them.
@@ -2478,7 +2699,7 @@ index dbd08af..ef3a54b 100644
  
    // Stop the animation timer explicitly here to avoid running it in a nested
    // message loop, which may run by Browser destructor.
-@@ -1236,7 +1267,7 @@ void BrowserView::SetDisableRevealerDelayForTesting(bool disable) {
+@@ -1005,7 +1037,7 @@ void BrowserView::SetDisableRevealerDelayForTesting(bool disable) {
    g_disable_revealer_delay_for_testing = disable;
  }
  
@@ -2487,7 +2708,7 @@ index dbd08af..ef3a54b 100644
    gfx::Rect contents_bounds = multi_contents_view_->ConvertRectToWidget(
        multi_contents_view_->GetLocalBounds());
  
-@@ -1258,6 +1289,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
+@@ -1027,6 +1059,16 @@ gfx::Rect BrowserView::GetFindBarBoundingBox() const {
    return multi_contents_view_->GetMirroredRect(contents_bounds);
  }
  
@@ -2504,7 +2725,7 @@ index dbd08af..ef3a54b 100644
  ClientFrameElementInfo BrowserView::GetFrameElementInfo() const {
    // We want to return tabstrip_->height(), but we might be called in the midst
    // of layout, when that hasn't yet been updated to reflect the current state.
-@@ -1986,6 +2027,27 @@ gfx::Point BrowserView::GetThemeOffsetFromBrowserView() const {
+@@ -1795,6 +1837,27 @@ gfx::Point BrowserView::GetThemeOffsetFromBrowserView() const {
        ThemeProperties::kFrameHeightAboveTabs - browser_view_origin.y());
  }
  
@@ -2532,7 +2753,7 @@ index dbd08af..ef3a54b 100644
  bool BrowserView::IsLoadingAnimationRunning() const {
    return !loading_animation_start_.is_null();
  }
-@@ -3215,6 +3277,9 @@ ShowTranslateBubbleResult BrowserView::ShowTranslateBubble(
+@@ -3066,6 +3129,9 @@ ShowTranslateBubbleResult BrowserView::ShowTranslateBubble(
  
  DownloadBubbleUIController* BrowserView::GetDownloadBubbleUIController() {
  #if !BUILDFLAG(IS_CHROMEOS)
@@ -2542,7 +2763,7 @@ index dbd08af..ef3a54b 100644
    if (auto* download_controller =
            DownloadToolbarUIController::From(browser_.get())) {
      return download_controller->bubble_controller();
-@@ -4139,7 +4204,10 @@ bool BrowserView::GetSavedWindowPlacement(
+@@ -4027,7 +4093,10 @@ bool BrowserView::GetSavedWindowPlacement(
  }
  
  views::View* BrowserView::GetContentsView() {
@@ -2554,7 +2775,7 @@ index dbd08af..ef3a54b 100644
  }
  
  views::ClientView* BrowserView::CreateClientView(views::Widget* widget) {
-@@ -4317,9 +4385,22 @@ void BrowserView::DeleteBrowserWindow() {
+@@ -4205,9 +4274,22 @@ void BrowserView::DeleteBrowserWindow() {
    // before the frame is destroyed to mitigate UAF risk.
    browser_widget_->SaveWindowPlacementIfNeeded();
  
@@ -2580,7 +2801,7 @@ index dbd08af..ef3a54b 100644
  }
  
  void BrowserView::SetForceShowBookmarkBarFlag(
-@@ -4562,12 +4643,39 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
+@@ -4449,12 +4531,39 @@ void BrowserView::GetAccessiblePanes(std::vector<views::View*>* panes) {
  bool BrowserView::ShouldDescendIntoChildForEventHandling(
      gfx::NativeView child,
      const gfx::Point& location) {
@@ -2622,7 +2843,7 @@ index dbd08af..ef3a54b 100644
      gfx::Point point_in_browser_view_coords(location);
      views::View::ConvertPointToTarget(GetWidget()->GetRootView(), this,
                                        &point_in_browser_view_coords);
-@@ -4580,9 +4688,8 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
+@@ -4467,9 +4576,8 @@ bool BrowserView::ShouldDescendIntoChildForEventHandling(
  
      // Draggable regions should be ignored for clicks into any browser view's
      // owned widgets, for example alerts, permission prompts or find bar.
@@ -2634,7 +2855,7 @@ index dbd08af..ef3a54b 100644
             WidgetOwnedByAnchorContainsPoint(point_in_browser_view_coords);
    }
  
-@@ -4937,7 +5044,9 @@ void BrowserView::Layout(PassKey) {
+@@ -4829,7 +4937,9 @@ void BrowserView::Layout(PassKey) {
    LayoutSuperclass<views::View>(this);
  
    // TODO(jamescook): Why was this in the middle of layout code?
@@ -2644,8 +2865,8 @@ index dbd08af..ef3a54b 100644
 +      cef::BrowserForBWI(browser_.get())->toolbar_overridden());
    GetFrameView()->UpdateMinimumSize();
  
-   if (omnibox::IsWebUIOmniboxInBrowserViewEnabled()) {
-@@ -5230,6 +5339,16 @@ void BrowserView::AddedToWidget() {
+   // Some of the situations when the BrowserView is laid out are:
+@@ -5100,6 +5210,16 @@ void BrowserView::AddedToWidget() {
    fallback_popup_anchor_ = std::make_unique<views::ViewSubregionAnchor>(
        kFallbackPopupAnchorElementId, *this);
  
@@ -2660,9 +2881,9 @@ index dbd08af..ef3a54b 100644
 +  }
 +
    initialized_ = true;
- }
- 
-@@ -6151,6 +6270,13 @@ void BrowserView::FrameColorsChanged() {
+   // `View::AddChildViewAtImpl()` runs `PropagateThemeChanged()` before
+   // `AddedToWidget()`, so the initial `OnThemeChanged()` returned early before
+@@ -6137,6 +6257,13 @@ void BrowserView::FrameColorsChanged() {
      web_app_window_title_->SetBackgroundColor(frame_color);
      web_app_window_title_->SetEnabledColor(caption_color);
    }
@@ -2677,10 +2898,10 @@ index dbd08af..ef3a54b 100644
  }
  
 diff --git a/chrome/browser/ui/views/frame/browser_view.h b/chrome/browser/ui/views/frame/browser_view.h
-index 7d08113..6c06c80 100644
+index caf819e..13b9062 100644
 --- a/chrome/browser/ui/views/frame/browser_view.h
 +++ b/chrome/browser/ui/views/frame/browser_view.h
-@@ -151,7 +151,9 @@ class BrowserView : public BraveBrowserWindow,
+@@ -151,7 +151,9 @@ class BrowserView : public BrowserWindow,
    // locate this object using just the handle.
    static constexpr char kBrowserViewKey[] = "__BROWSER_VIEW__";
  
@@ -2690,7 +2911,7 @@ index 7d08113..6c06c80 100644
    BrowserView(const BrowserView&) = delete;
    BrowserView& operator=(const BrowserView&) = delete;
    ~BrowserView() override;
-@@ -829,10 +831,16 @@ class BrowserView : public BraveBrowserWindow,
+@@ -833,10 +835,16 @@ class BrowserView : public BrowserWindow,
    bool IsLockedFullscreen() const;
  #endif
  
@@ -2707,10 +2928,10 @@ index 7d08113..6c06c80 100644
 +
   private:
    friend class BraveBrowserView;
-   // Do not friend BrowserViewLayout. Use the BrowserViewLayoutDelegate
-@@ -1092,11 +1100,13 @@ class BrowserView : public BraveBrowserWindow,
-   class ExclusiveAccessContextImpl;
-   std::unique_ptr<ExclusiveAccessContextImpl> exclusive_access_context_;
+   friend class BrowserViewExclusiveAccessContext;
+@@ -1095,11 +1103,13 @@ class BrowserView : public BrowserWindow,
+   // `frame_timing_details` contains the paint timing information of the frame.
+   void OnFirstPresentation(const viz::FrameTimingDetails& frame_timing_details);
  
 +  gfx::Rect GetFindBarBoundingBoxImpl() const;
 +
@@ -2724,10 +2945,10 @@ index 7d08113..6c06c80 100644
    base::CallbackListSubscription chip_visibility_subscription_;
  
 diff --git a/chrome/browser/ui/views/frame/browser_widget.cc b/chrome/browser/ui/views/frame/browser_widget.cc
-index df70a8b..756dad6 100644
+index a4fd91f..452a6b8 100644
 --- a/chrome/browser/ui/views/frame/browser_widget.cc
 +++ b/chrome/browser/ui/views/frame/browser_widget.cc
-@@ -12,6 +12,7 @@
+@@ -13,6 +13,7 @@
  #include "base/metrics/user_metrics.h"
  #include "build/build_config.h"
  #include "chrome/browser/app_mode/app_mode_utils.h"
@@ -2735,7 +2956,7 @@ index df70a8b..756dad6 100644
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/themes/custom_theme_supplier.h"
  #include "chrome/browser/themes/theme_service.h"
-@@ -100,16 +101,29 @@ bool IsUsingLinuxSystemTheme(Profile* profile) {
+@@ -102,16 +103,29 @@ bool IsUsingLinuxSystemTheme(Profile* profile) {
  ////////////////////////////////////////////////////////////////////////////////
  // BrowserWidget, public:
  
@@ -2766,7 +2987,7 @@ index df70a8b..756dad6 100644
  BrowserWidget::~BrowserWidget() {
    set_widget_closed();
  
-@@ -128,7 +142,11 @@ BrowserWidget::~BrowserWidget() {
+@@ -130,7 +144,11 @@ BrowserWidget::~BrowserWidget() {
    // Do this here and not in ~BrowserView() as BrowserWindowFeatures may attempt
    // to read state on the BrowserWidget as they undergo destruction, and
    // BrowserWidget state is destroyed at the end of this scope.
@@ -2779,9 +3000,9 @@ index df70a8b..756dad6 100644
  }
  
  void BrowserWidget::InitBrowserWidget() {
-@@ -216,6 +234,20 @@ void BrowserWidget::InitBrowserWidget() {
-     }
+@@ -232,6 +250,20 @@ void BrowserWidget::InitBrowserWidget() {
    }
+ #endif
  
 +#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
 +  // Local CEF experiment: preserve per-pixel alpha without recreating PiP.
@@ -2799,8 +3020,8 @@ index df70a8b..756dad6 100644
 +
    Init(std::move(params));
  
- #if BUILDFLAG(IS_LINUX)
-@@ -244,6 +276,8 @@ void BrowserWidget::GetWindowPlacement(
+   // A window that is shown maximized is mapped with the bounds passed to
+@@ -278,6 +310,8 @@ void BrowserWidget::GetWindowPlacement(
      ui::mojom::WindowShowState* show_state) const {
    if (browser_native_widget_) {
      browser_native_widget_->GetWindowPlacement(bounds, show_state);
@@ -2809,7 +3030,7 @@ index df70a8b..756dad6 100644
    }
  }
  
-@@ -376,6 +410,9 @@ ui::ColorProviderKey::ThemeInitializerSupplier* BrowserWidget::GetCustomTheme()
+@@ -417,6 +451,9 @@ ui::ColorProviderKey::ThemeInitializerSupplier* BrowserWidget::GetCustomTheme()
  }
  
  void BrowserWidget::OnNativeWidgetWorkspaceChanged() {
@@ -2819,7 +3040,7 @@ index df70a8b..756dad6 100644
    chrome::SaveWindowWorkspace(browser_view_->browser(), GetWorkspace());
    chrome::SaveWindowVisibleOnAllWorkspaces(browser_view_->browser(),
                                             IsVisibleOnAllWorkspaces());
-@@ -537,6 +574,13 @@ void BrowserWidget::SelectNativeTheme() {
+@@ -596,6 +633,13 @@ void BrowserWidget::SelectNativeTheme() {
      return;
    }
  
@@ -2833,7 +3054,7 @@ index df70a8b..756dad6 100644
    // Ignore the system theme for web apps with window-controls-overlay as the
    // display_override so the web contents can blend with the overlay by using
    // the developer-provided theme color for a better experience. Context:
-@@ -551,17 +595,23 @@ void BrowserWidget::SelectNativeTheme() {
+@@ -610,17 +654,23 @@ void BrowserWidget::SelectNativeTheme() {
  }
  
  void BrowserWidget::OnTouchUiChanged() {
@@ -2868,7 +3089,7 @@ index df70a8b..756dad6 100644
    }
    GetRootView()->InvalidateLayout();
  }
-@@ -594,6 +644,9 @@ bool BrowserWidget::RegenerateFrameOnThemeChange(
+@@ -653,6 +703,9 @@ bool BrowserWidget::RegenerateFrameOnThemeChange(
  }
  
  bool BrowserWidget::IsIncognitoBrowser() const {
@@ -2879,7 +3100,7 @@ index df70a8b..756dad6 100644
  }
  
 diff --git a/chrome/browser/ui/views/frame/browser_widget.h b/chrome/browser/ui/views/frame/browser_widget.h
-index 5e06740..4c8398f 100644
+index 99221be..3441aed 100644
 --- a/chrome/browser/ui/views/frame/browser_widget.h
 +++ b/chrome/browser/ui/views/frame/browser_widget.h
 @@ -58,6 +58,7 @@ enum class TabDragKind {
@@ -2899,9 +3120,9 @@ index 5e06740..4c8398f 100644
  
    // views::Widget:
    views::internal::RootView* CreateRootView() override;
-@@ -132,11 +133,21 @@ class BrowserWidget : public views::Widget,
-   virtual void SetTabDragKind(TabDragKind tab_drag_kind);
-   TabDragKind tab_drag_kind() const { return tab_drag_kind_; }
+@@ -154,11 +155,21 @@ class BrowserWidget : public views::Widget,
+   base::CallbackListSubscription RegisterTabDraggingStatusChanged(
+       TabDraggingStatusChangedCallback callback);
  
 +  BrowserView* browser_view() const { return browser_view_.get(); }
 +
@@ -2921,7 +3142,7 @@ index 5e06740..4c8398f 100644
   private:
    friend class BraveBrowserWidget;
    const ui::ThemeProvider* GetBaseThemeProvider() const;
-@@ -146,11 +157,6 @@ class BrowserWidget : public views::Widget,
+@@ -168,11 +179,6 @@ class BrowserWidget : public views::Widget,
    // Callback for MenuRunner.
    void OnMenuClosed();
  
@@ -2934,7 +3155,7 @@ index 5e06740..4c8398f 100644
    // regenerated.
    bool RegenerateFrameOnThemeChange(BrowserThemeChangeType theme_change_type);
 diff --git a/chrome/browser/ui/views/frame/contents_web_view.cc b/chrome/browser/ui/views/frame/contents_web_view.cc
-index 184614e..4dd7db0 100644
+index 184614e..e4d0804 100644
 --- a/chrome/browser/ui/views/frame/contents_web_view.cc
 +++ b/chrome/browser/ui/views/frame/contents_web_view.cc
 @@ -6,8 +6,10 @@
@@ -2952,7 +3173,7 @@ index 184614e..4dd7db0 100644
  
    UpdateIsBlockedByModal();
  
-+#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
++#if !BUILDFLAG(IS_CHROMEOS)
 +  if (GetWidget() &&
 +      PictureInPictureWindowManager::IsTransparentDocumentPictureInPicture(
 +          web_contents->GetPictureInPictureOptions())) {
@@ -2984,10 +3205,10 @@ index 184614e..4dd7db0 100644
        is_letterboxing() ? kColorWebContentsBackgroundLetterboxing
                          : kColorWebContentsBackground);
 diff --git a/chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc b/chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc
-index 57aaf30..77fb613 100644
+index d97dc10..f3d5d85 100644
 --- a/chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc
 +++ b/chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.cc
-@@ -183,8 +183,7 @@ HorizontalTabStripRegionViewOld::HorizontalTabStripRegionViewOld(
+@@ -197,8 +197,7 @@ HorizontalTabStripRegionViewOld::HorizontalTabStripRegionViewOld(
  
    // Add and configure the TabStripComboButton.
    std::unique_ptr<TabStripActionContainer> tab_strip_action_container;
@@ -2998,7 +3219,7 @@ index 57aaf30..77fb613 100644
      // (e.g., sign-in status, enterprise policies, recoverable errors).
      // We instantiate the action container if the profile is eligible (even if
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_layout.cc b/chrome/browser/ui/views/frame/layout/browser_view_layout.cc
-index 08df6d9..e032fdd 100644
+index ce88191..c4b0ba2 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout.cc
 @@ -24,6 +24,10 @@
@@ -3056,10 +3277,10 @@ index 08df6d9..e032fdd 100644
  }
  
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_layout.h b/chrome/browser/ui/views/frame/layout/browser_view_layout.h
-index c84c47a..a2bb1d2 100644
+index 216e637..aaa1daa 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout.h
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout.h
-@@ -136,6 +136,8 @@ class BrowserViewLayout : public views::LayoutManager {
+@@ -141,6 +141,8 @@ class BrowserViewLayout : public views::LayoutManager {
      return views_.side_panel_animation_content;
    }
  
@@ -3069,10 +3290,10 @@ index c84c47a..a2bb1d2 100644
    gfx::Size GetPreferredSize(
        const views::View* host,
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
-index 2d92bee..d6a13fe 100644
+index 68028aa..627633c 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate.h
-@@ -46,6 +46,7 @@ class BrowserViewLayoutDelegate {
+@@ -47,6 +47,7 @@ class BrowserViewLayoutDelegate {
        bool use_browser_bounds) const = 0;
    virtual WindowState GetBrowserWindowState() const = 0;
    virtual views::LayoutAlignment GetWindowTitleAlignment() const = 0;
@@ -3081,10 +3302,10 @@ index 2d92bee..d6a13fe 100644
    virtual bool IsBookmarkBarVisible() const = 0;
    virtual bool IsInfobarVisible() const = 0;
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
-index f9d0dfe..a1d1bb1 100644
+index cd7f8d4..c98dea2 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
-@@ -35,19 +35,23 @@
+@@ -36,19 +36,23 @@
  #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
  #endif
  
@@ -3118,7 +3339,7 @@ index f9d0dfe..a1d1bb1 100644
  }
  BrowserViewLayoutDelegateImpl::~BrowserViewLayoutDelegateImpl() = default;
  
-@@ -148,6 +152,15 @@ views::LayoutAlignment BrowserViewLayoutDelegateImpl::GetWindowTitleAlignment()
+@@ -149,6 +153,15 @@ views::LayoutAlignment BrowserViewLayoutDelegateImpl::GetWindowTitleAlignment()
    return GetFrameView()->GetWindowTitleAlignment();
  }
  
@@ -3135,7 +3356,7 @@ index f9d0dfe..a1d1bb1 100644
    return browser_view_->IsToolbarVisible();
  }
 diff --git a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h
-index 801ef97..5a0f34d 100644
+index 9113b33..6788f26 100644
 --- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h
 +++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h
 @@ -30,6 +30,7 @@ class BrowserViewLayoutDelegateImpl : public BrowserViewLayoutDelegate {
@@ -3185,7 +3406,7 @@ index 144e42b..86e791b 100644
  
  int BrowserViewLayoutImpl::GetDialogBottom(const ProposedLayout& layout) const {
 diff --git a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.cc b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.cc
-index 454bc05..a66a123 100644
+index aae263c..75936a2 100644
 --- a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.cc
 +++ b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view.cc
 @@ -28,6 +28,7 @@
@@ -3196,11 +3417,10 @@ index 454bc05..a66a123 100644
  #include "chrome/grit/generated_resources.h"
  #include "components/omnibox/browser/location_bar_model_impl.h"
  #include "components/vector_icons/vector_icons.h"
-@@ -74,6 +75,11 @@
- #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
- #include "extensions/common/constants.h"
- #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
-+
+@@ -74,6 +75,10 @@
+ #include "ui/aura/window.h"
+ #endif
+ 
 +#if BUILDFLAG(ENABLE_CEF)
 +#include "ui/views/controls/webview/webview.h"
 +#endif
@@ -3208,7 +3428,7 @@ index 454bc05..a66a123 100644
  namespace {
  
  constexpr int kWindowIconImageSize = 16;
-@@ -354,6 +360,12 @@ PictureInPictureBrowserFrameView::PictureInPictureBrowserFrameView(
+@@ -349,6 +354,12 @@ PictureInPictureBrowserFrameView::PictureInPictureBrowserFrameView(
        PictureInPictureWindowManager::GetInstance()->ClearCachedBounds();
      }
    }
@@ -3221,7 +3441,7 @@ index 454bc05..a66a123 100644
  }
  
  PictureInPictureBrowserFrameView::~PictureInPictureBrowserFrameView() {
-@@ -462,18 +474,42 @@ gfx::Rect PictureInPictureBrowserFrameView::GetWindowBoundsForClientBounds(
+@@ -457,18 +468,42 @@ gfx::Rect PictureInPictureBrowserFrameView::GetWindowBoundsForClientBounds(
  
  int PictureInPictureBrowserFrameView::NonClientHitTest(
      const gfx::Point& point) {
@@ -3272,7 +3492,7 @@ index 454bc05..a66a123 100644
  
    // Allow dragging and resizing the window.
    int window_component = GetHTComponentForFrame(
-@@ -538,7 +574,8 @@ void PictureInPictureBrowserFrameView::Layout(PassKey) {
+@@ -535,7 +570,8 @@ void PictureInPictureBrowserFrameView::Layout(PassKey) {
    gfx::Rect content_area = GetLocalBounds();
    content_area.Inset(FrameBorderInsets());
    gfx::Rect top_bar = content_area;
@@ -3282,7 +3502,7 @@ index 454bc05..a66a123 100644
    top_bar_container_view_->SetBoundsRect(top_bar);
  #if !BUILDFLAG(IS_ANDROID)
    if (auto_pip_setting_overlay_) {
-@@ -1030,7 +1067,8 @@ gfx::Insets PictureInPictureBrowserFrameView::FrameBorderInsets() const {
+@@ -1062,7 +1098,8 @@ gfx::Insets PictureInPictureBrowserFrameView::FrameBorderInsets() const {
  }
  
  int PictureInPictureBrowserFrameView::GetTopAreaHeight() const {
@@ -3293,7 +3513,7 @@ index 454bc05..a66a123 100644
  
  gfx::Size PictureInPictureBrowserFrameView::GetNonClientViewAreaSize() const {
 diff --git a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.cc b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.cc
-index af6377d..34951f6 100644
+index 3d19de1..5e63f6b 100644
 --- a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.cc
 +++ b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.cc
 @@ -4,6 +4,7 @@
@@ -3302,9 +3522,9 @@ index af6377d..34951f6 100644
  
 +#include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
  #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_aura_linux.h"
  #include "chrome/browser/themes/theme_service_factory.h"
- #include "chrome/browser/ui/color/chrome_color_id.h"
-@@ -130,6 +131,17 @@ gfx::Rect PictureInPictureBrowserFrameViewLinux::GetHitRegion() const {
+@@ -136,6 +137,17 @@ gfx::Rect PictureInPictureBrowserFrameViewLinux::GetHitRegion() const {
  // views::View implementations:
  
  void PictureInPictureBrowserFrameViewLinux::OnPaint(gfx::Canvas* canvas) {
@@ -3320,9 +3540,9 @@ index af6377d..34951f6 100644
 +  }
 +
    // Draw the PiP window frame borders and shadows, including the top bar
-   // background.
-   if (window_frame_provider_) {
-@@ -160,6 +172,9 @@ void PictureInPictureBrowserFrameViewLinux::OnPaint(gfx::Canvas* canvas) {
+   // background. Maximized and fullscreen windows have no frame border or
+   // shadow; only the top bar background is drawn.
+@@ -183,6 +195,9 @@ void PictureInPictureBrowserFrameViewLinux::OnWidgetShowStateChanged(
  }
  
  bool PictureInPictureBrowserFrameViewLinux::ShouldDrawFrameShadow() const {
@@ -3332,7 +3552,7 @@ index af6377d..34951f6 100644
    return static_cast<BrowserNativeWidgetAuraLinux*>(
               browser_widget()->browser_native_widget())
        ->ShouldDrawRestoredFrameShadow();
-@@ -168,11 +183,23 @@ bool PictureInPictureBrowserFrameViewLinux::ShouldDrawFrameShadow() const {
+@@ -191,11 +206,23 @@ bool PictureInPictureBrowserFrameViewLinux::ShouldDrawFrameShadow() const {
  ///////////////////////////////////////////////////////////////////////////////
  // PictureInPictureBrowserFrameView: implementations:
  
@@ -3353,14 +3573,14 @@ index af6377d..34951f6 100644
 +  if (IsTransparent()) {
 +    return gfx::Insets();
 +  }
-   if (window_frame_provider_) {
-     const auto insets = window_frame_provider_->GetFrameThicknessDip();
-     const bool tiled = browser_widget()->tiled();
+   // Like the regular browser frame, maximized and fullscreen windows have no
+   // frame border. BrowserDesktopWindowTreeHostLinux::CalculateInsetsInDIP()
+   // also drops the insets from the window geometry in these states.
 diff --git a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.h b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.h
-index b694cb7..edc3c8c 100644
+index 7c29993..bb6e9a4 100644
 --- a/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.h
 +++ b/chrome/browser/ui/views/frame/picture_in_picture_browser_frame_view_linux.h
-@@ -49,6 +49,9 @@ class PictureInPictureBrowserFrameViewLinux
+@@ -52,6 +52,9 @@ class PictureInPictureBrowserFrameViewLinux
    // Returns whether a client-side shadow should be drawn for the window.
    bool ShouldDrawFrameShadow() const;
  
@@ -3370,11 +3590,26 @@ index b694cb7..edc3c8c 100644
   protected:
    // PictureInPictureBrowserFrameView:
    gfx::Insets ResizeBorderInsets() const override;
+diff --git a/chrome/browser/ui/views/incognito_clear_browsing_data_dialog.cc b/chrome/browser/ui/views/incognito_clear_browsing_data_dialog.cc
+index 4d415d8..0406fbb 100644
+--- a/chrome/browser/ui/views/incognito_clear_browsing_data_dialog.cc
++++ b/chrome/browser/ui/views/incognito_clear_browsing_data_dialog.cc
+@@ -34,7 +34,9 @@ IncognitoClearBrowsingDataDialog::IncognitoClearBrowsingDataDialog(
+   CHECK(incognito_profile_, base::NotFatalUntil::M162);
+   // TODO(crbug.com/587127122): CHECK-exclusion: Convert to a CHECK once we are
+   // confident it won't be triggered.
+-  DCHECK(incognito_profile_->IsPrimaryOTRProfileWithRegularParent());
++  DCHECK(incognito_profile_->IsPrimaryOTRProfileWithRegularParent() ||
++         (incognito_profile_->IsOffTheRecord() &&
++          incognito_profile_->GetOTRProfileID().IsUniqueForCEF()));
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+   SetShowCloseButton(true);
+ 
 diff --git a/chrome/browser/ui/views/location_bar/location_bar_view.cc b/chrome/browser/ui/views/location_bar/location_bar_view.cc
-index fc69186..29f5270 100644
+index 848d165..d87bad2 100644
 --- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
 +++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
-@@ -171,6 +171,10 @@
+@@ -174,6 +174,10 @@
  #include "chrome/browser/web_applications/web_app_tab_helper.h"
  #endif
  
@@ -3385,7 +3620,7 @@ index fc69186..29f5270 100644
  namespace {
  
  int IncrementalMinimumWidth(const views::View* view) {
-@@ -197,6 +201,14 @@ bool CanHostWebUIOmnibox(BrowserWindowInterface* browser, bool is_popup_mode) {
+@@ -200,6 +204,14 @@ bool CanHostWebUIOmnibox(BrowserWindowInterface* browser, bool is_popup_mode) {
    if (!browser) {
      return true;
    }
@@ -3400,7 +3635,7 @@ index fc69186..29f5270 100644
    return !web_app::AppBrowserController::IsWebApp(browser) &&
           browser->GetType() != BrowserWindowInterface::Type::TYPE_DEVTOOLS;
  }
-@@ -394,7 +406,7 @@ void LocationBarView::Init() {
+@@ -434,7 +446,7 @@ void LocationBarView::Init() {
      }
    }
  
@@ -3409,7 +3644,7 @@ index fc69186..29f5270 100644
    // When the legacy `OmniboxPopupViewViews` is deprecated we will need to
    // ensure that a null `omnibox_popup_view_` doesn't cause any issues (or aim
    // for a cleaner solution).
-@@ -477,6 +489,18 @@ void LocationBarView::Init() {
+@@ -515,6 +527,18 @@ void LocationBarView::Init() {
      page_action_items = page_actions::GetActivePageActionItems(*browser_);
    }
  
@@ -3429,7 +3664,7 @@ index fc69186..29f5270 100644
    const page_actions::PageActionViewParams page_action_params{
        .icon_size =
 diff --git a/chrome/browser/ui/views/omnibox/omnibox_popup_closer.cc b/chrome/browser/ui/views/omnibox/omnibox_popup_closer.cc
-index f3468b8..44c5970 100644
+index 284b58f..d2512ea 100644
 --- a/chrome/browser/ui/views/omnibox/omnibox_popup_closer.cc
 +++ b/chrome/browser/ui/views/omnibox/omnibox_popup_closer.cc
 @@ -59,7 +59,8 @@ OmniboxPopupCloser::~OmniboxPopupCloser() = default;
@@ -3442,6 +3677,77 @@ index f3468b8..44c5970 100644
      LocationBar* location_bar = browser_view_->GetLocationBar();
      CHECK(location_bar);
      if (location_bar->ShouldCloseOmniboxPopup(event)) {
+diff --git a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+index 6171374..5f2552a 100644
+--- a/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_factory.cc
+@@ -280,6 +280,8 @@ std::unique_ptr<permissions::PermissionPrompt> CreateQuietPrompt(
+   }
+ }
+ 
++CreatePermissionPromptFunctionPtr g_create_permission_prompt_ptr = nullptr;
++
+ }  // namespace
+ 
+ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
+@@ -310,12 +312,28 @@ bool ShouldShowPermissionPromptEvenIfOmniboxEditedOrEmpty(
+   return false;
+ }
+ 
++void SetCreatePermissionPromptFunction(CreatePermissionPromptFunctionPtr ptr) {
++  g_create_permission_prompt_ptr = ptr;
++}
++
+ std::unique_ptr<permissions::PermissionPrompt> CreatePermissionPrompt(
+     content::WebContents* web_contents,
+     permissions::PermissionPrompt::Delegate* delegate) {
+   if (IsBraveWalletRequest(delegate)) {
+     return CreateBraveWalletPermissionPrompt(web_contents, delegate);
+   }
++  if (g_create_permission_prompt_ptr) {
++    bool default_handling = true;
++    auto prompt = g_create_permission_prompt_ptr(web_contents, delegate,
++                                                 &default_handling);
++    if (prompt) {
++      return prompt;
++    }
++    if (!default_handling) {
++      return nullptr;
++    }
++  }
++
+   if (delegate->ShouldDropCurrentRequestIfCannotShowQuietly() &&
+       IsFullScreenMode(web_contents)) {
+     return nullptr;
+diff --git a/chrome/browser/ui/views/profiles/incognito_menu_view.cc b/chrome/browser/ui/views/profiles/incognito_menu_view.cc
+index 5e34ace..bbe3cd6 100644
+--- a/chrome/browser/ui/views/profiles/incognito_menu_view.cc
++++ b/chrome/browser/ui/views/profiles/incognito_menu_view.cc
+@@ -26,7 +26,9 @@
+ IncognitoMenuView::IncognitoMenuView(views::BubbleAnchor anchor_element,
+                                      BrowserWindowInterface* browser)
+     : ProfileMenuViewBase(anchor_element, browser) {
+-  CHECK(profile().IsIncognitoProfile());
++  CHECK(profile().IsIncognitoProfile() ||
++        (profile().IsOffTheRecord() &&
++         profile().GetOTRProfileID().IsUniqueForCEF()));
+   GetViewAccessibility().SetName(GetAccessibleWindowTitle(),
+                                  ax::mojom::NameFrom::kAttribute);
+ 
+diff --git a/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc b/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc
+index ac9427a..5f72a6f 100644
+--- a/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc
++++ b/chrome/browser/ui/views/profiles/profile_menu_coordinator.cc
+@@ -163,7 +163,8 @@ void ProfileMenuCoordinator::ShowBubble(
+ 
+   std::unique_ptr<ProfileMenuViewBase> bubble;
+   const bool is_incognito = GetProfile()->IsIncognitoProfile();
+-  if (is_incognito) {
++  if (is_incognito || (GetProfile()->IsOffTheRecord() &&
++                       GetProfile()->GetOTRProfileID().IsUniqueForCEF())) {
+     bubble = std::make_unique<BraveIncognitoMenuView>(anchor, &browser_.get());
+   } else if (GetProfile()->IsEnterpriseIsolatedModeProfile()) {
+     bubble = std::make_unique<IsolatedModeMenuView>(anchor, &browser_.get());
 diff --git a/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc b/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc
 index 63e1a2a..d7b6b28 100644
 --- a/chrome/browser/ui/views/renderer_context_menu/render_view_context_menu_views.cc
@@ -3492,10 +3798,10 @@ index 8a9a765..09779da 100644
   protected:
    RenderViewContextMenuViews(content::RenderFrameHost& render_frame_host,
 diff --git a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.cc b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.cc
-index c0d7ec5..34e49bb 100644
+index 90ef97b..f7ea225 100644
 --- a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.cc
 +++ b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.cc
-@@ -101,6 +101,10 @@ void ChromeWebContentsViewDelegateViews::ShowMenu(
+@@ -104,6 +104,10 @@ void ChromeWebContentsViewDelegateViews::ShowMenu(
    context_menu_->Show();
  }
  
@@ -3507,10 +3813,10 @@ index c0d7ec5..34e49bb 100644
      content::RenderFrameHost& render_frame_host,
      const content::ContextMenuParams& params) {
 diff --git a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.h b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.h
-index 11b494e..091e23b 100644
+index a167450..b34bd36 100644
 --- a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.h
 +++ b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views.h
-@@ -70,6 +70,7 @@ class ChromeWebContentsViewDelegateViews
+@@ -72,6 +72,7 @@ class ChromeWebContentsViewDelegateViews
        base::OnceCallback<void(std::unique_ptr<RenderViewContextMenuBase>)>
            callback) override;
    void ShowMenu(std::unique_ptr<RenderViewContextMenuBase> menu) override;
@@ -3519,10 +3825,10 @@ index 11b494e..091e23b 100644
   private:
    void OnReadAvailableTypes(
 diff --git a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.h b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.h
-index e5c0a40..5367e9c 100644
+index 7e9fb01..3a62da1 100644
 --- a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.h
 +++ b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.h
-@@ -69,6 +69,7 @@ class ChromeWebContentsViewDelegateViewsMac
+@@ -71,6 +71,7 @@ class ChromeWebContentsViewDelegateViewsMac
        base::OnceCallback<void(std::unique_ptr<RenderViewContextMenuBase>)>
            callback) override;
    void ShowMenu(std::unique_ptr<RenderViewContextMenuBase> menu) override;
@@ -3531,10 +3837,10 @@ index e5c0a40..5367e9c 100644
   private:
    void OnReadAvailableTypes(
 diff --git a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm
-index c9e1734..d56e9ff 100644
+index 34564f7..a216797 100644
 --- a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm
 +++ b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm
-@@ -213,6 +213,10 @@ void ChromeWebContentsViewDelegateViewsMac::ShowMenu(
+@@ -251,6 +251,10 @@ void ChromeWebContentsViewDelegateViewsMac::ShowMenu(
    context_menu_->Show();
  }
  
@@ -3583,7 +3889,7 @@ index d4c984e..3e2cb1a 100644
    return true;
  }
 diff --git a/chrome/browser/ui/views/tab_search_bubble_host.h b/chrome/browser/ui/views/tab_search_bubble_host.h
-index 3340182e..1806699 100644
+index 3340182..1806699 100644
 --- a/chrome/browser/ui/views/tab_search_bubble_host.h
 +++ b/chrome/browser/ui/views/tab_search_bubble_host.h
 @@ -9,6 +9,7 @@
@@ -3622,7 +3928,7 @@ index 3340182e..1806699 100644
    std::unique_ptr<views::MenuButtonController::PressedLock> pressed_lock_;
  
 diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
-index 21a1340..403eec3 100644
+index 991c27b..d261235 100644
 --- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
 +++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
 @@ -43,6 +43,7 @@
@@ -3633,7 +3939,7 @@ index 21a1340..403eec3 100644
  #include "chrome/browser/ui/browser_actions.h"
  #include "chrome/browser/ui/browser_command_controller.h"
  #include "chrome/browser/ui/browser_commands.h"
-@@ -183,6 +184,10 @@
+@@ -177,6 +178,10 @@
  #include "ui/aura/window_occlusion_tracker.h"
  #endif
  
@@ -3660,7 +3966,15 @@ index 21a1340..403eec3 100644
    // WebApp type-browsers set their own ToolbarButtonProvider.
    if (!web_app::AppBrowserController::IsWebApp(browser)) {
      scoped_unowned_user_data_.emplace(browser_->GetUnownedUserDataHost(),
-@@ -319,6 +325,8 @@ ToolbarView::~ToolbarView() {
+@@ -309,6 +315,7 @@ ToolbarView::~ToolbarView() {
+   }
+ 
+   if (display_mode_ != DisplayMode::kNormal) {
++    browser_view_->WillDestroyToolbar();
+     return;
+   }
+ 
+@@ -319,6 +326,8 @@ ToolbarView::~ToolbarView() {
    for (const auto& view_and_command : GetViewCommandMap()) {
      chrome::RemoveCommandObserver(browser_, view_and_command.second, this);
    }
@@ -3669,7 +3983,7 @@ index 21a1340..403eec3 100644
  }
  
  // Forwards the early teardown request to the WebUI toolbar web view to stop
-@@ -330,6 +338,19 @@ void ToolbarView::DestroyWebUIToolbarWebContents() {
+@@ -330,6 +339,19 @@ void ToolbarView::DestroyWebUIToolbarWebContents() {
  }
  
  void ToolbarView::Init() {
@@ -3689,7 +4003,7 @@ index 21a1340..403eec3 100644
  #if defined(USE_AURA)
    // Avoid generating too many occlusion tracking calculation events before this
    // function returns. The occlusion status will be computed only once once this
-@@ -350,7 +371,8 @@ void ToolbarView::Init() {
+@@ -350,7 +372,8 @@ void ToolbarView::Init() {
      location_bar_view = std::make_unique<LocationBarViewAlias>(
          browser_, browser_->GetProfile(),
          chrome::BrowserCommandController::From(browser_), this,
@@ -3699,7 +4013,7 @@ index 21a1340..403eec3 100644
    }
  
    // Make sure the toolbar shows by default.
-@@ -423,7 +445,7 @@ void ToolbarView::Init() {
+@@ -423,7 +446,7 @@ void ToolbarView::Init() {
  
    std::unique_ptr<MediaToolbarButtonView> media_button;
  #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
@@ -3708,7 +4022,7 @@ index 21a1340..403eec3 100644
      media_button = std::make_unique<MediaToolbarButtonView>(
          browser_view_, std::make_unique<MediaToolbarButtonContextualMenu>(
                             browser_->GetProfile()));
-@@ -549,7 +571,8 @@ void ToolbarView::Init() {
+@@ -548,7 +571,8 @@ void ToolbarView::Init() {
    // Only show the Battery Saver button when it is not controlled by the OS. On
    // ChromeOS the battery icon in the shelf shows the same information.
    if (!performance_manager::user_tuning::IsBatterySaverModeManagedByOS() &&
@@ -3718,7 +4032,7 @@ index 21a1340..403eec3 100644
      battery_saver_button_ =
          AddChildView(std::make_unique<BatterySaverButton>(browser_));
    }
-@@ -607,7 +630,7 @@ void ToolbarView::Init() {
+@@ -606,7 +630,7 @@ void ToolbarView::Init() {
      avatar_ = AddChildView(std::make_unique<BraveAvatarToolbarButton>(browser_));
      bool show_avatar_toolbar_button =
          AvatarToolbarButtonInterface::CanShowForProfile(browser_->GetProfile());
@@ -3728,10 +4042,10 @@ index 21a1340..403eec3 100644
  
    // Only manage the overflow button when there are at least some views
 diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.h b/chrome/browser/ui/views/toolbar/toolbar_view.h
-index fdb883e..b0e34fb 100644
+index 73ed4c9..ea4cccc 100644
 --- a/chrome/browser/ui/views/toolbar/toolbar_view.h
 +++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
-@@ -113,7 +113,9 @@ class ToolbarView : public views::AccessiblePaneView,
+@@ -122,7 +122,9 @@ class ToolbarView : public views::AccessiblePaneView,
  
    DECLARE_CLASS_ELEMENT_IDENTIFIER_VALUE(kToolbarElementId);
  
@@ -3742,6 +4056,22 @@ index fdb883e..b0e34fb 100644
    ToolbarView(const ToolbarView&) = delete;
    ToolbarView& operator=(const ToolbarView&) = delete;
    ~ToolbarView() override;
+diff --git a/chrome/browser/ui/webid/identity_dialog_controller.cc b/chrome/browser/ui/webid/identity_dialog_controller.cc
+index d8e8310..b6d5f9a 100644
+--- a/chrome/browser/ui/webid/identity_dialog_controller.cc
++++ b/chrome/browser/ui/webid/identity_dialog_controller.cc
+@@ -845,8 +845,9 @@ bool IdentityDialogController::TrySetAccountView() {
+   // FedCM is supported in general web content, but not in chrome UI. Of the
+   // BrowserWindow types, devtools show Chrome UI and the rest show general web
+   // content.
+-  if (!tab || tab->GetBrowserWindowInterface()->GetType() ==
+-                  BrowserWindowInterface::Type::TYPE_DEVTOOLS) {
++  if (!tab || !tab->GetBrowserWindowInterface() ||
++      tab->GetBrowserWindowInterface()->GetType() ==
++          BrowserWindowInterface::Type::TYPE_DEVTOOLS) {
+     return false;
+   }
+   account_view_ = std::make_unique<webid::FedCmAccountSelectionView>(this, tab);
 diff --git a/chrome/browser/ui/webui/version/version_handler.cc b/chrome/browser/ui/webui/version/version_handler.cc
 index f3cc0d6..d00b79e 100644
 --- a/chrome/browser/ui/webui/version/version_handler.cc
@@ -3874,18 +4204,18 @@ index 7d1beed..d4c79e2 100644
    // Factory for the creating refs in callbacks.
    base::WeakPtrFactory<VersionHandler> weak_ptr_factory_{this};
 diff --git a/chrome/browser/ui/webui/version/version_ui.cc b/chrome/browser/ui/webui/version/version_ui.cc
-index 7a92346..1476e05 100644
+index 868e470..e1ab22a 100644
 --- a/chrome/browser/ui/webui/version/version_ui.cc
 +++ b/chrome/browser/ui/webui/version/version_ui.cc
-@@ -19,6 +19,7 @@
- #include "base/strings/utf_string_conversions.h"
+@@ -20,6 +20,7 @@
  #include "base/time/time.h"
+ #include "brave/components/version_info/version_info.h"
  #include "build/build_config.h"
 +#include "cef/libcef/features/features.h"
- #include "chrome/browser/browser_process_impl.h"
+ #include "chrome/browser/browser_process.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/ui/webui/version/version_handler.h"
-@@ -69,6 +70,10 @@
+@@ -70,6 +71,10 @@
  #include "chrome/browser/ui/webui/version/version_util_win.h"
  #endif
  
@@ -3896,7 +4226,7 @@ index 7a92346..1476e05 100644
  using content::WebUIDataSource;
  
  namespace {
-@@ -89,6 +94,10 @@ void CreateAndAddVersionUIDataSource(Profile* profile) {
+@@ -90,6 +95,10 @@ void CreateAndAddVersionUIDataSource(Profile* profile) {
        {version_ui::kCommandLineName, IDS_VERSION_UI_COMMAND_LINE},
        {version_ui::kExecutablePathName, IDS_VERSION_UI_EXECUTABLE_PATH},
        {version_ui::kProfilePathName, IDS_VERSION_UI_PROFILE_PATH},
@@ -3907,7 +4237,7 @@ index 7a92346..1476e05 100644
        {version_ui::kVariationsName, IDS_VERSION_UI_VARIATIONS},
        {version_ui::kVariationsCmdName, IDS_VERSION_UI_VARIATIONS_CMD},
        {version_ui::kCopyVariationsLabel, IDS_VERSION_UI_COPY_VARIATIONS_LABEL},
-@@ -122,6 +131,10 @@ void CreateAndAddVersionUIDataSource(Profile* profile) {
+@@ -123,6 +132,10 @@ void CreateAndAddVersionUIDataSource(Profile* profile) {
    html_source->AddResourcePath("images/product_logo_white.png",
                                 IDR_PRODUCT_LOGO_WHITE);
  #endif  // BUILDFLAG(IS_ANDROID)
@@ -3918,7 +4248,7 @@ index 7a92346..1476e05 100644
  }
  
  std::string GetProductModifier() {
-@@ -269,6 +282,10 @@ void VersionUI::AddVersionDetailStrings(content::WebUIDataSource* html_source) {
+@@ -270,6 +283,10 @@ void VersionUI::AddVersionDetailStrings(content::WebUIDataSource* html_source) {
    // blank.
    html_source->AddString(version_ui::kExecutablePath, std::string_view());
    html_source->AddString(version_ui::kProfilePath, std::string_view());
@@ -3996,7 +4326,7 @@ index a72ee0a..eb8fdd5 100644
  
    // Can be null.
 diff --git a/chrome/browser/ui/window_metadata/window_metadata_controller.cc b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
-index ae89bca..6cfd725 100644
+index 3a41b22..178aa82 100644
 --- a/chrome/browser/ui/window_metadata/window_metadata_controller.cc
 +++ b/chrome/browser/ui/window_metadata/window_metadata_controller.cc
 @@ -65,8 +65,12 @@ WindowMetadataController::WindowMetadataController(
@@ -4014,7 +4344,7 @@ index ae89bca..6cfd725 100644
    // window during the window's creation (before tabs have been added).
    favicon::FaviconDriver* favicon_driver =
 diff --git a/chrome/renderer/BUILD.gn b/chrome/renderer/BUILD.gn
-index d055d45..b0b69b8 100644
+index 73bea2a..0fa0e48 100644
 --- a/chrome/renderer/BUILD.gn
 +++ b/chrome/renderer/BUILD.gn
 @@ -4,6 +4,7 @@
@@ -4058,10 +4388,10 @@ index 993cac5..3d2847b 100644
    raw_ptr<content::WebContents> web_contents_ = nullptr;
  };
 diff --git a/components/renderer_context_menu/render_view_context_menu_base.cc b/components/renderer_context_menu/render_view_context_menu_base.cc
-index fee1e7e..3fc0f52 100644
+index 301077b..9f1fe71 100644
 --- a/components/renderer_context_menu/render_view_context_menu_base.cc
 +++ b/components/renderer_context_menu/render_view_context_menu_base.cc
-@@ -416,6 +416,17 @@ bool RenderViewContextMenuBase::IsCommandIdChecked(int id) const {
+@@ -418,6 +418,17 @@ bool RenderViewContextMenuBase::IsCommandIdChecked(int id) const {
    return false;
  }
  
@@ -4080,7 +4410,7 @@ index fee1e7e..3fc0f52 100644
    command_executed_ = true;
    RecordUsedItem(id);
 diff --git a/components/renderer_context_menu/render_view_context_menu_base.h b/components/renderer_context_menu/render_view_context_menu_base.h
-index 39771ca..43a698c 100644
+index 9bb548b..08cc5b8 100644
 --- a/components/renderer_context_menu/render_view_context_menu_base.h
 +++ b/components/renderer_context_menu/render_view_context_menu_base.h
 @@ -86,8 +86,13 @@ class RenderViewContextMenuBase : public ui::SimpleMenuModel::Delegate,
@@ -4385,10 +4715,10 @@ index 775826e..7131738 100644
  
  #endif  // COMPONENTS_WEBUI_VERSION_VERSION_UI_CONSTANTS_H_
 diff --git a/content/renderer/render_frame_impl.cc b/content/renderer/render_frame_impl.cc
-index 963e43f..44284f9 100644
+index 9bc6193..24846d4 100644
 --- a/content/renderer/render_frame_impl.cc
 +++ b/content/renderer/render_frame_impl.cc
-@@ -7152,6 +7152,9 @@ WebView* RenderFrameImpl::CreateNewWindow(
+@@ -6693,6 +6693,9 @@ WebView* RenderFrameImpl::CreateNewWindow(
          pip_options->disallow_return_to_opener;
      pip_mojom_opts->prefer_initial_window_placement =
          pip_options->prefer_initial_window_placement;
@@ -4399,7 +4729,7 @@ index 963e43f..44284f9 100644
    }
  
 diff --git a/net/cookies/cookie_monster.cc b/net/cookies/cookie_monster.cc
-index 15d65d4..15789a0 100644
+index 404058f..736ec13 100644
 --- a/net/cookies/cookie_monster.cc
 +++ b/net/cookies/cookie_monster.cc
 @@ -55,6 +55,7 @@
@@ -4410,7 +4740,7 @@ index 15d65d4..15789a0 100644
  #include <utility>
  #include <vector>
  
-@@ -701,7 +702,7 @@ void CookieMonster_ChromiumImpl::SetCookieableSchemes(
+@@ -702,7 +703,7 @@ void CookieMonster_ChromiumImpl::SetCookieableSchemes(
  
    // Calls to this method will have no effect if made after a WebView or
    // CookieManager instance has been created.
@@ -4419,7 +4749,7 @@ index 15d65d4..15789a0 100644
      MaybeRunCookieCallback(std::move(callback), false);
      return;
    }
-@@ -710,6 +711,50 @@ void CookieMonster_ChromiumImpl::SetCookieableSchemes(
+@@ -711,6 +712,50 @@ void CookieMonster_ChromiumImpl::SetCookieableSchemes(
    MaybeRunCookieCallback(std::move(callback), true);
  }
  
@@ -4501,7 +4831,7 @@ index 82d0928..71ba92d 100644
    // For garbage collection constants.
    FRIEND_TEST_ALL_PREFIXES(CookieMonsterTest, TestHostGarbageCollection);
 diff --git a/net/cookies/cookie_store.h b/net/cookies/cookie_store.h
-index 97ef592..43697f0 100644
+index a70e4f3..bd34e66 100644
 --- a/net/cookies/cookie_store.h
 +++ b/net/cookies/cookie_store.h
 @@ -170,6 +170,17 @@ class NET_EXPORT CookieStore {
@@ -4523,10 +4853,10 @@ index 97ef592..43697f0 100644
    // reset to null.
    const CookieAccessDelegate* cookie_access_delegate() const {
 diff --git a/services/network/cookie_manager.cc b/services/network/cookie_manager.cc
-index ee56a1c..04e949e 100644
+index 4eb942b..1fe6eca 100644
 --- a/services/network/cookie_manager.cc
 +++ b/services/network/cookie_manager.cc
-@@ -344,13 +344,13 @@ void CookieManager::AllowFileSchemeCookies(
+@@ -355,13 +355,13 @@ void CookieManager::AllowFileSchemeCookies(
      AllowFileSchemeCookiesCallback callback) {
    OnSettingsWillChange();
  
@@ -4546,10 +4876,10 @@ index ee56a1c..04e949e 100644
  
  void CookieManager::SetForceKeepSessionState() {
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
-index 7fec06b..ccc4f14 100644
+index e33ce7c..20812d4 100644
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -3175,22 +3175,26 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
+@@ -3683,22 +3683,26 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
              pref_service.get(), network_service_->network_quality_estimator());
    }
  
@@ -4593,10 +4923,10 @@ index 7fec06b..ccc4f14 100644
    base::FilePath transport_security_persister_file_name;
    if (GetFullDataFilePath(params_->file_paths,
 diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
-index 858f61f..8053119 100644
+index 625bb57..94e37a4 100644
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -404,6 +404,9 @@ struct NetworkContextParams {
+@@ -409,6 +409,9 @@ struct NetworkContextParams {
    // cookies. Otherwise it should be false.
    bool persist_session_cookies = false;
  
@@ -4630,20 +4960,21 @@ index 0a10dd9..d1567ca 100644
 +  bool transparent = false;
  };
 diff --git a/third_party/blink/public/web/web_picture_in_picture_window_options.h b/third_party/blink/public/web/web_picture_in_picture_window_options.h
-index f3a5b90..c573bb2 100644
+index 34edbf3..f80307a 100644
 --- a/third_party/blink/public/web/web_picture_in_picture_window_options.h
 +++ b/third_party/blink/public/web/web_picture_in_picture_window_options.h
-@@ -6,6 +6,9 @@
- #define THIRD_PARTY_BLINK_PUBLIC_WEB_WEB_PICTURE_IN_PICTURE_WINDOW_OPTIONS_H_
+@@ -7,6 +7,10 @@
  
- #include <cstdint>
+ #include <stdint.h>
+ 
 +#include <optional>
 +
 +#include "ui/gfx/geometry/point.h"
- 
++
  namespace blink {
  
-@@ -14,6 +17,10 @@ struct WebPictureInPictureWindowOptions {
+ struct WebPictureInPictureWindowOptions {
+@@ -14,6 +18,10 @@ struct WebPictureInPictureWindowOptions {
    uint64_t height = 0;
    bool disallow_return_to_opener = false;
    bool prefer_initial_window_placement = false;
@@ -4655,10 +4986,10 @@ index f3a5b90..c573bb2 100644
  
  }  // namespace blink
 diff --git a/third_party/blink/public/web/web_view.h b/third_party/blink/public/web/web_view.h
-index 8bd6b07..a311893 100644
+index 877c89b..1c49fc4 100644
 --- a/third_party/blink/public/web/web_view.h
 +++ b/third_party/blink/public/web/web_view.h
-@@ -471,6 +471,16 @@ class BLINK_EXPORT WebView {
+@@ -470,6 +470,16 @@ class BLINK_EXPORT WebView {
    // Returns the number of live WebView instances in this process.
    static size_t GetWebViewCount();
  
@@ -4676,10 +5007,10 @@ index 8bd6b07..a311893 100644
    ~WebView() = default;
  };
 diff --git a/third_party/blink/renderer/bindings/generated_in_modules.gni b/third_party/blink/renderer/bindings/generated_in_modules.gni
-index dc51114..8e35f62 100644
+index fe44d93..840bb38 100644
 --- a/third_party/blink/renderer/bindings/generated_in_modules.gni
 +++ b/third_party/blink/renderer/bindings/generated_in_modules.gni
-@@ -390,6 +390,10 @@ generated_dictionary_sources_in_modules = [
+@@ -364,6 +364,10 @@ generated_dictionary_sources_in_modules = [
    "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_directory_picker_options.h",
    "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_display_media_stream_options.cc",
    "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_display_media_stream_options.h",
@@ -4691,10 +5022,10 @@ index dc51114..8e35f62 100644
    "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_document_picture_in_picture_event_init.h",
    "$root_gen_dir/third_party/blink/renderer/bindings/modules/v8/v8_document_picture_in_picture_options.cc",
 diff --git a/third_party/blink/renderer/core/exported/web_view_impl.h b/third_party/blink/renderer/core/exported/web_view_impl.h
-index b231584..87c752f 100644
+index ff77d47..238349d 100644
 --- a/third_party/blink/renderer/core/exported/web_view_impl.h
 +++ b/third_party/blink/renderer/core/exported/web_view_impl.h
-@@ -323,6 +323,20 @@ class CORE_EXPORT WebViewImpl final : public WebView,
+@@ -322,6 +322,20 @@ class CORE_EXPORT WebViewImpl final : public WebView,
        const ColorProviderColorMaps& color_provider_colors) override;
    void SetSupportsDraggableRegions(bool supports_draggable_regions) override;
  
@@ -4715,7 +5046,7 @@ index b231584..87c752f 100644
    void DispatchPersistedPageshow(base::TimeTicks navigation_start);
    void DispatchPagehide(mojom::blink::PagehideDispatch pagehide_dispatch);
    void HookBackForwardCacheEviction(bool hook);
-@@ -1032,6 +1046,9 @@ class CORE_EXPORT WebViewImpl final : public WebView,
+@@ -1030,6 +1044,9 @@ class CORE_EXPORT WebViewImpl final : public WebView,
    // Whether we're currently in Close().
    bool is_closing_ = false;
  
@@ -4726,7 +5057,7 @@ index b231584..87c752f 100644
    base::ObserverList<WebViewObserver> observers_;
  };
 diff --git a/third_party/blink/renderer/core/frame/local_dom_window.cc b/third_party/blink/renderer/core/frame/local_dom_window.cc
-index 692dc4c..7bf6eb4 100644
+index 067783f..8a2456a 100644
 --- a/third_party/blink/renderer/core/frame/local_dom_window.cc
 +++ b/third_party/blink/renderer/core/frame/local_dom_window.cc
 @@ -51,6 +51,7 @@
@@ -4745,45 +5076,7 @@ index 692dc4c..7bf6eb4 100644
  #include "third_party/blink/renderer/core/html/custom/custom_element_registry.h"
  #include "third_party/blink/renderer/core/html/custom/custom_element_registry_assignment.h"
  #include "third_party/blink/renderer/core/html/forms/form_controller.h"
-@@ -2126,7 +2128,7 @@ void LocalDOMWindow::moveBy(int x, int y) const {
-     return;
-   }
- 
--  if (IsPictureInPictureWindow()) {
-+  if (IsPictureInPictureWindow() && !MovePictureInPictureEnabled()) {
-     return;
-   }
- 
-@@ -2151,7 +2153,7 @@ void LocalDOMWindow::moveTo(int x, int y) const {
-     return;
-   }
- 
--  if (IsPictureInPictureWindow()) {
-+  if (IsPictureInPictureWindow() && !MovePictureInPictureEnabled()) {
-     return;
-   }
- 
-@@ -2179,7 +2181,8 @@ void LocalDOMWindow::resizeBy(int x,
-   }
- 
-   if (IsPictureInPictureWindow()) {
--    if (!LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
-+    if (!MovePictureInPictureEnabled() &&
-+        !LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
-       exception_state.ThrowDOMException(
-           DOMExceptionCode::kNotAllowedError,
-           "resizeBy() requires user activation in document picture-in-picture");
-@@ -2211,7 +2214,8 @@ void LocalDOMWindow::resizeTo(int width,
-   }
- 
-   if (IsPictureInPictureWindow()) {
--    if (!LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
-+    if (!MovePictureInPictureEnabled() &&
-+        !LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
-       exception_state.ThrowDOMException(
-           DOMExceptionCode::kNotAllowedError,
-           "resizeTo() requires user activation in document picture-in-picture");
-@@ -2667,6 +2671,12 @@ DOMWindow* LocalDOMWindow::openPictureInPictureWindow(
+@@ -2614,6 +2616,12 @@ DOMWindow* LocalDOMWindow::openPictureInPictureWindow(
        To<LocalDOMWindow>(result.frame->DomWindow());
    pip_dom_window->SetIsPictureInPictureWindow();
  
@@ -4796,13 +5089,33 @@ index 692dc4c..7bf6eb4 100644
    // Ensure that we're using the same compatibility mode as the opener document.
    pip_dom_window->document()->SetCompatibilityMode(
        entered_window->document()->GetCompatibilityMode());
+@@ -2785,7 +2793,8 @@ void LocalDOMWindow::SetIsPictureInPictureWindow() {
+ 
+ bool LocalDOMWindow::CanMoveWindow() const {
+   return GetFrame() && GetFrame()->IsOutermostMainFrame() &&
+-         !document()->IsPrerendering() && !IsPictureInPictureWindow() &&
++         !document()->IsPrerendering() &&
++         (!IsPictureInPictureWindow() || MovePictureInPictureEnabled()) &&
+          !alwaysOnTopPopup();
+ }
+ 
+@@ -2797,7 +2806,8 @@ bool LocalDOMWindow::CanResizeWindow(const char* method_name,
+   }
+ 
+   if (IsPictureInPictureWindow()) {
+-    if (!LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
++    if (!MovePictureInPictureEnabled() &&
++        !LocalFrame::ConsumeTransientUserActivation(GetFrame())) {
+       exception_state.ThrowDOMException(
+           DOMExceptionCode::kNotAllowedError,
+           StrCat({method_name,
 diff --git a/third_party/blink/renderer/core/frame/local_dom_window.h b/third_party/blink/renderer/core/frame/local_dom_window.h
-index b58d38a..9945c2f 100644
+index 8465bef..5c7fbca 100644
 --- a/third_party/blink/renderer/core/frame/local_dom_window.h
 +++ b/third_party/blink/renderer/core/frame/local_dom_window.h
-@@ -661,6 +661,11 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
- 
-   void SetIsPictureInPictureWindow();
+@@ -660,6 +660,11 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+   bool CanResizeWindow(const char* method_name,
+                        ExceptionState& exception_state) const;
  
 +  void SetMovePictureInPictureEnabled(bool enabled) {
 +    move_pip_enabled_ = enabled;
@@ -4812,7 +5125,7 @@ index b58d38a..9945c2f 100644
    // Return the viewport size including scrollbars.
    gfx::Size GetViewportSize() const;
  
-@@ -772,6 +777,8 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
+@@ -766,6 +771,8 @@ class CORE_EXPORT LocalDOMWindow final : public DOMWindow,
    // https://wicg.github.io/document-picture-in-picture/
    bool is_picture_in_picture_window_ = false;
  
@@ -4917,10 +5230,10 @@ index 235575b..c6a600d 100644
    if (web_options.width > 0 && web_options.height == 0) {
      resolver->RejectWithRangeError(
 diff --git a/third_party/blink/renderer/platform/runtime_enabled_features.override.json5 b/third_party/blink/renderer/platform/runtime_enabled_features.override.json5
-index 2a8e6be..6d873dc 100644
+index 1117892..d8fa0d4 100644
 --- a/third_party/blink/renderer/platform/runtime_enabled_features.override.json5
 +++ b/third_party/blink/renderer/platform/runtime_enabled_features.override.json5
-@@ -51,5 +51,13 @@
+@@ -54,5 +54,13 @@
        public: true,
        base_feature: "none",
      },
@@ -4935,3 +5248,294 @@ index 2a8e6be..6d873dc 100644
    ]
  }
 \ No newline at end of file
+diff --git a/ui/gtk/gtk_ui.cc b/ui/gtk/gtk_ui.cc
+index 05064fe..a5e2372 100644
+--- a/ui/gtk/gtk_ui.cc
++++ b/ui/gtk/gtk_ui.cc
+@@ -31,6 +31,7 @@
+ #include "base/scoped_environment_variable_override.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_split.h"
++#include "cef/libcef/features/features.h"
+ #include "chrome/browser/themes/theme_properties.h"  // nogncheck
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkColor.h"
+@@ -281,10 +282,15 @@ bool GtkUi::Initialize() {
+   };
+ 
+   GtkSettings* settings = gtk_settings_get_default();
++  // Disable GTK theme change notifications because they are extremely slow.
++  // Light/dark theme changes will still be detected via DarkModeManagerLinux.
++  // See https://issues.chromium.org/issues/40280130#comment7
++#if !BUILDFLAG(ENABLE_CEF)
+   for (const auto& signal : GetThemeChangedSignals(settings)) {
+     connect(settings, signal.c_str(), &GtkUi::OnThemeChanged);
+   }
+   connect(settings, "notify::gtk-icon-theme-name", &GtkUi::OnThemeChanged);
++#endif
+   connect(settings, "notify::gtk-cursor-theme-name",
+           &GtkUi::OnCursorThemeNameChanged);
+   connect(settings, "notify::gtk-cursor-theme-size",
+diff --git a/ui/ozone/platform/wayland/ozone_platform_wayland.cc b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+index 9c2b570..ce3fe0a 100644
+--- a/ui/ozone/platform/wayland/ozone_platform_wayland.cc
++++ b/ui/ozone/platform/wayland/ozone_platform_wayland.cc
+@@ -84,6 +84,8 @@ namespace ui {
+ 
+ namespace {
+ 
++bool g_multi_threaded_message_loop = false;
++
+ constexpr char kDisableAcceleratedSubwindowsForTesting[] =
+     "disable-accelerated-subwindows-for-testing";
+ 
+@@ -308,8 +310,16 @@ class OzonePlatformWayland : public OzonePlatform,
+ 
+     supported_formats_ =
+         connection_->buffer_manager_host()->GetSupportedSharedImageFormats();
+-    linux_ui_delegate_ =
+-        std::make_unique<LinuxUiDelegateWayland>(connection_.get());
++    // Not creating the LinuxUiDelegateWayland will disable creation of GtkUi
++    // (interface to GTK desktop features) and cause ui::GetDefaultLinuxUi()
++    // (and related functions) to return nullptr. We can't use GtkUi in
++    // combination with multi-threaded-message-loop because Chromium's GTK
++    // implementation doesn't use GDK threads. Light/dark theme changes will
++    // still be detected via DarkModeManagerLinux.
++    if (!g_multi_threaded_message_loop) {
++      linux_ui_delegate_ =
++          std::make_unique<LinuxUiDelegateWayland>(connection_.get());
++    }
+ 
+     menu_utils_ = std::make_unique<WaylandMenuUtils>(connection_.get());
+     wayland_utils_ = std::make_unique<WaylandUtils>(connection_.get());
+@@ -606,4 +616,8 @@ OzonePlatform* CreateOzonePlatformWayland() {
+   return new OzonePlatformWayland;
+ }
+ 
++void SetMultiThreadedMessageLoopWayland() {
++  g_multi_threaded_message_loop = true;
++}
++
+ }  // namespace ui
+diff --git a/ui/ozone/platform/wayland/ozone_platform_wayland.h b/ui/ozone/platform/wayland/ozone_platform_wayland.h
+index 4302d96..d0cb325 100644
+--- a/ui/ozone/platform/wayland/ozone_platform_wayland.h
++++ b/ui/ozone/platform/wayland/ozone_platform_wayland.h
+@@ -5,6 +5,8 @@
+ #ifndef UI_OZONE_PLATFORM_WAYLAND_OZONE_PLATFORM_WAYLAND_H_
+ #define UI_OZONE_PLATFORM_WAYLAND_OZONE_PLATFORM_WAYLAND_H_
+ 
++#include "base/component_export.h"
++
+ namespace ui {
+ 
+ class OzonePlatform;
+@@ -12,6 +14,9 @@ class OzonePlatform;
+ // Constructor hook for use in ozone_platform_list.cc
+ OzonePlatform* CreateOzonePlatformWayland();
+ 
++// Indicate that CEF is using multi-threaded-message-loop.
++COMPONENT_EXPORT(OZONE) void SetMultiThreadedMessageLoopWayland();
++
+ }  // namespace ui
+ 
+ #endif  // UI_OZONE_PLATFORM_WAYLAND_OZONE_PLATFORM_WAYLAND_H_
+diff --git a/ui/ozone/platform/x11/ozone_platform_x11.cc b/ui/ozone/platform/x11/ozone_platform_x11.cc
+index be0d580..5d8be57 100644
+--- a/ui/ozone/platform/x11/ozone_platform_x11.cc
++++ b/ui/ozone/platform/x11/ozone_platform_x11.cc
+@@ -89,6 +89,8 @@ OzonePlatform::PlatformProperties& GetMutablePlatformProperties() {
+   return *properties;
+ }
+ 
++bool g_multi_threaded_message_loop = false;
++
+ // Singleton OzonePlatform implementation for X11 platform.
+ class OzonePlatformX11 : public OzonePlatform,
+                          public OSExchangeDataProviderFactoryOzone {
+@@ -275,7 +277,15 @@ class OzonePlatformX11 : public OzonePlatform,
+     TouchFactory::SetTouchDeviceListFromCommandLine();
+ 
+ #if BUILDFLAG(USE_GTK)
+-    linux_ui_delegate_ = std::make_unique<LinuxUiDelegateX11>();
++    // Not creating the LinuxUiDelegateX11 will disable creation of GtkUi
++    // (interface to GTK desktop features) and cause ui::GetDefaultLinuxUi()
++    // (and related functions) to return nullptr. We can't use GtkUi in
++    // combination with multi-threaded-message-loop because Chromium's GTK
++    // implementation doesn't use GDK threads. Light/dark theme changes will
++    // still be detected via DarkModeManagerLinux.
++    if (!g_multi_threaded_message_loop) {
++      linux_ui_delegate_ = std::make_unique<LinuxUiDelegateX11>();
++    }
+ #endif
+ 
+     menu_utils_ = std::make_unique<X11MenuUtils>();
+@@ -383,4 +393,8 @@ OzonePlatform* CreateOzonePlatformX11() {
+   return new OzonePlatformX11;
+ }
+ 
++void SetMultiThreadedMessageLoopX11() {
++  g_multi_threaded_message_loop = true;
++}
++
+ }  // namespace ui
+diff --git a/ui/ozone/platform/x11/ozone_platform_x11.h b/ui/ozone/platform/x11/ozone_platform_x11.h
+index fd71ca6..f1b7464 100644
+--- a/ui/ozone/platform/x11/ozone_platform_x11.h
++++ b/ui/ozone/platform/x11/ozone_platform_x11.h
+@@ -5,6 +5,8 @@
+ #ifndef UI_OZONE_PLATFORM_X11_OZONE_PLATFORM_X11_H_
+ #define UI_OZONE_PLATFORM_X11_OZONE_PLATFORM_X11_H_
+ 
++#include "base/component_export.h"
++
+ namespace ui {
+ 
+ class OzonePlatform;
+@@ -12,6 +14,9 @@ class OzonePlatform;
+ // Constructor hook for use in ozone_platform_list.cc
+ OzonePlatform* CreateOzonePlatformX11();
+ 
++// Indicate that CEF is using multi-threaded-message-loop.
++COMPONENT_EXPORT(OZONE) void SetMultiThreadedMessageLoopX11();
++
+ }  // namespace ui
+ 
+ #endif  // UI_OZONE_PLATFORM_X11_OZONE_PLATFORM_X11_H_
+diff --git a/ui/shell_dialogs/execute_select_file_win.cc b/ui/shell_dialogs/execute_select_file_win.cc
+index 384e9f0..6308a75 100644
+--- a/ui/shell_dialogs/execute_select_file_win.cc
++++ b/ui/shell_dialogs/execute_select_file_win.cc
+@@ -33,7 +33,7 @@ namespace ui {
+ namespace {
+ 
+ // Stop switch for the AutoCloseDialogEventHandler.
+-BASE_FEATURE(kAutoCloseFileDialogs, base::FEATURE_ENABLED_BY_DEFAULT);
++BASE_FEATURE(kAutoCloseFileDialogs, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // Stop switch for the `SafeAcceptFileDialogEventHandler`.
+ BASE_FEATURE(kSafeAcceptFileDialogs, base::FEATURE_ENABLED_BY_DEFAULT);
+diff --git a/ui/shell_dialogs/select_file_dialog.cc b/ui/shell_dialogs/select_file_dialog.cc
+index 5425036..d0a31a7 100644
+--- a/ui/shell_dialogs/select_file_dialog.cc
++++ b/ui/shell_dialogs/select_file_dialog.cc
+@@ -96,8 +96,10 @@ ScopedSetSelectFileDialogFactory::~ScopedSetSelectFileDialogFactory() {
+ // static
+ scoped_refptr<SelectFileDialog> SelectFileDialog::Create(
+     Listener* listener,
+-    std::unique_ptr<ui::SelectFilePolicy> policy) {
+-  if (dialog_factory_)
++    std::unique_ptr<ui::SelectFilePolicy> policy,
++    bool run_from_cef) {
++  // Avoid reentrancy of the CEF factory.
++  if (dialog_factory_ && (!run_from_cef || !dialog_factory_->IsCefFactory()))
+     return dialog_factory_->Create(listener, std::move(policy));
+   return CreateSelectFileDialog(listener, std::move(policy));
+ }
+diff --git a/ui/shell_dialogs/select_file_dialog.h b/ui/shell_dialogs/select_file_dialog.h
+index 20968e3..bd27351 100644
+--- a/ui/shell_dialogs/select_file_dialog.h
++++ b/ui/shell_dialogs/select_file_dialog.h
+@@ -73,7 +73,8 @@ class SHELL_DIALOGS_EXPORT SelectFileDialog
+   // listener when there are no calls to SelectFile() outstanding.
+   static scoped_refptr<SelectFileDialog> Create(
+       Listener* listener,
+-      std::unique_ptr<SelectFilePolicy> policy);
++      std::unique_ptr<SelectFilePolicy> policy,
++      bool run_from_cef = false);
+ 
+   SelectFileDialog(const SelectFileDialog&) = delete;
+   SelectFileDialog& operator=(const SelectFileDialog&) = delete;
+@@ -107,6 +108,10 @@ class SHELL_DIALOGS_EXPORT SelectFileDialog
+     // FileTypeExtensions instead of this and the above vector?
+     std::vector<std::u16string> extension_description_overrides;
+ 
++    // Original mime types for the specified extensions. Entries correspond to
++    // |extensions|; if left blank then there was no mime type.
++    std::vector<std::u16string> extension_mimetypes;
++
+     // Specifies whether there will be a filter added for all files (i.e. *.*).
+     bool include_all_files = false;
+ 
+@@ -201,6 +206,19 @@ class SHELL_DIALOGS_EXPORT SelectFileDialog
+                   const GURL* caller = nullptr);
+   bool HasMultipleFileTypeChoices();
+ 
++  // Match the types used by CefWindowHandle.
++#if BUILDFLAG(IS_MAC)
++  using WidgetType = void*;
++  static constexpr WidgetType kNullWidget = nullptr;
++#else
++  using WidgetType = gfx::AcceleratedWidget;
++  static constexpr WidgetType kNullWidget = gfx::kNullAcceleratedWidget;
++#endif
++
++  void set_owning_widget(WidgetType widget) {
++    owning_widget_ = widget;
++  }
++
+  protected:
+   friend class base::RefCountedThreadSafe<SelectFileDialog>;
+ 
+@@ -227,6 +245,11 @@ class SHELL_DIALOGS_EXPORT SelectFileDialog
+ 
+   SelectFilePolicy* select_file_policy() { return select_file_policy_.get(); }
+ 
++  std::unique_ptr<SelectFilePolicy> select_file_policy_;
++
++  // Support override of the |owning_window| value.
++  WidgetType owning_widget_ = kNullWidget;
++
+  private:
+   // Tests if the file selection dialog can be displayed by
+   // testing if the AllowFileSelectionDialogs-Policy is
+@@ -239,8 +262,6 @@ class SHELL_DIALOGS_EXPORT SelectFileDialog
+ 
+   // Returns true if the dialog has multiple file type choices.
+   virtual bool HasMultipleFileTypeChoicesImpl() = 0;
+-
+-  std::unique_ptr<SelectFilePolicy> select_file_policy_;
+ };
+ 
+ SelectFileDialog* CreateSelectFileDialog(
+diff --git a/ui/shell_dialogs/select_file_dialog_factory.h b/ui/shell_dialogs/select_file_dialog_factory.h
+index c7acd9b..3e95e41 100644
+--- a/ui/shell_dialogs/select_file_dialog_factory.h
++++ b/ui/shell_dialogs/select_file_dialog_factory.h
+@@ -24,6 +24,8 @@ class SHELL_DIALOGS_EXPORT SelectFileDialogFactory {
+   virtual SelectFileDialog* Create(
+       ui::SelectFileDialog::Listener* listener,
+       std::unique_ptr<ui::SelectFilePolicy> policy) = 0;
++
++  virtual bool IsCefFactory() const { return false; }
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/shell_dialogs/select_file_dialog_mac.mm b/ui/shell_dialogs/select_file_dialog_mac.mm
+index a4e3ab4..d28e3ea 100644
+--- a/ui/shell_dialogs/select_file_dialog_mac.mm
++++ b/ui/shell_dialogs/select_file_dialog_mac.mm
+@@ -106,6 +106,10 @@ void SelectFileDialogImpl::SelectFileImpl(
+     mojo_window->CreateSelectFileDialog(std::move(receiver));
+   } else {
+     NSWindow* ns_window = gfx_window.GetNativeNSWindow();
++    if (!ns_window && owning_widget_) {
++      NSView* view = ((__bridge NSView*)owning_widget_);
++      ns_window = [view window];
++    }
+     mojo::MakeSelfOwnedReceiver(
+         std::make_unique<remote_cocoa::SelectFileDialogBridge>(ns_window),
+         std::move(receiver));
+diff --git a/ui/shell_dialogs/select_file_dialog_win.cc b/ui/shell_dialogs/select_file_dialog_win.cc
+index 24638e5..e6d1e55 100644
+--- a/ui/shell_dialogs/select_file_dialog_win.cc
++++ b/ui/shell_dialogs/select_file_dialog_win.cc
+@@ -250,6 +250,8 @@ void SelectFileDialogImpl::SelectFileImpl(
+   HWND owner = owning_window && owning_window->GetRootWindow()
+                    ? owning_window->GetHost()->GetAcceleratedWidget()
+                    : nullptr;
++  if (!owner)
++    owner = owning_widget_;
+ 
+   std::unique_ptr<RunState> run_state = BeginRun(owner);
+ 

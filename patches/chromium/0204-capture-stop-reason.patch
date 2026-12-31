@@ -1,8 +1,8 @@
 diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
-index db30d4914732aea64db653899d723890726ce45f..0fa2d61e04020bd88ee1f0d299346049fdbfae9c 100644
+index 170c0d3..60eaddf 100644
 --- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
 +++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
-@@ -587,6 +587,17 @@ void MediaStreamDispatcherHost::StopStreamDevice(
+@@ -610,6 +610,17 @@ void MediaStreamDispatcherHost::StopStreamDevice(
        session_id.value_or(base::UnguessableToken()));
  }
  
@@ -17,14 +17,14 @@ index db30d4914732aea64db653899d723890726ce45f..0fa2d61e04020bd88ee1f0d299346049
 +                                         std::move(ack));
 +}
 +
- void MediaStreamDispatcherHost::OpenDevice(int32_t page_request_id,
-                                            const std::string& device_id,
-                                            blink::mojom::MediaStreamType type,
+ void MediaStreamDispatcherHost::SetCapturingLinkSecured(
+     const std::optional<base::UnguessableToken>& session_id,
+     blink::mojom::MediaStreamType type,
 diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.h b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
-index d6c547a86e69564bb4094ac5da3bf2107c097420..75285f15b5c0064479f2192a029c27cf16e7573f 100644
+index e4164e9..6ffb0ab 100644
 --- a/content/browser/renderer_host/media/media_stream_dispatcher_host.h
 +++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
-@@ -133,6 +133,11 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
+@@ -140,6 +140,11 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
    void StopStreamDevice(
        const std::string& device_id,
        const std::optional<base::UnguessableToken>& session_id) override;
@@ -33,14 +33,14 @@ index d6c547a86e69564bb4094ac5da3bf2107c097420..75285f15b5c0064479f2192a029c27cf
 +      const base::UnguessableToken& session_id,
 +      blink::mojom::AlloyCaptureStopReason reason,
 +      mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack) override;
-   void OpenDevice(int32_t request_id,
-                   const std::string& device_id,
-                   blink::mojom::MediaStreamType type,
+   void SetCapturingLinkSecured(
+       const std::optional<base::UnguessableToken>& session_id,
+       blink::mojom::MediaStreamType type,
 diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
-index 10b75c04573aac2516a4c0356e942e45d3fd7f1d..1649255d3c4bf758f9a2cc1f4592d3f987bafb6c 100644
+index 0f21ef7..8d9b5c4 100644
 --- a/content/browser/renderer_host/media/media_stream_manager.cc
 +++ b/content/browser/renderer_host/media/media_stream_manager.cc
-@@ -1933,7 +1933,9 @@ void MediaStreamManager::StopStreamDevice(
+@@ -1859,7 +1859,9 @@ void MediaStreamManager::StopStreamDevice(
      GlobalRenderFrameHostId render_frame_host_id,
      int requester_id,
      const std::string& device_id,
@@ -51,7 +51,7 @@ index 10b75c04573aac2516a4c0356e942e45d3fd7f1d..1649255d3c4bf758f9a2cc1f4592d3f9
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
    SendLogMessage(GetStopStreamDeviceLogString(
        render_frame_host_id, requester_id, device_id, session_id));
-@@ -1963,6 +1965,23 @@ void MediaStreamManager::StopStreamDevice(
+@@ -1888,6 +1890,23 @@ void MediaStreamManager::StopStreamDevice(
              continue;
            }
  
@@ -76,10 +76,10 @@ index 10b75c04573aac2516a4c0356e942e45d3fd7f1d..1649255d3c4bf758f9a2cc1f4592d3f9
              // There are no ongoing transfers for this device.
              StopDevice(device->type, device->session_id());
 diff --git a/content/browser/renderer_host/media/media_stream_manager.h b/content/browser/renderer_host/media/media_stream_manager.h
-index 33b27b6575c30b3e1e148e98dc1dcd5009c1798f..e604d997a5cefcfda89c909f9a4fffd9fd0053eb 100644
+index 9cc3d02..6b225fd 100644
 --- a/content/browser/renderer_host/media/media_stream_manager.h
 +++ b/content/browser/renderer_host/media/media_stream_manager.h
-@@ -289,7 +289,11 @@ class CONTENT_EXPORT MediaStreamManager
+@@ -287,7 +287,11 @@ class CONTENT_EXPORT MediaStreamManager
    void StopStreamDevice(GlobalRenderFrameHostId render_frame_host_id,
                          int requester_id,
                          const std::string& device_id,
@@ -90,13 +90,13 @@ index 33b27b6575c30b3e1e148e98dc1dcd5009c1798f..e604d997a5cefcfda89c909f9a4fffd9
 +                        mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck>
 +                            ack = {});
  
-   // Open a device identified by |device_id|. |type| must be either
-   // MEDIA_DEVICE_AUDIO_CAPTURE or MEDIA_DEVICE_VIDEO_CAPTURE.
+   // Find `device_id` in the list of `requests_` for `render_frame_host_id`,
+   // and returns its session id, or an empty base::UnguessableToken if not
 diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
-index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a466abd632 100644
+index 497d51d..9e82af9 100644
 --- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
 +++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
-@@ -81,7 +81,11 @@ class MediaStreamUIProxy::Core {
+@@ -91,7 +91,11 @@ class MediaStreamUIProxy::Core {
        std::string label,
        alloy::capture::MicrophoneBroker::Result result,
        base::UnguessableToken endpoint,
@@ -109,7 +109,7 @@ index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a4
  #endif
  
    void RequestSelectAudioOutput(
-@@ -149,8 +153,8 @@ class MediaStreamUIProxy::Core {
+@@ -159,8 +163,8 @@ class MediaStreamUIProxy::Core {
  #if BUILDFLAG(IS_LINUX)
    // This Core lives on UI. Canceling the request destroys the Core and releases
    // its ticket, including a ticket granted before the input stream was opened.
@@ -120,7 +120,7 @@ index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a4
  #endif
    friend class FakeMediaStreamUIProxy;
    void ProcessStopRequestFromUI();
-@@ -221,6 +225,33 @@ void MediaStreamUIProxy::Core::RequestAccess(
+@@ -244,6 +248,33 @@ void MediaStreamUIProxy::Core::RequestAccess(
  }
  
  #if BUILDFLAG(IS_LINUX)
@@ -154,7 +154,7 @@ index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a4
  void MediaStreamUIProxy::Core::RequestAlloyCameraAccess(
      std::unique_ptr<MediaStreamRequest> request,
      std::shared_ptr<const AlloyCameraAdmission> admission,
-@@ -350,7 +381,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyMicrophoneResponse(
+@@ -373,7 +404,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyMicrophoneResponse(
      std::string label,
      alloy::capture::MicrophoneBroker::Result result,
      base::UnguessableToken endpoint,
@@ -163,7 +163,7 @@ index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a4
    using Result = blink::mojom::MediaStreamRequestResult;
    using Broker = alloy::capture::MicrophoneBroker;
    CHECK_CURRENTLY_ON(BrowserThread::UI);
-@@ -634,6 +665,18 @@ void MediaStreamUIProxy::RequestAccess(
+@@ -699,6 +730,18 @@ void MediaStreamUIProxy::RequestAccess(
  }
  
  #if BUILDFLAG(IS_LINUX)
@@ -183,7 +183,7 @@ index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a4
      std::unique_ptr<MediaStreamRequest> request,
      std::shared_ptr<const AlloyCameraAdmission> admission,
 diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.h b/content/browser/renderer_host/media/media_stream_ui_proxy.h
-index 141cd94553ffa2cf2d6e8d3756033c88094281b4..f1d9558c6c9228de9b418658aed988608b52cd4b 100644
+index 141cd94..f1d9558 100644
 --- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
 +++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
 @@ -19,6 +19,7 @@
@@ -207,10 +207,10 @@ index 141cd94553ffa2cf2d6e8d3756033c88094281b4..f1d9558c6c9228de9b418658aed98860
  
    // IO thread only. Never copied into the renderer-facing device response.
 diff --git a/media/audio/audio_input_device.cc b/media/audio/audio_input_device.cc
-index 8b237e8f55436ca67c4365a519a7954edb798d54..f53bf6d361392badbcf5bbb5ee3c292aa876901f 100644
+index 7eab225..85bb1a4 100644
 --- a/media/audio/audio_input_device.cc
 +++ b/media/audio/audio_input_device.cc
-@@ -154,6 +154,10 @@ void AudioInputDevice::Start() {
+@@ -159,6 +159,10 @@ void AudioInputDevice::Start() {
  }
  
  void AudioInputDevice::Stop() {
@@ -221,7 +221,7 @@ index 8b237e8f55436ca67c4365a519a7954edb798d54..f53bf6d361392badbcf5bbb5ee3c292a
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    TRACE_EVENT0("audio", "AudioInputDevice::Stop");
  
-@@ -170,7 +174,7 @@ void AudioInputDevice::Stop() {
+@@ -175,7 +179,7 @@ void AudioInputDevice::Stop() {
  
    // Close the stream, if we haven't already.
    if (state_ >= CREATING_STREAM) {
@@ -231,7 +231,7 @@ index 8b237e8f55436ca67c4365a519a7954edb798d54..f53bf6d361392badbcf5bbb5ee3c292a
      agc_is_enabled_ = false;
    }
 diff --git a/media/audio/audio_input_device.h b/media/audio/audio_input_device.h
-index 2c9ddca41ea6b9f18f8d6be83b7e30ab9f783b2e..eb92786cab10665f54d548e5b6b1c161a7d322a9 100644
+index 7e0ebc3..1184a71 100644
 --- a/media/audio/audio_input_device.h
 +++ b/media/audio/audio_input_device.h
 @@ -84,6 +84,7 @@ class MEDIA_EXPORT AudioInputDevice : public AudioCapturerSource,
@@ -243,7 +243,7 @@ index 2c9ddca41ea6b9f18f8d6be83b7e30ab9f783b2e..eb92786cab10665f54d548e5b6b1c161
    void SetAutomaticGainControl(bool enabled) override;
    void SetOutputDeviceForAec(const std::string& output_device_id) override;
 diff --git a/media/audio/audio_input_ipc.h b/media/audio/audio_input_ipc.h
-index 8dc19b6702b722a9f3a5e4c1c750ba33c9ca7ccb..16dc2eb30e2c8d345601d5e525f9f667c422e4ff 100644
+index 8dc19b6..16dc2eb 100644
 --- a/media/audio/audio_input_ipc.h
 +++ b/media/audio/audio_input_ipc.h
 @@ -82,6 +82,9 @@ class MEDIA_EXPORT AudioInputIPC {
@@ -257,7 +257,7 @@ index 8dc19b6702b722a9f3a5e4c1c750ba33c9ca7ccb..16dc2eb30e2c8d345601d5e525f9f667
  
  }  // namespace media
 diff --git a/media/base/audio_capturer_source.h b/media/base/audio_capturer_source.h
-index 2809ec2b20878ef045e993b93b805d8ef98d8866..49c2d6210c2dcb894064570218d4f5bea016a5c1 100644
+index 2809ec2..49c2d62 100644
 --- a/media/base/audio_capturer_source.h
 +++ b/media/base/audio_capturer_source.h
 @@ -6,14 +6,20 @@
@@ -290,10 +290,10 @@ index 2809ec2b20878ef045e993b93b805d8ef98d8866..49c2d6210c2dcb894064570218d4f5be
    // Sets the capture volume, with range [0.0, 1.0] inclusive.
    virtual void SetVolume(double volume) = 0;
 diff --git a/third_party/blink/public/mojom/mediastream/media_stream.mojom b/third_party/blink/public/mojom/mediastream/media_stream.mojom
-index 4ecaef29708a30d4404bfce2b341f6f770ce1982..121cc14341dec7d7fbbd640e9db57b22d1f6498a 100644
+index 1662972..de4852e 100644
 --- a/third_party/blink/public/mojom/mediastream/media_stream.mojom
 +++ b/third_party/blink/public/mojom/mediastream/media_stream.mojom
-@@ -302,6 +302,17 @@ struct StreamDevicesSet {
+@@ -285,6 +285,17 @@ struct StreamDevicesSet {
    array<StreamDevices> stream_devices;
  };
  
@@ -311,7 +311,7 @@ index 4ecaef29708a30d4404bfce2b341f6f770ce1982..121cc14341dec7d7fbbd640e9db57b22
  // Per-frame browser-side interface that is used by the renderer process to
  // make media stream requests.
  interface MediaStreamDispatcherHost {
-@@ -354,6 +365,12 @@ interface MediaStreamDispatcherHost {
+@@ -337,6 +348,12 @@ interface MediaStreamDispatcherHost {
    StopStreamDevice(
        string device_id, mojo_base.mojom.UnguessableToken? session_id);
  
@@ -321,11 +321,11 @@ index 4ecaef29708a30d4404bfce2b341f6f770ce1982..121cc14341dec7d7fbbd640e9db57b22
 +                   AlloyCaptureStopReason reason,
 +                   pending_remote<AlloyCaptureStopAck>? ack);
 +
-   // Opens a device identified by `device_id`.
-   OpenDevice(int32 request_id, string device_id, MediaStreamType type)
-       => (bool success, string label, MediaStreamDevice device);
+   // Tells the browser process if the video capture is secure (i.e., all
+   // connected video sinks meet the requirement of output protection.).
+   // Note: the browser process only trusts the `is_secure` value in this Mojo
 diff --git a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
-index bfbf73fbdc0cb613d25b7723a23b58ac46ba1a6f..34f088ce2745af35956fe4e620a25b5b3ba3a056 100644
+index bfbf73f..34f088c 100644
 --- a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
 +++ b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
 @@ -16,6 +16,22 @@
@@ -376,7 +376,7 @@ index bfbf73fbdc0cb613d25b7723a23b58ac46ba1a6f..34f088ce2745af35956fe4e620a25b5b
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    if (processor_controls_)
 diff --git a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
-index ba8fdb76ada6e6fec428d3aa24e3af52ff67daff..5c0d02ce202bc4403a6bb2f1758dc0b90b237bf0 100644
+index ba8fdb7..5c0d02c 100644
 --- a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
 +++ b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
 @@ -71,6 +71,7 @@ class MODULES_EXPORT MojoAudioInputIPC
@@ -388,20 +388,20 @@ index ba8fdb76ada6e6fec428d3aa24e3af52ff67daff..5c0d02ce202bc4403a6bb2f1758dc0b9
    // AudioProcessorControls implementation
    void GetStats(GetStatsCB callback) override;
 diff --git a/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc b/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
-index cde6bff2e7eed7894f37d0dbefc4dd1f92e654fa..2c48dc0c998886f8d3cfb4e02f26559dc9c0574e 100644
+index 0d868ca..e5fe05b 100644
 --- a/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
 +++ b/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
-@@ -109,7 +109,7 @@ void LocalMediaStreamAudioSource::EnsureSourceIsStopped() {
+@@ -117,7 +117,7 @@ void LocalMediaStreamAudioSource::EnsureSourceIsStopped() {
    if (!source_)
      return;
  
 -  source_->Stop();
 +  StopAudioCapturer(*source_);
    source_ = nullptr;
- 
-   VLOG(1) << "Stopped local audio input device (session_id="
+   // `Stop()` joins the audio capture thread, so no concurrent
+   // `StopSourceOnError()` call can race with `InvalidatePendingErrorCallbacks`.
 diff --git a/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h b/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
-index 5cf7e3d5e96f02d8c8b7144fbb041365ff2498ae..d342228a739e1ae7cfd15e66c9b865485083c7dc 100644
+index 4f36bbd..6d9cae1 100644
 --- a/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
 +++ b/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
 @@ -41,6 +41,13 @@ class MockMojoMediaStreamDispatcherHost
@@ -415,24 +415,24 @@ index 5cf7e3d5e96f02d8c8b7144fbb041365ff2498ae..d342228a739e1ae7cfd15e66c9b86548
 +      mojo::PendingRemote<mojom::blink::AlloyCaptureStopAck>) override {
 +    StopStreamDevice(device_id, session_id);
 +  }
-   void OpenDevice(int32_t request_id,
-                   const String& device_id,
-                   mojom::blink::MediaStreamType type,
+ 
+   MOCK_METHOD3(SetCapturingLinkSecured,
+                void(const std::optional<base::UnguessableToken>&,
 diff --git a/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc b/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
-index 05ffaae1ca0b51dbd2f436122c0ce5c05d1f9a99..cf0c5230d2b22571c7c8b06747fc84ca4d59b05b 100644
+index 8c7e29f..9a86265 100644
 --- a/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
 +++ b/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
-@@ -328,7 +328,7 @@ void ProcessedLocalAudioSource::EnsureSourceIsStopped() {
-     dependency_factory_->GetWebRtcAudioDevice()->RemoveAudioCapturer(this);
+@@ -329,7 +329,7 @@ void ProcessedLocalAudioSource::EnsureSourceIsStopped() {
+     rtc_audio_device_ = nullptr;
    }
  
 -  source_to_stop->Stop();
 +  StopAudioCapturer(*source_to_stop);
- 
-   if (media_stream_audio_processor_) {
-     // Stop the audio processor to avoid feeding render data into the processor.
+   // `Stop()` joins the audio capture thread, so no concurrent
+   // `StopSourceOnError()` call can race with `InvalidatePendingErrorCallbacks`.
+   InvalidatePendingErrorCallbacks();
 diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
-index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9ec90caa12 100644
+index 3bbaec8..bd68743 100644
 --- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
 +++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
 @@ -19,6 +19,7 @@
@@ -443,7 +443,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
  #include "media/base/audio_parameters.h"
  #include "media/base/media_switches.h"
  #include "media/capture/video_capture_types.h"
-@@ -76,6 +77,26 @@ using blink::mojom::MediaStreamType;
+@@ -75,6 +76,26 @@ using blink::mojom::MediaStreamType;
  using AudioSourceErrorCode = media::AudioCapturerSource::ErrorCode;
  
  namespace {
@@ -470,7 +470,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
  void LogCameraCaptureCapability(CameraCaptureCapability capability) {
    base::UmaHistogramEnumeration(
        "Media.MediaDevices.GetUserMedia.CameraCaptureCapability", capability);
-@@ -1845,6 +1866,13 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
+@@ -1933,6 +1954,13 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
  
    std::unique_ptr<blink::MediaStreamAudioSource> audio_source =
        CreateAudioSource(device, std::move(source_ready));
@@ -484,7 +484,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
    audio_source->SetStopCallback(BindOnce(
        &UserMediaProcessor::OnLocalSourceStopped, WrapWeakPersistent(this)));
  
-@@ -2479,6 +2507,29 @@ void UserMediaProcessor::StopAllProcessing() {
+@@ -2587,6 +2615,29 @@ void UserMediaProcessor::StopAllProcessing() {
      StopLocalSource(*it, true);
      it = local_sources_.erase(it);
    }
@@ -514,7 +514,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
  }
  
  void UserMediaProcessor::OnLocalSourceStopped(
-@@ -2504,6 +2555,23 @@ void UserMediaProcessor::OnLocalSourceStopped(
+@@ -2612,6 +2663,23 @@ void UserMediaProcessor::OnLocalSourceStopped(
    }
  
    String device_id(source_impl->device().id.data());
@@ -538,7 +538,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
    GetMediaStreamDispatcherHost()->StopStreamDevice(
        device_id, source_impl->device().serializable_session_id());
  }
-@@ -2523,9 +2591,23 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
+@@ -2631,9 +2699,23 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
        media_stream_device_observer->RemoveStreamDevice(source_impl->device());
      }
  
@@ -566,7 +566,7 @@ index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9e
  
    source_impl->ResetSourceStoppedCallback();
 diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.h b/third_party/blink/renderer/modules/mediastream/user_media_processor.h
-index eb6d21bf21cdd631d34034b000e785a9a5dd34d1..977b05aba96fa11f42e5cb00b7021f000175510f 100644
+index ee463ac..31b4524 100644
 --- a/third_party/blink/renderer/modules/mediastream/user_media_processor.h
 +++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.h
 @@ -9,6 +9,7 @@
@@ -577,7 +577,7 @@ index eb6d21bf21cdd631d34034b000e785a9a5dd34d1..977b05aba96fa11f42e5cb00b7021f00
  #include "base/gtest_prod_util.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/scoped_refptr.h"
-@@ -209,6 +210,10 @@ class MODULES_EXPORT UserMediaProcessor
+@@ -213,6 +214,10 @@ class MODULES_EXPORT UserMediaProcessor
  
    // Called when |source| has been stopped from JavaScript.
    void OnLocalSourceStopped(const blink::WebMediaStreamSource& source);
@@ -588,7 +588,7 @@ index eb6d21bf21cdd631d34034b000e785a9a5dd34d1..977b05aba96fa11f42e5cb00b7021f00
  
    // Creates a WebKit representation of a stream source based on
    // |device| from the MediaStreamDispatcherHost.
-@@ -334,8 +339,16 @@ class MODULES_EXPORT UserMediaProcessor
+@@ -343,8 +348,16 @@ class MODULES_EXPORT UserMediaProcessor
    LocalStreamSources local_sources_;
    LocalStreamSources pending_local_sources_;
  
@@ -606,10 +606,10 @@ index eb6d21bf21cdd631d34034b000e785a9a5dd34d1..977b05aba96fa11f42e5cb00b7021f00
    // UserMedia requests are processed sequentially. |current_request_info_|
    // contains the request currently being processed.
 diff --git a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
-index addd76335b12ec3e2b1a69d9c0deda44575c6541..0f811d9be76037f36457bcb6dba60adfa730ba71 100644
+index dd6c134..a8c89bb 100644
 --- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
 +++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
-@@ -228,6 +228,29 @@ void MediaStreamAudioSource::DoStopSource() {
+@@ -238,6 +238,29 @@ void MediaStreamAudioSource::DoStopSource() {
    is_stopped_ = true;
  }
  
@@ -639,7 +639,7 @@ index addd76335b12ec3e2b1a69d9c0deda44575c6541..0f811d9be76037f36457bcb6dba60adf
  void MediaStreamAudioSource::StopAudioDeliveryTo(MediaStreamAudioTrack* track) {
    DCHECK(GetTaskRunner()->BelongsToCurrentThread());
    const bool did_remove_last_track = deliverer_.RemoveConsumer(track);
-@@ -241,6 +264,7 @@ void MediaStreamAudioSource::StopAudioDeliveryTo(MediaStreamAudioTrack* track) {
+@@ -251,6 +274,7 @@ void MediaStreamAudioSource::StopAudioDeliveryTo(MediaStreamAudioTrack* track) {
    if (!is_stopped_ && did_remove_last_track) {
      LogMessage(base::StringPrintf("%s => (last track removed, stopping source)",
                                    __func__));
@@ -648,10 +648,10 @@ index addd76335b12ec3e2b1a69d9c0deda44575c6541..0f811d9be76037f36457bcb6dba60adf
    }
  }
 diff --git a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
-index ed4904cbf96bf28b2283ddd9fd2a53ee934bb392..039c8561a10920dedcb47c0e1485732a3f90d0e6 100644
+index 7a03d53..8f7cca3 100644
 --- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
 +++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
-@@ -147,6 +147,13 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+@@ -153,6 +153,13 @@ class PLATFORM_EXPORT MediaStreamAudioSource
  
    std::optional<media::AudioCapturerSource::ErrorCode> ErrorCode();
  
@@ -665,7 +665,7 @@ index ed4904cbf96bf28b2283ddd9fd2a53ee934bb392..039c8561a10920dedcb47c0e1485732a
    // Returns a new MediaStreamAudioTrack. |id| is the blink track's ID in UTF-8.
    // Subclasses may override this to provide an extended implementation.
    virtual std::unique_ptr<MediaStreamAudioTrack> CreateMediaStreamAudioTrack(
-@@ -173,6 +180,7 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+@@ -179,6 +186,7 @@ class PLATFORM_EXPORT MediaStreamAudioSource
    // A default no-op implementation is provided in this base class. Subclasses
    // should override this method.
    virtual void EnsureSourceIsStopped();
@@ -673,7 +673,7 @@ index ed4904cbf96bf28b2283ddd9fd2a53ee934bb392..039c8561a10920dedcb47c0e1485732a
  
    // Stops the source and start the |new_device|.
    // A default no-op implementation is provided in this base class. Subclasses
-@@ -231,6 +239,9 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+@@ -245,6 +253,9 @@ class PLATFORM_EXPORT MediaStreamAudioSource
  
    // Set to true once this source has been permanently stopped.
    bool is_stopped_;

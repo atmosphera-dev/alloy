@@ -9,6 +9,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/pickle.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/unguessable_token.h"
@@ -372,25 +373,19 @@ void AlloyGuestClipboard::ReadFilenamesAtSequence(ui::ClipboardBuffer buffer,
             }, self, buffer, expected, admitted, std::move(callback)), admitted);
       }, shared_from_this(), buffer, expected, admitted, std::move(callback)), admitted);
 }
-void AlloyGuestClipboard::ReadURL(const std::optional<ui::DataTransferEndpoint>&,
+void AlloyGuestClipboard::ReadURL(const std::optional<ui::DataTransferEndpoint>& endpoint,
     ReadUrlCallback callback) const {
+  ReadURLs(endpoint, base::BindOnce(
+      [](ReadUrlCallback callback, std::vector<ui::ClipboardUrlInfo> links) {
+        std::move(callback).Run(links.empty() ? ui::ClipboardUrlInfo()
+                                              : std::move(links.front()));
+      }, std::move(callback)));
+}
+void AlloyGuestClipboard::ReadURLs(const std::optional<ui::DataTransferEndpoint>&,
+    ReadUrlsCallback callback) const {
   Read(ui::ClipboardBuffer::kCopyPaste, ui::ClipboardFormatType::UrlType().GetName(), base::BindOnce(
-      [](ReadUrlCallback callback, Result result) {
-        ui::ClipboardUrlInfo url;
-        auto bytes = Bytes(std::move(result));
-        if (bytes.size() % 2 == 0) {
-          std::u16string bookmark;
-          bookmark.reserve(bytes.size() / 2);
-          for (size_t index = 0; index < bytes.size(); index += 2)
-            bookmark.push_back(static_cast<uint8_t>(bytes[index]) |
-                               (static_cast<uint16_t>(static_cast<uint8_t>(bytes[index + 1])) << 8));
-          const auto split = bookmark.find(u'\n');
-          if (split != std::u16string::npos) {
-            url.url = GURL(bookmark.substr(0, split));
-            url.title = bookmark.substr(split + 1);
-          }
-        }
-        std::move(callback).Run(std::move(url));
+      [](ReadUrlsCallback callback, Result result) {
+        std::move(callback).Run(DecodeLinks(Bytes(std::move(result))));
       }, std::move(callback)));
 }
 void AlloyGuestClipboard::ReadData(const ui::ClipboardFormatType& format,
@@ -459,17 +454,47 @@ void AlloyGuestClipboard::WriteFilenames(std::vector<ui::FileInfo> files) {
   transaction_.details.Set("file-capabilities", std::move(tokens));
   Add("@files", {});
 }
-void AlloyGuestClipboard::WriteURL(const ui::ClipboardUrlInfo& url) {
-  std::u16string bookmark = url.url.is_valid() ? base::UTF8ToUTF16(url.url.spec()) : std::u16string();
-  bookmark += u'\n'; bookmark += url.title;
+// static
+std::string AlloyGuestClipboard::EncodeLinks(
+    base::span<const ui::ClipboardUrlInfo> links) {
+  std::u16string text;
+  for (const auto& link : links) {
+    if (!link.url.is_valid()) continue;
+    if (!text.empty()) text += u'\n';
+    text += base::UTF8ToUTF16(link.url.spec());
+    text += u'\n';
+    text += base::CollapseWhitespace(link.title,
+                                     /*trim_sequences_with_line_breaks=*/false);
+  }
   std::string bytes;
-  if (bookmark.size() > bytes.max_size() / 2) { transaction_valid_ = false; return; }
-  bytes.reserve(bookmark.size() * 2);
-  for (char16_t unit : bookmark) {
+  bytes.reserve(text.size() * 2);
+  for (char16_t unit : text) {
     bytes.push_back(static_cast<char>(unit & 255));
     bytes.push_back(static_cast<char>(unit >> 8));
   }
-  Add(ui::ClipboardFormatType::UrlType().GetName(), std::move(bytes));
+  return bytes;
+}
+// static
+std::vector<ui::ClipboardUrlInfo> AlloyGuestClipboard::DecodeLinks(
+    std::string_view bytes) {
+  std::vector<ui::ClipboardUrlInfo> links;
+  if (bytes.size() % 2) return links;
+  std::u16string text;
+  text.reserve(bytes.size() / 2);
+  for (size_t index = 0; index < bytes.size(); index += 2)
+    text.push_back(static_cast<uint8_t>(bytes[index]) |
+                   (static_cast<uint16_t>(static_cast<uint8_t>(bytes[index + 1])) << 8));
+  const auto lines = base::SplitString(text, u"\n", base::KEEP_WHITESPACE,
+                                       base::SPLIT_WANT_ALL);
+  for (size_t line = 0; line + 1 < lines.size(); line += 2) {
+    ui::ClipboardUrlInfo link{.url = GURL(lines[line]), .title = lines[line + 1]};
+    if (link.url.is_valid()) links.push_back(std::move(link));
+  }
+  return links;
+}
+void AlloyGuestClipboard::WriteURLs(base::span<const ui::ClipboardUrlInfo> urls) {
+  auto bytes = EncodeLinks(urls);
+  if (!bytes.empty()) Add(ui::ClipboardFormatType::UrlType().GetName(), std::move(bytes));
 }
 void AlloyGuestClipboard::WriteWebSmartPaste() {
   Add(ui::ClipboardFormatType::WebKitSmartPasteType().GetName(), {});

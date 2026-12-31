@@ -181,6 +181,10 @@ the host sleeps until the app reads or is gone.
 Pages, workers and Chromium's services have timers of their own, which still run.
 The supervisor and the init of the enclosure look for ended children 10 times a second.
 
+Alloy's threads in the app's process have names that begin with `Alloy`, for tools:
+`AlloySession`, `AlloySupervisor`, `AlloyStream`, `AlloyMedia`, `AlloyIntegrate`,
+`AlloyDevTools`, `AlloyGpuFences` and `AlloyCapture`.
+
 ## Process and extension boundary
 
 The app uses a C-only

@@ -18,6 +18,7 @@
 #include "brave/alloy/guest/stream/input.h"
 #include "brave/alloy/guest/stream/presentation_timing.h"
 #include "brave/alloy/guest/session/view_referee.h"
+#include "brave/alloy/thread_name.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include <atomic>
 
@@ -709,6 +710,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     referee_->Resolve(delivery->ticket, ViewReferee::Outcome::kDelivered);
   }
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloyStream");
     for (;;) {
       std::function<void()> task;
       std::deque<CallbackTask> abandoned;

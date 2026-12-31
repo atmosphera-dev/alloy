@@ -21,6 +21,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/integration/clipboard.h"
 #include "brave/alloy/guest/integration/file_access.h"
+#include "brave/alloy/thread_name.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/libcef/common/api_version_util.h"
 
@@ -1054,6 +1055,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     request->End();
   }
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloyIntegrate");
     for (;;) {
       std::function<void()> task;
       {

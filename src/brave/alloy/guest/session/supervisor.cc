@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/supervisor.h"
 #include "brave/alloy/guest/linux_lock/pinned_spawn.h"
+#include "brave/alloy/thread_name.h"
 #include "base/process/alloy_guest_runtime.h"
 
 #include <cerrno>
@@ -513,6 +514,7 @@ LaunchOutcome StartSupervisor(Supervisor* child, std::string* unavailable,
   child->owner = std::make_unique<CustodyOwner>();
   auto& owner = *child->owner;
   owner.thread = std::thread([child, install, developmental_unavailable, gpu_adapter] {
+    ALLOY_NAME_THIS_THREAD("AlloySupervisor");
     auto& context = *child->owner;
     auto outcome = StartOnOwner(child, &context.unavailable, install, developmental_unavailable, gpu_adapter);
     {

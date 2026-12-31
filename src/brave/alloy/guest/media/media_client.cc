@@ -15,6 +15,7 @@
 #include <utility>
 #include "brave/alloy/guest/media/pcm_ring.h"
 #include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/thread_name.h"
 #include "media/base/channel_layout.h"
 namespace alloy::guest::media {
 namespace {
@@ -359,6 +360,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return std::distance(live_.lower_bound(capture_ << kPcmPacketBits), live_.end());
   }
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloyMedia");
     for (;;) {
       std::function<void()> task;
       std::deque<std::function<void()>> abandoned;

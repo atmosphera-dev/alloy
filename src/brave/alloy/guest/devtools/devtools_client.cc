@@ -12,6 +12,7 @@
 #include "base/strings/string_util.h"
 #include "brave/alloy/guest/devtools/chunker.h"
 #include "brave/alloy/guest/devtools/wire.h"
+#include "brave/alloy/thread_name.h"
 
 namespace alloy::guest::devtools {
 
@@ -198,6 +199,7 @@ class ClientState final : public ExtensionSink,
   }
 
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloyDevTools");
     // The callbacks of the endpoint this one replaced come first. Whoever
     // waits for this endpoint thereby waits for that one too.
     if (auto previous = std::move(previous_)) {

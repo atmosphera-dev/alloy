@@ -8,6 +8,10 @@ source_set("data_paths") {
   ]
 }
 
+source_set("thread_name") {
+  sources = [ "thread_name.h" ]
+}
+
 group("site_records_tests") {
   testonly = true
   deps = [ "site_records:alloy_site_records_unittests" ]

@@ -811,8 +811,15 @@ def paused_updates(out, evidence, base, server, rounds=1000):
                 for tree in trees for node in tree['nodes'] if node['role'] != 'inlineTextBox'}
 
     def pause(page):
+        """Returns a check that nothing has come since, which first gives late ones two seconds."""
         assert page.client.command({'op': 'pause'})['ok']
         page.quiet(1)  # Those on their way.
+        since = len(page.client.events)
+
+        def silent():
+            page.quiet(2)
+            assert not any(event['event'] == 'update' for event in page.client.events[since:]), 'an update came while paused'
+        return silent
 
     def resume(page, count=1):
         """The first update after it."""
@@ -830,10 +837,10 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         page.load('twenty', 'nothing')
         page.settled()
         known = elements(page.client.trees.values())
-        pause(page)
+        silent = pause(page)
         server.hold_page.set()
         assert page.true(lambda: receipt(server, '/order', {'step': ['twenty']}), 30)
-        assert not page.quiet(2), 'an update came while paused'
+        silent()
         first = resume(page)
         assert 'Change 20' in names(first), 'the page of before'
         # The text has other elements now, everything else is what it was.
@@ -845,19 +852,19 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         page.settled()
         known = elements(page.client.trees.values())
         assert elements(resume(page)['trees']) == known  # Without a pause.
-        pause(page)
+        pause(page)()
         assert elements(resume(page, 3)['trees']) == known
 
     def other_page(page):
         page.load('still', 'nothing')
         page.settled()
-        pause(page)
+        silent = pause(page)
         before = len(page.client.events)
         assert page.client.command({'op': 'navigate', 'url': f'{base}/replacement.html'})['ok']
         loaded = page.client.wait('load', lambda v: v['status'] == 200, after=before)
         assert page.client.command({'op': 'configure', 'width': 700, 'height': 500, 'scale': 1.0})['ok']
         geometry = page.client.wait('configured', lambda v: v['width'] == 700, after=before)
-        assert not page.quiet(2), 'an update came while paused'
+        silent()
         first = resume(page)
         assert (first['document'], first['geometry']) == (loaded['document'], geometry['geometry']), first
         assert 'Replacement Action' in names(first) and 'Late button' not in names(first), names(first)
@@ -869,24 +876,24 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         page.client.command({'op': 'navigate', 'url': f'{base}/replacement.html'})
         page.client.node('Replacement Action')
         page.settled()
-        pause(page)
+        silent = pause(page)
         before = len(page.client.events)
         assert page.client.command({'op': 'back'})['ok']
         loaded = page.client.wait('load', after=before)
-        assert not page.quiet(2), 'an update came while paused'
+        silent()
         first = resume(page)
         assert first['document'] == loaded['document'] and 'Late button' in names(first), names(first)
 
     def crash(page):
         page.load('still', 'nothing')
         page.settled()
-        pause(page)
+        silent = pause(page)
         processes = OwnedProcesses(page.client.child.pid, out)
         try:
             processes.kill_all('renderer')
         finally:
             processes.close()
-        assert not page.quiet(2), 'an update came while paused'
+        silent()
         assert not resume(page)['trees']
         page.load('still', 'nothing')
         page.client.node('Late button')
@@ -895,19 +902,20 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         page.load('still', 'nothing')
         page.settled()
         button, _ = page.client.node('Late button')
-        pause(page)
+        silent = pause(page)
         assert page.client.action(button)['outcome'] == 'accepted'
         assert page.true(lambda: receipt(server, '/order', {'step': ['pressed']}), 30)
         assert page.client.action(dict(button, node_generation='999'))['outcome'] == 'rejected:stale-node'
+        silent()
         resume(page)
 
     def resync_while_paused(page):
         page.load('still', 'whole-frame')
         page.settled()
-        pause(page)
+        silent = pause(page)
         for _ in range(3):
             assert page.client.command({'op': 'resync'})['ok']
-        assert not page.quiet(2), 'an update came while paused'
+        silent()
         known = list(page.client.trees.values())
         assert set(descriptions(known, [resume(page), *page.quiet(3)])) == set(page.client.trees), 'not every frame answered'
 
@@ -925,6 +933,14 @@ def paused_updates(out, evidence, base, server, rounds=1000):
                 processes.kill_all('renderer')
                 processes.close()
             page.client.pump(0.003)
+        # A navigation that meets a page whose process has just ended is given up. That is not what this is about.
+        page.client.command({'op': 'resume'})
+
+        def open_requests():
+            return ({event['id'] for event in page.client.events if event['event'] == 'queued' and event['op'] == 'navigate'} -
+                    {event['request'] for event in page.client.events if event['event'] == 'load'})
+        assert page.true(lambda: not open_requests(), 90), open_requests()
+        page.quiet(1)
         after = len(page.client.events)
         page.client.command({'op': 'navigate', 'url': f'{base}/late.html?hang=nothing&do=always&last'})
         page.client.wait('load', lambda v: v['status'] == 200, after=after)
@@ -935,9 +951,9 @@ def paused_updates(out, evidence, base, server, rounds=1000):
                         if node['name'].startswith('Always ')), default=0)
         first = count(page.client.trees.values())
         assert page.true(lambda: count(page.client.trees.values()) > first + 20, 30), 'the updates have stopped'
-        pause(page)
+        silent = pause(page)
         last = count(page.client.trees.values())
-        assert not page.quiet(1), 'an update came while paused'
+        silent()
         assert count(resume(page)['trees']) > last, 'the page of before'
         return {'snapshots': sum(event['event'] == 'update' and event['snapshot'] for event in page.client.events)}
 

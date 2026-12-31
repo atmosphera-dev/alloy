@@ -6,6 +6,7 @@
 #define BRAVE_COMPONENTS_BRAVE_SHIELDS_CORE_BROWSER_AD_BLOCK_FILTERS_PROVIDER_MANAGER_H_
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 #include "base/containers/flat_set.h"
 #include "base/functional/callback.h"
@@ -34,13 +35,18 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
  private:
   bool AreAllProvidersInitialized(bool) const;
   void InvalidateLoads(bool);
-  void SourceLoaded(uint64_t,Parse);
+  // Kind by kind, and in each kind the first added first. The kinds arrive at a
+  // start in any order, each of them always in the same one.
+  std::vector<raw_ptr<AdBlockFiltersProvider>> ProvidersInOrder(bool is_default) const;
+  void SourceLoaded(uint64_t,size_t place,Parse);
   void FinishLoad(uint64_t);
   struct Pending {
     bool is_default;Loaded done;std::vector<Parse> results;size_t remaining;
   };
   std::map<uint64_t,Pending> pending_;
   uint64_t next_load_=0;
+  std::map<std::pair<bool,raw_ptr<AdBlockFiltersProvider>>,uint64_t> added_;
+  uint64_t next_added_=0;
   base::flat_set<raw_ptr<AdBlockFiltersProvider>> default_engine_filters_providers_;
   base::flat_set<raw_ptr<AdBlockFiltersProvider>> additional_engine_filters_providers_;
   base::CancelableTaskTracker task_tracker_;

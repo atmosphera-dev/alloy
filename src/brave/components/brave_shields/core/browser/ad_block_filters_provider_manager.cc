@@ -3,6 +3,7 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this file,
 // You can obtain one at https://mozilla.org/MPL/2.0/.
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
+#include <algorithm>
 #include <limits>
 #include "base/check.h"
 #include "base/check_op.h"
@@ -21,11 +22,13 @@ void AdBlockFiltersProviderManager::InvalidateLoads(bool which) {
 }
 void AdBlockFiltersProviderManager::AddProvider(AdBlockFiltersProvider* provider,bool which) {
   auto rv=which ? default_engine_filters_providers_.insert(provider) : additional_engine_filters_providers_.insert(provider);
-  DCHECK(rv.second);provider->AddObserver(this);InvalidateLoads(which);
+  DCHECK(rv.second);added_[{which,provider}]=++next_added_;
+  provider->AddObserver(this);InvalidateLoads(which);
 }
 void AdBlockFiltersProviderManager::RemoveProvider(AdBlockFiltersProvider* provider,bool which) {
   auto& providers=which ? default_engine_filters_providers_ : additional_engine_filters_providers_;
   auto found=providers.find(provider);DCHECK(found!=providers.end());providers.erase(found);
+  added_.erase({which,provider});
   InvalidateLoads(which);NotifyObservers(which);
 }
 void AdBlockFiltersProviderManager::MaybeNotifyObserver(AdBlockFiltersProvider::Observer& observer,bool which) {
@@ -49,27 +52,36 @@ bool AdBlockFiltersProviderManager::AreAllProvidersInitialized(bool which) const
   for(AdBlockFiltersProvider* provider:providers)if(!provider->IsInitialized())return false;
   return true;
 }
+std::vector<raw_ptr<AdBlockFiltersProvider>> AdBlockFiltersProviderManager::ProvidersInOrder(bool which) const {
+  const auto& providers=GetProviders(which);
+  std::vector<raw_ptr<AdBlockFiltersProvider>> ordered(providers.begin(),providers.end());
+  std::ranges::sort(ordered,{},[&](const raw_ptr<AdBlockFiltersProvider>& provider) {
+    return std::pair(provider->GetNameForDebugging(),added_.at({which,provider}));
+  });
+  return ordered;
+}
 void AdBlockFiltersProviderManager::LoadFilterSet(Loaded){NOTREACHED();}
 void AdBlockFiltersProviderManager::LoadFilterSetForEngine(bool which,Loaded done) {
   CHECK_NE(next_load_,std::numeric_limits<uint64_t>::max());const auto id=++next_load_;
-  const auto& providers=GetProviders(which);
-  pending_.emplace(id,Pending{which,std::move(done),{},providers.size()});
+  const auto providers=ProvidersInOrder(which);
+  pending_.emplace(id,Pending{which,std::move(done),std::vector<Parse>(providers.size()),providers.size()});
   if(providers.empty()){FinishLoad(id);return;}
-  for(AdBlockFiltersProvider* provider:providers)task_tracker_.PostTask(
+  for(size_t place=0;place<providers.size();++place)task_tracker_.PostTask(
       base::SequencedTaskRunner::GetCurrentDefault().get(),FROM_HERE,
-      base::BindOnce(&AdBlockFiltersProvider::LoadFilterSet,provider->AsWeakPtr(),
-          base::BindOnce(&AdBlockFiltersProviderManager::SourceLoaded,weak_factory_.GetWeakPtr(),id)));
+      base::BindOnce(&AdBlockFiltersProvider::LoadFilterSet,providers[place]->AsWeakPtr(),
+          base::BindOnce(&AdBlockFiltersProviderManager::SourceLoaded,weak_factory_.GetWeakPtr(),id,place)));
 }
-void AdBlockFiltersProviderManager::SourceLoaded(uint64_t id,Parse parse) {
+void AdBlockFiltersProviderManager::SourceLoaded(uint64_t id,size_t place,Parse parse) {
   auto found=pending_.find(id);if(found==pending_.end())return;
-  auto& load=found->second;load.results.push_back(std::move(parse));
+  auto& load=found->second;load.results[place]=std::move(parse);
   CHECK_GT(load.remaining,0u);if(--load.remaining==0)FinishLoad(id);
 }
 void AdBlockFiltersProviderManager::FinishLoad(uint64_t id) {
   auto found=pending_.find(id);CHECK(found!=pending_.end());
   auto done=std::move(found->second.done);auto results=std::move(found->second.results);pending_.erase(found);
-  // Preserve the native completion order while keeping private callbacks owned
-  // here until the entire snapshot is ready. External loaders hold only id+weak.
+  // The order of the providers, whichever answered first: a compiled engine fits
+  // only the same lists in the same order. Private callbacks are owned here until
+  // the entire snapshot is ready. External loaders hold only id+weak.
   std::move(done).Run(base::BindOnce([](std::vector<Parse> results,rust::Box<adblock::FilterSet>* set) {
     for(auto& parse:results)std::move(parse).Run(set);
   },std::move(results)));

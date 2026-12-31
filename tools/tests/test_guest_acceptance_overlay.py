@@ -50,8 +50,8 @@ class OverlayDecodeTest(unittest.TestCase):
         self.assertIsNone(verify_overlay.marker(bytes(verify_overlay.MARKER_STRIDE)))
 
 
-# Sound minus picture in ms for tones 1 to 9, as this check measured them on
-# 2026-12-31 in the 39 of 40 runs that it accepted. The page counter advanced
+# Sound minus picture in ms for tones 1 to 9, as this check measured them, then
+# in 10 ms blocks, on 2026-12-31 in the 39 of 40 runs that it accepted. The page counter advanced
 # by one for each display frame in all of them.
 ACCEPTED_RUNS = (
     (11, 4, 17, 8, 7, 11, 10, 0, 11), (1, 10, 15, 5, 5, 7, 11, 0, 11), (17, 6, 20, 1, 1, 3, 7, 3, 3),
@@ -160,6 +160,77 @@ class OffsetLimitTest(unittest.TestCase):
         run = (25,) * 5 + (42,) * 4
         with self.assertRaisesRegex(ValueError, 'offset'):
             verify_overlay.verify_offsets(offsets_us(run), [(67, 1)])
+
+
+def made_up_sound(parts):
+    """One channel from (stage or None for silence, samples); the oscillator's phase runs on."""
+    sound, phase = array('f'), 0.0
+    for stage, count in parts:
+        if stage is None:
+            sound.extend([0.0] * count)
+            continue
+        advance = 2 * math.pi * (400 + 200 * stage) / verify_overlay.RATE
+        sound.extend(0.25 * math.sin(phase + index * advance) for index in range(count))
+        phase += count * advance
+    return sound
+
+
+class ToneStartTest(unittest.TestCase):
+    MS = verify_overlay.RATE // 1000
+    # Starts at every millisecond of a 10 ms block, and between them.
+    PLACES = [20 * MS + place for place in range(0, 10 * MS, MS - 5)]
+
+    def assert_start(self, before, stage, at):
+        starts = verify_overlay.tone_starts(made_up_sound([(before, at), (stage, 15 * self.MS)]))
+        with self.subTest(before=before, stage=stage, at=at):
+            self.assertEqual(list(starts), [stage] if before is None else [before, stage])
+            self.assertLess(abs(starts[stage] - at), 2 * self.MS)
+
+    def test_each_tone_is_found_after_silence(self):
+        for stage in range(1, 11):
+            for at in self.PLACES:
+                self.assert_start(None, stage, at)
+
+    def test_each_tone_is_found_straight_after_another_one(self):
+        for stage in range(1, 11):
+            for before in {(stage + 8) % 10 + 1, stage % 10 + 1}:
+                for at in self.PLACES:
+                    self.assert_start(before, stage, at)
+
+    def test_a_break_in_a_tone_is_no_new_start(self):
+        for at in self.PLACES:
+            sound = made_up_sound([(5, at), (None, 80 * self.MS), (5, at), (6, 20 * self.MS)])
+            starts = verify_overlay.tone_starts(sound)
+            with self.subTest(at=at):
+                self.assertEqual(list(starts), [5, 6])
+                self.assertLess(starts[5], 2 * self.MS)
+                self.assertLess(abs(starts[6] - 2 * at - 80 * self.MS), 2 * self.MS)
+
+    def test_silence_and_other_sounds_are_no_tone(self):
+        self.assertEqual(verify_overlay.tone_starts(made_up_sound([(None, 1000)])), {})
+        self.assertEqual(verify_overlay.tone_starts(made_up_sound([(0.5, 2000), (3.5, 2000)])), {})
+
+
+class SlideTest(unittest.TestCase):
+    """Sound that slides evenly from its pictures between the first and the last graded tone."""
+    def offsets(self, slide_ms, place):
+        stages = [10, *range(1, 10)]
+        period = 4 * verify_overlay.RATE // 60
+        starts = [0] + [index * period + place + round(slide_ms * (index - 1) * verify_overlay.RATE / 8000)
+                        for index in range(1, 10)] + [11 * period]
+        mono = made_up_sound([(stage, end - start) for stage, start, end in zip(stages, starts, starts[1:])])
+        pcm = array('f', (sample for sample in mono for _ in range(verify_overlay.CHANNELS)))
+        pictures = [(round(frame * 1_000_000 / 60), (stages[frame // 4], 0, 0, 1)) for frame in range(40)]
+        shown = [(frame, 1_000_000 + frame * 16_666, frame) for frame in range(40)]
+        return verify_overlay.verify_tones(pictures, pcm, 0, shown)
+
+    def test_19_ms_are_accepted_and_21_ms_refused_at_any_place(self):
+        for direction in (1, -1):
+            for place in range(0, 480, 53):
+                with self.subTest(direction=direction, place=place):
+                    self.assertEqual(self.offsets(direction * 19, place)[1], 0)
+                    with self.assertRaisesRegex(ValueError, 'drift'):
+                        self.offsets(direction * 21, place)
 
 
 class ToneTest(unittest.TestCase):

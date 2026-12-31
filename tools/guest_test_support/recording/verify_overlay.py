@@ -6,8 +6,10 @@ import argparse
 from array import array
 from bisect import bisect_left
 from fractions import Fraction
+import functools
 import json
 import math
+import operator
 from pathlib import Path
 import subprocess
 import sys
@@ -193,11 +195,43 @@ def verify_gaps(gaps, pcm, recorder, origin_us, packet_count):
     return frames
 
 
-def tone_power(samples, frequency):
+@functools.lru_cache(maxsize=None)
+def tone_wave(frequency, count):
     angular = 2 * math.pi * frequency / RATE
-    real = sum(sample * math.cos(index * angular) for index, sample in enumerate(samples))
-    imag = sum(sample * math.sin(index * angular) for index, sample in enumerate(samples))
+    return ([math.cos(index * angular) for index in range(count)],
+            [math.sin(index * angular) for index in range(count)])
+
+
+def tone_power(samples, frequency):
+    cosine, sine = tone_wave(frequency, len(samples))
+    real = sum(map(operator.mul, samples, cosine))
+    imag = sum(map(operator.mul, samples, sine))
     return (real * real + imag * imag) * 2 / len(samples)
+
+
+def is_tone(samples, stage):
+    energy = sum(map(operator.mul, samples, samples))
+    return energy >= 0.01 and tone_power(samples, 400 + 200 * stage) > 0.8 * energy
+
+
+def tone_starts(samples):
+    """The first sample of each stage's tone in one channel, in order."""
+    # A 10 ms window has an integral number of cycles for each source tone.
+    window = RATE // 100
+    step = RATE // 1000
+    starts = {}
+    for begin in range(0, len(samples) - window + 1, step):
+        # A window that is mostly a tone found before cannot be mostly another one.
+        stage = next((stage for stage in range(1, 11) if stage not in starts and
+                      is_tone(samples[begin:begin + window], stage)), None)
+        if stage is None:
+            continue
+        first = next(at for at in range(max(0, begin - step + 1), begin + 1)
+                     if is_tone(samples[at:at + window], stage))
+        # The tone fills this window to 80% after silence, and to a little more
+        # after another tone.
+        starts[stage] = first + window // 10
+    return starts
 
 
 def shown_page_frames(counters, recorded):
@@ -253,18 +287,8 @@ def verify_offsets(offsets, moves):
 
 
 def verify_tones(pictures, pcm, audio_start, shown):
-    # A 10 ms block has an integral number of cycles for each source tone.
-    block = RATE // 100
-    first_tone = {}
-    for start in range(0, len(pcm) // CHANNELS - block + 1, block):
-        samples = pcm[start * CHANNELS:(start + block) * CHANNELS:CHANNELS]
-        energy = sum(sample * sample for sample in samples)
-        if energy < 0.01:
-            continue
-        for stage in range(1, 11):
-            if tone_power(samples, 400 + 200 * stage) > 0.8 * energy:
-                first_tone.setdefault(stage, audio_start + start * 1_000_000 // RATE)
-                break
+    first_tone = {stage: audio_start + start * 1_000_000 // RATE
+                  for stage, start in tone_starts(pcm[::CHANNELS]).items()}
     first_picture = {}
     positions = {}
     for position, (pts, effect) in enumerate(pictures):

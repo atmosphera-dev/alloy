@@ -45,7 +45,9 @@ The audio-start click has its own visible and audible marker; steady-state
 A/V sync grading starts with the next action.
 
 Sound may be at most 40 ms from its picture at each graded tone, and that
-distance may move by at most 20 ms from the first to the last one. The page
+distance may move by at most 20 ms from the first to the last one. A tone
+starts where a 10 ms window is mostly that tone; the window moves by 1 ms and
+then by samples, which finds the start to within 2 ms. The page
 also paints a counter of its animation frames. Chromium sometimes shows the
 page one frame later than usual and catches up again; the counter then steps
 unlike the display times in `recorded.jsonl`. One such frame between the

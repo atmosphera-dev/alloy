@@ -5,6 +5,7 @@
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/control_queue.h"
+#include "brave/alloy/guest/session/host_turns.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/view.h"
 #include "brave/alloy/guest/stream/gpu_recovery.h"
@@ -416,7 +417,7 @@ class NativeView final : public CefClient,
                           const std::string& payload, ProviderReply reply, DeliveryCheck check = {}) {
      integration_.Call(owner, operation, payload, std::move(reply), std::move(check));
    }
-   void SweepIntegration() { integration_.Sweep(); }
+   bool SweepIntegration() { return integration_.Sweep(); }
   void AccessibilityCall(const Owner& owner, const std::string& operation,
                           const std::string& payload, ProviderReply reply) {
     if (!accessibility_) { reply(ProviderResult::kCancelled, {}); return; }
@@ -1874,15 +1875,23 @@ int RunBrowser(const CefMainArgs& args) {
     }
   };
   auto reported_gpu = GpuPictureMode::kGpu;
+  // Services, lost pictures and receipts reach this host as tasks or control
+  // input. Only the pause before a retry is time.
+  std::optional<HostAlarm> gpu_retry(std::in_place);
+  // True when it did something.
   auto update_gpu = [&] {
-    if (!settings.gpu_frames || !gpu_recovery || session.state() != State::kActive)
-      return;
+    if (closing || !settings.gpu_frames || !gpu_recovery || session.state() != State::kActive)
+      return false;
+    bool changed = false;
     const auto service = GpuHost::GetAlloyGuestService();
-    if (last_gpu_service.id && service.id != last_gpu_service.id)
+    if (last_gpu_service.id && service.id != last_gpu_service.id) {
       gpu_recovery->ServiceLost(Service(last_gpu_service));
+      changed = true;
+    }
     last_gpu_service = service;
     const auto now = base::TimeTicks::Now();
     if (std::exchange(gpu_picture_failed, false)) {
+      changed = true;
       if (service.id) gpu_recovery->PictureFailed(Service(service), CrashBudget(service), now);
       else gpu_recovery->ServiceLost({});
     }
@@ -1891,6 +1900,7 @@ int RunBrowser(const CefMainArgs& args) {
     // stays selected until a replacement service and actual readback progress
     // have been observed (or no live stream needs a fallback frame).
     if (!gpu_recovery->wants_gpu() && gpu_capture_requested) {
+      changed = true;
       gpu_capture_requested = false;
       CHECK_NE(recovery_epoch, std::numeric_limits<uint64_t>::max());
       ++recovery_epoch;
@@ -1905,14 +1915,16 @@ int RunBrowser(const CefMainArgs& args) {
     if (mode != reported_gpu) {
       CHECK(LinuxRecordGpuPictureMode(active_limits, mode));
       reported_gpu = mode;
+      changed = true;
       emit({Message::kGpuPictureMode, {}, 0, {}, GpuPictureModeName(mode)});
     }
 
-    if (gpu_recovery->state() != Recovery::kCpu) return;
+    gpu_retry->Set(gpu_recovery->RetryTime(), now);
+    if (gpu_recovery->state() != Recovery::kCpu) return changed;
     const bool cpu_observed = std::ranges::all_of(views, [recovery_epoch](const auto& entry) {
       return entry.second->CpuBarrierSatisfied(recovery_epoch);
     });
-    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_observed)) return;
+    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_observed)) return changed;
     gpu_capture_requested = true;
     for (auto& [id, view] : views) {
       if (!view->SetGpuPictures(true)) {
@@ -1920,6 +1932,7 @@ int RunBrowser(const CefMainArgs& args) {
         break;
       }
     }
+    return true;
   };
   popups = std::make_unique<stream::Popups>([emit](Owner opener, Owner child, std::string metadata) {
     std::string body, packed;
@@ -2013,11 +2026,11 @@ int RunBrowser(const CefMainArgs& args) {
     for (auto& [id, view] : views)
       view->Close();
   };
-  while (true) {
-    if (outgoing.CanProduce() && !closing) update_gpu();
-    outgoing.Pump(ALLOY_GUEST_CONTROL_FD, closing);
-    if (preflight) preflight->Drain();
+  // Startup and the views' ends. True when it did something.
+  auto advance = [&] {
+    bool changed = preflight && preflight->Drain();
     if (!closing && *global_ready && !context) {
+      changed = true;
       CefRefPtr<ContextReady> handler = new ContextReady(context_ready);
       context = settings.mode == "memory"
           ? AlloyCreateMemoryRequestContext(handler)
@@ -2029,6 +2042,7 @@ int RunBrowser(const CefMainArgs& args) {
       }
     }
     if (!closing && *context_ready && !preflight) {
+      changed = true;
       preflight = new LinuxSandboxPreflight;
       if (!preflight->Start(context, settings.gpu_frames ? requested_node : std::string())) {
         failed = true;
@@ -2036,6 +2050,7 @@ int RunBrowser(const CefMainArgs& args) {
       }
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
+      changed = true;
       settings.gpu_frames = preflight->gpu_ready() && !gpu_crashed_before_prepared;
       auto protection = LinuxProtectionFieldsFromBootstrap(abi, preflight->facts(), facts,
           settings.gpu_frames, node_usable, startup_compositor);
@@ -2055,8 +2070,9 @@ int RunBrowser(const CefMainArgs& args) {
       }
     }
      for (auto found = views.begin(); found != views.end();) {
-       found->second->SweepIntegration();
+       if (found->second->SweepIntegration()) changed = true;
       if (found->second->closed()) {
+        changed = true;
         if (auto original = session.Find(found->first)) {
           providers.CancelView(found->first); popups->Cancel(*original); session.RetireView(found->first);
         }
@@ -2065,38 +2081,32 @@ int RunBrowser(const CefMainArgs& args) {
       } else
         ++found;
     }
-    if (closing && views.empty() && (!preflight || preflight->done()) && outgoing.empty())
-      break;
-    pollfd event = {ALLOY_GUEST_CONTROL_FD,
-                    static_cast<short>((closing || !outgoing.CanProduce() ? 0 : POLLIN) |
-                                        (outgoing.empty() ? 0 : POLLOUT)), 0};
-    int observed = poll(&event, 1, 1);
-    if (observed < 0 && errno == EINTR)
-      continue;
-    if (observed < 0 || (event.revents & (POLLHUP | POLLERR | POLLNVAL))) {
-      failed = true;
-      close();
-      continue;
+    return changed;
+  };
+  auto finished = [&] {
+    return closing && views.empty() && (!preflight || preflight->done()) && outgoing.empty();
+  };
+  auto fail = [&] {
+    failed = true;
+    close();
+  };
+  auto send = [&] {
+    if (peer.Send(ALLOY_GUEST_CONTROL_FD, outgoing.front())) {
+      if (outgoing.front().message == Message::kPrepared)
+        prepared_delivered = true;
+      outgoing.pop_front();
+    } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+      fail();
     }
-    if ((event.revents & POLLOUT) && !outgoing.empty()) {
-      if (peer.Send(ALLOY_GUEST_CONTROL_FD, outgoing.front())) {
-        if (outgoing.front().message == Message::kPrepared)
-          prepared_delivered = true;
-        outgoing.pop_front();
-      } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-        failed = true;
-        close();
-      }
-    }
-    if (!(event.revents & POLLIN) || closing)
-      continue;
+  };
+  auto receive = [&] {
     Envelope request;
     if (!peer.Receive(ALLOY_GUEST_CONTROL_FD, &request)) {
       if (errno == EAGAIN || errno == EWOULDBLOCK)
-        continue;
+        return;
       failed = true;
       close();
-      continue;
+      return;
     }
     if (request.message == Message::kAccept) {
       if (!prepared_delivered || !session.Accept(settings.required, settings.developmental) ||
@@ -2131,7 +2141,7 @@ int RunBrowser(const CefMainArgs& args) {
           width <= 0 || height <= 0) {
         failed = true;
         close();
-        continue;
+        return;
       }
       CefRefPtr<NativeView> view = make_view(*owner, width, height, false,
           [emit](Owner value) { emit({Message::kViewCreated, {}, 0, value, {}}); });
@@ -2152,12 +2162,12 @@ int RunBrowser(const CefMainArgs& args) {
       if (!IsAppNavigation(request.owner.request) || !UnpackFields(request.payload, 1, &url)) {
         failed = true;
         close();
-        continue;
+        return;
       }
       if (found == views.end() || !session.CanNavigate(request.owner)) {
         request.owner.document = 0;
         emit({Message::kCancel, {}, 0, request.owner, {}});
-        continue;
+        return;
       }
       GURL normalized = url_util::MakeGURL(url[0], /*fixup=*/false);
       if (!normalized.is_valid()) {
@@ -2165,7 +2175,7 @@ int RunBrowser(const CefMainArgs& args) {
         // a protocol violation, never a completion for the unchanged document.
         failed = true;
         close();
-        continue;
+        return;
       }
       found->second->Navigate(request.owner.request, normalized);
     } else if (request.message == Message::kNavigationControl) {
@@ -2174,7 +2184,7 @@ int RunBrowser(const CefMainArgs& args) {
           !ValidNavigationControl(control, request.owner.request)) {
         failed = true;
         close();
-        continue;
+        return;
       }
       // Unlike a URL, this is not tied to the document it was issued against:
       // the second of two quick GoBack() calls must still go back.
@@ -2191,7 +2201,7 @@ int RunBrowser(const CefMainArgs& args) {
           extension.id <= last_extension) {
         failed = true;
         close();
-        continue;
+        return;
       }
       last_extension = extension.id;
       stream::Resource guard;
@@ -2203,7 +2213,7 @@ int RunBrowser(const CefMainArgs& args) {
             !MatchesResourcePair(resource, request.owner, extension, 1)) {
           failed = true;
           close();
-          continue;
+          return;
         }
         pcm = std::move(resource.handles.front());
       } else if (IsViewWork(extension.feature, extension.operation)) {
@@ -2218,7 +2228,7 @@ int RunBrowser(const CefMainArgs& args) {
             })) {
           failed = true;
           close();
-          continue;
+          return;
         }
         // Received with CLOEXEC. Keep the readers with the native request even
         // when final dispatch awaits the renderer or a file snapshot.
@@ -2258,9 +2268,13 @@ int RunBrowser(const CefMainArgs& args) {
       failed = true;
       close();
     }
-  }
+  };
+  RunHostTurns(ALLOY_GUEST_CONTROL_FD, outgoing,
+               {.before = update_gpu, .after = advance, .closing = [&] { return closing; },
+                .finished = finished, .send = send, .receive = receive, .lost = fail});
   views.clear();
   gpu_epoch.reset();
+  gpu_retry.reset();
   preflight = nullptr;
   context = nullptr;
   CefShutdown();

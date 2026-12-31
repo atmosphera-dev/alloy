@@ -67,6 +67,12 @@ class GpuRecovery {
     return true;
   }
 
+  // Until then a retry waits for time alone; whoever sleeps must wake for it.
+  // Null when no retry waits.
+  base::TimeTicks RetryTime() const {
+    return state_ == State::kCpu ? retry_after_ : base::TimeTicks();
+  }
+
   void GpuPicture() {
     if (state_ == State::kTryingGpu) state_ = State::kGpu;
   }

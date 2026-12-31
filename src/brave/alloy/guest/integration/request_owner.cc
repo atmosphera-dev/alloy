@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/integration/request_owner.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace alloy::guest::integration {
@@ -142,9 +143,10 @@ void RequestOwner::Retire(uint64_t id) {
   }
 }
 
-void RequestOwner::RetireRequests(const std::function<bool(const Request&)>& select) {
+bool RequestOwner::RetireRequests(const std::function<bool(const Request&)>& select) {
   std::vector<Complete> unticketed;
   std::vector<ViewReferee::Ticket> publications;
+  std::vector<uint64_t> published;
   for (auto found = requests_->begin(); found != requests_->end();) {
     auto& request = found->second;
     if (!select(request)) {
@@ -152,6 +154,7 @@ void RequestOwner::RetireRequests(const std::function<bool(const Request&)>& sel
     } else if (request.publication) {
       // Only the winning effect may take this payload, even if it is queued.
       publications.push_back(request.publication);
+      published.push_back(found->first);
       ++found;
     } else {
       unticketed.push_back(std::move(request.complete));
@@ -160,15 +163,20 @@ void RequestOwner::RetireRequests(const std::function<bool(const Request&)>& sel
   }
   // No member access after native callbacks start: one may destroy this owner.
   const auto referee = referee_;
+  const auto requests = requests_;
   if (!publications.empty()) referee->RetireTickets(publications);
   for (auto& complete : unticketed) complete(false, {}, {});
+  // A queued ending comes later, with the effect that it waits for.
+  return !unticketed.empty() || std::ranges::any_of(published, [&requests](uint64_t id) {
+    return !requests->contains(id);
+  });
 }
 
 void RequestOwner::Cancel(Owner owner) {
   RetireRequests([owner](const Request& request) { return request.owner == owner; });
 }
-void RequestOwner::Sweep() {
-  RetireRequests([](const Request& request) { return !request.admitted(); });
+bool RequestOwner::Sweep() {
+  return RetireRequests([](const Request& request) { return !request.admitted(); });
 }
 
 void RequestOwner::Close() {

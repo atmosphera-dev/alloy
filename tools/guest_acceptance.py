@@ -170,6 +170,8 @@ PROBES = (
         'pcm': 'GUEST_PCM_SOURCE_PASS', 'pcm-stress': 'GUEST_PCM_SOURCE_PASS',
         'av-input': 'GUEST_CPU_AV_PASS',
     }),
+    Probe('quiet', (4, 7), 'guest_quiet_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('GUEST_QUIET_PASS',)),
     Probe('media-video', (6,), 'guest_media_probe.py',
           ('--out', '{out}', '--evidence', '{case}', '--check', 'video', '--source', 'local'),
           ('GUEST_CPU_VIDEO_DATA',)),

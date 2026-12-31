@@ -200,6 +200,42 @@ TEST(GuestIntegrationRequests, PublicationValidationPrecedesCommitAndRetirementD
   }
 }
 
+// The host sleeps only when nothing is left to do. An ending that waits for an
+// earlier effect is nothing to do: it must not keep the host awake.
+TEST(GuestIntegrationRequests, SweepTellsWhetherARequestEndedNow) {
+  auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+  RequestOwner requests(referee);
+  bool live = true;
+  unsigned ended = 0;
+  auto admitted = [&] { return live; };
+  auto complete = [&](bool, std::string, std::vector<std::string>) { ++ended; };
+  ASSERT_NE(0u, requests.Begin(kOriginal, admitted, complete, {}));
+  EXPECT_FALSE(requests.Sweep());
+  live = false;
+  EXPECT_TRUE(requests.Sweep());
+  EXPECT_FALSE(requests.Sweep());
+  EXPECT_EQ(1u, ended);
+
+  live = true;
+  const auto first = referee->Admit({kOriginal, 8, ViewReferee::Kind::kInteraction, 1},
+      [&](ViewReferee::Outcome) {
+        live = false;
+        EXPECT_FALSE(requests.Sweep());
+        EXPECT_FALSE(requests.Sweep());
+        EXPECT_EQ(1u, ended);
+      });
+  ASSERT_NE(0u, requests.Begin(kOriginal, admitted, complete, {}, 8));
+  EXPECT_TRUE(referee->Resolve(first, ViewReferee::Outcome::kDelivered));
+  EXPECT_EQ(2u, ended);
+  EXPECT_FALSE(requests.Sweep());
+
+  live = true;
+  ASSERT_NE(0u, requests.Begin(kOriginal, admitted, complete, {}, 8));
+  live = false;
+  EXPECT_TRUE(requests.Sweep());
+  EXPECT_EQ(3u, ended);
+}
+
 TEST(GuestIntegrationRequests, ReentrantCleanupLeavesPublicationDenialToItsWinningEffect) {
   for (bool close : {false, true}) for (bool already_claimed : {false, true}) {
     SCOPED_TRACE(close);

@@ -30,7 +30,8 @@ class NativeRequests : public content::WebContentsObserver {
   void SetOwner(Owner owner);
   void Call(Owner owner, const std::string& operation,
             const std::string& payload, ProviderReply reply, DeliveryCheck check = {});
-  void Sweep();
+  // Ends what lost its document or its owner. True when there was any.
+  bool Sweep();
   void Notify(std::string operation, base::DictValue details);
   void Close();
 

@@ -9,7 +9,9 @@
 #include "brave/alloy/guest/linux_lock/protection.h"
 #include "base/files/file_util.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/functional/bind.h"
 #include "base/strings/string_util.h"
+#include "base/timer/timer.h"
 #include "cef/include/cef_client.h"
 #include "cef/include/cef_load_handler.h"
 #include "cef/include/cef_life_span_handler.h"
@@ -39,7 +41,10 @@ class LinuxSandboxPreflight final : public CefClient,
     window.SetAsWindowless(kNullWindowHandle);
     if (!adapter.empty()) copier_ = media::CreateNativeGpuCopier(adapter);
     window.shared_texture_enabled = !!copier_;
-    if (copier_) gpu_deadline_ = base::TimeTicks::Now() + base::Seconds(5);
+    if (copier_) {
+      gpu_timeout_.Start(FROM_HERE, base::Seconds(5), base::BindOnce(
+          [](bool* timed_out) { *timed_out = true; }, base::Unretained(&gpu_timed_out_)));
+    }
     bool created = !!CefBrowserHost::CreateBrowserSync(window, this, "about:blank",
         CefBrowserSettings(), nullptr, context);
     if (!created) done_ = true;
@@ -105,14 +110,14 @@ class LinuxSandboxPreflight final : public CefClient,
   void Cancel() { cancelled_ = true; }
   // Called by the host outside native callback notification. Force-close may
   // synchronously destroy WebContents, which cannot happen inside OnLoadEnd or
-  // WebContentsObserver callbacks.
-  void Drain() {
-    if (loaded_ && (!copier_ || gpu_ready_ || base::TimeTicks::Now() >= gpu_deadline_))
+  // WebContentsObserver callbacks. True when it closed the browser.
+  bool Drain() {
+    if (loaded_ && (!copier_ || gpu_ready_ || gpu_timed_out_))
       Cancel();
-    if (cancelled_ && browser_ && !close_requested_) {
-      close_requested_ = true;
-      browser_->GetHost()->CloseBrowser(true);
-    }
+    if (!cancelled_ || !browser_ || close_requested_) return false;
+    close_requested_ = true;
+    browser_->GetHost()->CloseBrowser(true);
+    return true;
   }
   bool done() const { return done_; }
   bool gpu_ready() const { return gpu_ready_; }
@@ -146,7 +151,9 @@ class LinuxSandboxPreflight final : public CefClient,
   CefRefPtr<CefBrowser> browser_;
   LinuxSandboxFacts facts_;
   std::unique_ptr<media::GpuCopier> copier_;
-  base::TimeTicks gpu_deadline_;
+  // A task, not a time to compare with: it also wakes the host.
+  base::OneShotTimer gpu_timeout_;
+  bool gpu_timed_out_ = false;
   bool loaded_ = false;
   bool gpu_ready_ = false;
   bool done_ = false;

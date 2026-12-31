@@ -1897,6 +1897,11 @@
       "patch": "chromium/0370-draw-without-a-graphics-card.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0371-one-way-to-the-lists.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "replaced_files": [

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/profile_adblock_service.h"
 
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
 #include "base/metrics/histogram_functions.h"
@@ -200,6 +201,139 @@ TEST_F(ProfileAdBlockServiceTest, ReentrantNativeCloseJoinsThePostEngineDestruct
   }));
   ASSERT_TRUE(native->Close(base::BindLambdaForTesting([&]{EXPECT_TRUE(accepted_ran);outer=true;})));
   EXPECT_FALSE(outer||reentered);EXPECT_TRUE(native->IsClosed());task_environment()->RunUntilIdle();EXPECT_TRUE(accepted_ran&&outer&&reentered);
+}
+
+// The service of a profile without a password: files on disk, and the Local
+// State of the whole process, which holds more than the blocker's preferences.
+class PlainAdBlockServiceTest : public ProfileAdBlockServiceTest, public Native::Observer {
+ protected:
+  static constexpr char kForeign[] = "foreign.changes_at_every_start";
+  void SetUp() override {
+    ProfileAdBlockServiceTest::SetUp();
+    features_.InitAndEnableFeature(brave_shields::features::kAdblockDATCache);
+    ASSERT_TRUE(folder_.CreateUniqueTempDir());
+    command_line_.GetProcessCommandLine()->AppendSwitchPath(alloy::kDataDirectorySwitch, folder_.GetPath());
+    brave_shields::RegisterPrefsForAdBlockService(local_state_.registry());
+    local_state_.registry()->RegisterIntegerPref(kForeign, 0);
+  }
+  void TearDown() override {
+    Stop();
+    ProfileAdBlockServiceTest::TearDown();
+  }
+  // Until the lists arrive, nothing has been read.
+  void Begin() {
+    hits_ = built_ = unusable_ = 0;
+    service_ = std::make_unique<Native>(&local_state_, "en", nullptr, base::SequencedTaskRunner::GetCurrentDefault(),
+        base::DoNothing(), folder_.GetPath());
+    service_->AddObserver(this);
+    service_->custom_resource_provider()->OverrideResourcesForTesting(adblock::new_empty_resource_storage());
+  }
+  void ListsArrive() { service_->component_service_manager()->SetFilterListCatalog({}); }
+  void Start() {
+    Begin();
+    ListsArrive();
+    task_environment()->RunUntilIdle();
+  }
+  void Stop() {
+    if (!service_) return;
+    service_->RemoveObserver(this);
+    service_.reset();
+    task_environment()->RunUntilIdle();
+  }
+  void SetRules(const std::string& rules) { ASSERT_TRUE(service_->custom_filters_provider()->UpdateCustomFilters(rules)); }
+  bool Blocks(const std::string& host) { return Blocked(service_.get(), GURL("https://" + host + "/image.png")); }
+  base::FilePath File(const char* name) { return folder_.GetPath().AppendASCII("adblock_cache").AppendASCII(name); }
+  void OnDATLoaded(bool, bool success) override { ++(success ? hits_ : unusable_); }
+  void OnFilterListLoaded(bool, Native::FilterListLoadResult) override { ++built_; }
+
+  base::test::ScopedFeatureList features_;
+  base::test::ScopedCommandLine command_line_;
+  base::ScopedTempDir folder_;
+  TestingPrefServiceSimple local_state_;
+  std::unique_ptr<Native> service_;
+  int hits_ = 0, built_ = 0, unusable_ = 0;
+};
+constexpr char PlainAdBlockServiceTest::kForeign[];
+
+TEST_F(PlainAdBlockServiceTest, EveryLaterStartUsesTheCompiledEnginesAndKnowsTheirRules) {
+  local_state_.SetString(brave_shields::prefs::kAdBlockCustomFilters, "||mine.invalid^$important");
+  Start();
+  EXPECT_TRUE(Blocks("mine.invalid"));
+  EXPECT_TRUE(service_->HasActiveCustomFilters());
+  EXPECT_EQ(2, built_);
+  EXPECT_EQ(0, hits_);
+  for (int start = 1; start <= 2; ++start) {
+    Stop();
+    local_state_.SetInteger(kForeign, start);
+    Start();
+    EXPECT_TRUE(Blocks("mine.invalid"));
+    EXPECT_FALSE(Blocks("other.invalid"));
+    EXPECT_TRUE(service_->HasActiveCustomFilters());
+    EXPECT_EQ(2, hits_);
+    EXPECT_EQ(0, built_);
+  }
+}
+
+TEST_F(PlainAdBlockServiceTest, RulesChangedBetweenTwoStartsReplaceTheCompiledOnes) {
+  local_state_.SetString(brave_shields::prefs::kAdBlockCustomFilters, "||before.invalid^$important");
+  Start();
+  EXPECT_TRUE(Blocks("before.invalid"));
+  Stop();
+  local_state_.SetString(brave_shields::prefs::kAdBlockCustomFilters, "||after.invalid^$important");
+  for (int start = 0; start < 2; ++start) {
+    Start();
+    EXPECT_TRUE(Blocks("after.invalid"));
+    EXPECT_FALSE(Blocks("before.invalid"));
+    Stop();
+  }
+}
+
+TEST_F(PlainAdBlockServiceTest, ChangesBeforeAndDuringTheFirstLoadAreNeverLost) {
+  local_state_.SetString(brave_shields::prefs::kAdBlockCustomFilters, "||old.invalid^$important");
+  Start();
+  Stop();
+  // With and without a compiled engine for the rules of the start.
+  for (int start = 0; start < 2; ++start) {
+    Begin();
+    SetRules("||first.invalid^$important");
+    ListsArrive();
+    SetRules("||second.invalid^$important");
+    base::RunLoop().RunUntilIdle();  // Reads on this sequence are done, those of the pool perhaps not.
+    SetRules("||last.invalid^$important");
+    task_environment()->RunUntilIdle();
+    EXPECT_TRUE(Blocks("last.invalid"));
+    for (const char* gone : {"old.invalid", "first.invalid", "second.invalid"}) EXPECT_FALSE(Blocks(gone)) << gone;
+    Stop();
+  }
+}
+
+TEST_F(PlainAdBlockServiceTest, ACompiledEngineThatFitsButCannotBeUsedIsBuiltAgain) {
+  local_state_.SetString(brave_shields::prefs::kAdBlockCustomFilters, "||mine.invalid^$important");
+  Start();
+  Stop();
+  const auto file = File("engine1.snapshot");
+  const auto good = base::ReadFileToBytes(file);
+  ASSERT_TRUE(good && good->size() > 17 + brave_shields::kSnapshotIdentitySize);
+  const std::string identity(good->begin() + 17, good->begin() + 17 + brave_shields::kSnapshotIdentitySize);
+  ASSERT_TRUE(brave_shields::UnpackSnapshotFile(*good, identity));
+  ASSERT_TRUE(base::WriteFile(file, brave_shields::PackSnapshotFile(identity, DATFileDataBuffer{1, 2, 3})));
+  Start();
+  EXPECT_TRUE(Blocks("mine.invalid"));
+  EXPECT_EQ(1, unusable_);
+  EXPECT_EQ(1, built_);
+  EXPECT_EQ(good, base::ReadFileToBytes(file));
+}
+
+TEST_F(PlainAdBlockServiceTest, OnlyPreferencesOfTheBlockerBelongToItsIdentity) {
+  const auto before = brave_shields::AdBlockPreferenceValues(local_state_);
+  local_state_.SetInteger(kForeign, 7);
+  EXPECT_EQ(before, brave_shields::AdBlockPreferenceValues(local_state_));
+  local_state_.SetBoolean(brave_shields::prefs::kFBEmbedControlType, false);
+  EXPECT_NE(before, brave_shields::AdBlockPreferenceValues(local_state_));
+  // Nothing of the blocker is missing: a store with nothing else has the same.
+  TestingPrefServiceSimple own;
+  brave_shields::RegisterPrefsForAdBlockService(own.registry());
+  EXPECT_EQ(before, own.GetPreferenceValues(PrefService::INCLUDE_DEFAULTS));
 }
 }  // namespace
 }  // namespace alloy::site_records

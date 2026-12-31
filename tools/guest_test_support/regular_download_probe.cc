@@ -675,6 +675,8 @@ void Perform(const std::string& line) {
   } else if (verb == "adblock-mode") {
     EmitResult("adblock-mode", name, AlloySetAdblockMode(
         contexts[name].request, static_cast<alloy_adblock_mode_t>(command->GetInt("mode"))));
+  } else if (verb == "own-rules") {
+    EmitResult("own-rules", name, AlloySetAdBlockCustomFilters(contexts[name].request, text("rules")));
   } else if (verb == "protection") {
     auto protection = AlloyGetEffectiveProtection(contexts[name].request, text("url"), nullptr, nullptr);
     auto fields = Event("protection", name);

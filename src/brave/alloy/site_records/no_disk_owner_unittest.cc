@@ -13,10 +13,8 @@
 #include "base/functional/bind.h"
 #include "base/run_loop.h"
 #include "base/task/sequenced_task_runner.h"
-#include "base/test/scoped_feature_list.h"
 #include "base/test/task_environment.h"
 #include "brave/components/brave_shields/core/browser/ad_block_dat_cache_manager.h"
-#include "brave/components/brave_shields/core/common/features.h"
 #include "components/safe_browsing/core/browser/db/hash_prefix_list.h"
 #include "components/safe_browsing/core/browser/db/hash_prefix_map.h"
 #include "components/safe_browsing/core/browser/db/v4_store.h"
@@ -316,30 +314,33 @@ TEST_F(NoDiskNativeOwnerTest, NativeValueStoresShareOnlyTheirFactoryMemory) {
 
 TEST_F(NoDiskNativeOwnerTest,
        NativeDATCacheMissNeverReadsWritesOrDeletesSeeds) {
-  base::test::ScopedFeatureList features;
-  features.InitAndEnableFeature(brave_shields::features::kAdblockDATCache);
+  const std::string identity(brave_shields::kSnapshotIdentitySize, 'i');
   const auto cache = directory_.GetPath().AppendASCII("adblock_cache");
   ASSERT_TRUE(base::CreateDirectory(cache));
   ASSERT_TRUE(
       base::WriteFile(cache.AppendASCII("engine0.dat"), "parent-default"));
   ASSERT_TRUE(
       base::WriteFile(cache.AppendASCII("engine1.dat"), "parent-additional"));
+  // It would fit, but this process has no disk.
+  ASSERT_TRUE(base::WriteFile(
+      cache.AppendASCII("engine0.snapshot"),
+      brave_shields::PackSnapshotFile(identity, DATFileDataBuffer{1, 2, 3})));
   const auto before = Contents(directory_.GetPath());
   brave_shields::AdBlockDATCacheManager manager(directory_.GetPath());
-  manager.WriteDATFile(true, DATFileDataBuffer{1, 2, 3, 4});
-  manager.DropDATCache();
+  EXPECT_FALSE(manager.WriteSnapshot(
+      true, identity, DATFileDataBuffer{1, 2, 3, 4},
+      std::make_shared<brave_shields::AdBlockLoadEpoch>()));
+  EXPECT_FALSE(manager.DropDATCache());
   base::RunLoop loop;
   bool called = false;
-  manager.MaybeReadCachedDATFiles(base::BindOnce(
+  EXPECT_TRUE(manager.ReadSnapshot(true, identity, base::BindOnce(
       [](bool* called, base::OnceClosure quit,
-         std::optional<DATFileDataBuffer> first,
-         std::optional<DATFileDataBuffer> second) {
+         std::optional<DATFileDataBuffer> dat) {
         *called = true;
-        EXPECT_FALSE(first.has_value());
-        EXPECT_FALSE(second.has_value());
+        EXPECT_FALSE(dat.has_value());
         std::move(quit).Run();
       },
-      base::Unretained(&called), loop.QuitClosure()));
+      base::Unretained(&called), loop.QuitClosure())));
   EXPECT_FALSE(called);
   loop.Run();
   EXPECT_TRUE(called);

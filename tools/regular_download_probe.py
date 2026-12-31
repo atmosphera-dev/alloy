@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Downloads, notifications, background sync, page source and idling in regular
-off-screen views.
+"""Downloads, notifications, background sync, page source, media links and idling in
+regular off-screen views.
 
 Every case runs in its own app process, once per storage mode. The app decides
 through CefDownloadHandler; the case checks what the page, the app, the disk and
@@ -30,6 +30,7 @@ import traceback
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
+from guest_test_support.fixtures import Fixtures
 from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
 from workspace import temp_path, validate_output, workspace_path
 
@@ -1557,6 +1558,23 @@ def view_source(case, app):
     return dict(items=items)
 
 
+def media_links(case, app):
+    """A link straight to a video or a sound loads a page. It is no error, unlike a download."""
+    case.context(app)
+    outcomes = {}
+    with Fixtures(REPO) as fixtures:
+        for name in ('film.webm', 'film.mp4', 'sound.mp3', 'film.webm?status=404', 'picture.png'):
+            url, view = f'{fixtures.base}/media/{name}', name.replace('?', '-')
+            app.send('view', view, context='context', url=url, folder=str(case.folder))
+            app.wait('loaded', view)
+            app.answers(view)
+            outcomes[name] = ([row['status'] for row in app.seen('loaded', view)],
+                              [row['error'] for row in app.seen('load-error', view)])
+    app.quit()
+    assert outcomes == {name: ([404 if 'status' in name else 200], []) for name in outcomes}, outcomes
+    return outcomes
+
+
 def processor_seconds(process):
     fields = Path(f'/proc/{process}/stat').read_text().rpartition(')')[2].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
@@ -1674,6 +1692,7 @@ CASES = {
     'record-details': record_details,
     'side-by-side': side_by_side,
     'view-source': view_source,
+    'media-links': media_links,
     'idle-without-folder': idle_without_folder,
 }
 

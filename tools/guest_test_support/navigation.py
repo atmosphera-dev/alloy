@@ -299,6 +299,104 @@ def page_stops_itself(view):
     gate.release.set()
 
 
+def only_outcome(view, request, status):
+    """The outcome of |request|, and no second one for its page after a while."""
+    row = view.outcome(request, status)
+    time.sleep(1)
+    view.load('/title/AFTER', 'AFTER')
+    again = [other for other in view.events('load') if other is not row and
+             (other['request'] == request or other['document'] == row['document'] != 0)]
+    assert not again, (row, again)
+    return row
+
+
+def media_files(view):
+    """A link straight to a video or a sound shows a page with a player."""
+    view.start_pictures()
+    for name in ('film.webm', 'film.mp4', 'sound.mp3'):
+        for ranges in ('', '&ranges'):
+            path = f'/media/{name}?{ranges}'
+            loaded = view.outcome(view.navigate(path), 200)
+            assert loaded['document'] > 0, loaded
+            view.wait('navigation-state', lambda row: row['url'].endswith(path) and not row['loading'])
+            view.wait('picture', lambda row: row['document'] == loaded['document'])
+            # Once for the page, and at least once for the player.
+            assert view.fixtures.count(path) >= 2, path
+            time.sleep(1)
+            assert [row['status'] for row in view.events('load') if row['document'] == loaded['document']] == [200]
+
+
+def media_downloads(view):
+    view.load('/title/BEFORE', 'BEFORE')
+    for name in ('film.webm', 'film.mp4', 'sound.mp3'):
+        only_outcome(view, view.navigate(f'/media/{name}?attachment'), ABORTED)
+        assert not any(name in row['url'] for row in view.events('navigation-state'))
+
+
+def media_that_the_server_refuses(view):
+    for name in ('film.webm', 'sound.mp3'):
+        only_outcome(view, view.navigate(f'/media/{name}?status=404'), 404)
+
+
+def media_of_other_kinds(view):
+    """A picture is a page. A guest has no viewer for a PDF, so that is a download."""
+    only_outcome(view, view.navigate('/media/picture.png?'), 200)
+    only_outcome(view, view.navigate('/media/paper.pdf?'), ABORTED)
+
+
+def media_in_a_frame(view):
+    loaded = view.load('/media-frame', 'MEDIA_FRAME')
+    time.sleep(1)
+    assert [row for row in view.events('load') if row['document'] == loaded['document']] == [loaded]
+
+
+def held_player(view, name='film.webm'):
+    gate = view.fixtures.hold('/media/' + name)
+    request = view.navigate(f'/media/{name}?player=hold')
+    assert gate.reached.wait(30), 'The player did not ask for its file'
+    return request, gate
+
+
+def media_stopped(view):
+    request, gate = held_player(view)
+    view.stop()
+    only_outcome(view, request, ABORTED)
+    gate.release.set()
+
+
+def media_left(view):
+    """A new page while the player waits for its file."""
+    request, gate = held_player(view)
+    view.load('/title/LEFT', 'LEFT')
+    only_outcome(view, request, ABORTED)
+    gate.release.set()
+
+
+def media_whose_player_waits(view):
+    """The page is there. Its player shows that nothing comes, and does not keep the load open for ever."""
+    request, gate = held_player(view)
+    only_outcome(view, request, 200)
+    gate.release.set()
+
+
+def media_whose_connection_breaks(view):
+    """The page is there, as one whose picture does not come."""
+    only_outcome(view, view.navigate('/media/film.webm?player=break'), 200)
+
+
+def media_in_the_history(view):
+    view.load('/fresh/MEDIA_A', 'MEDIA_A')
+    path = '/media/film.webm?ranges'
+    documents = [view.outcome(view.navigate(path), 200)['document']]
+    view.settled(path, True, False)
+    view.outcome(view.control('back')[0], 203)
+    view.settled('/fresh/MEDIA_A', False, True)
+    for action in ('forward', 'reload', 'reload-ignore-cache'):
+        documents.append(view.outcome(view.control(action)[0], 200)['document'])
+        view.settled(path, True, False)
+    assert documents == sorted(set(documents)), documents
+
+
 class RefusingAddress:
     """An address that refuses connections until serve() is called."""
 
@@ -413,7 +511,9 @@ def close_with_pending(view):
 # those come last.
 SCENARIOS = (back_and_forward, two_quick_backs, no_history, cached_restore, same_document,
              same_document_title, subframe_only, script_history, reloads, post_reload_refused,
-             stop_slow_response, stop_slow_body, page_stops_itself, error_page_stays,
+             stop_slow_response, stop_slow_body, page_stops_itself, media_files, media_downloads,
+             media_that_the_server_refuses, media_of_other_kinds, media_in_a_frame, media_stopped, media_left,
+             media_whose_player_waits, media_whose_connection_breaks, media_in_the_history, error_page_stays,
              navigate_while_error_page_would_reload, crash_during_back,
              crash_during_navigate, close_with_pending)
 

@@ -68,6 +68,14 @@ ID. Navigation, frame retirement, renderer recovery and closure retire the
 original owners before new actions can be admitted. Reentrant handlers may
 close/release endpoints; closing never authorizes a callback to resurrect one.
 
+## Pages that are still loading
+
+The tree of a page follows its changes from the beginning, also when the load never ends
+because one request hangs. While a page is loading, at least 350 ms lie between two
+updates of a frame; after that it is 150 ms. What changed meanwhile comes with the next
+one. Changes of the focused element and actions do not wait. A page that
+does not change sends nothing.
+
 ## Coordinates and focus
 
 Bounds are root-view-relative DIP after native offset-container, scroll and

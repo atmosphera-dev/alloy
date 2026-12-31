@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_LATE</title>
+<style>body { margin: 0; } #area { position: absolute; left: 0; top: 200px; width: 100px; height: 40px; }</style>
+<!-- A page that changes in the way that ?do= names, at times that it chooses itself. The server puts one request
+     that it never answers at the end, see ?hang= in guest_accessibility_probe.py. -->
+<button>Late button</button>
+<input aria-label="Late field">
+<select aria-label="Late list"><option>First option</option><option>Second option</option></select>
+<p id="mirror">Mirror</p>
+<button id="area">Late area</button>
+<script>
+const asked = new URLSearchParams(location.search), gap = Number(asked.get('gap'));
+const say = (text, name = 'p') => { const node = document.createElement(name); node.textContent = text; document.body.append(node); return node; };
+const tell = step => fetch('/order?' + new URLSearchParams({step}), {keepalive: true});
+const ways = {
+  // Two changes, the second one soon after the update that the first one brings, or later.
+  two() { setTimeout(() => say('Early'), 1500); setTimeout(() => { say('Later'); tell('later'); }, 1500 + gap); },
+  // The second change draws nothing.
+  unseen() { setTimeout(() => say('Early'), 1500); setTimeout(() => document.querySelector('button').ariaLabel = 'Later', 1500 + gap); },
+  // The second change only moves something.
+  moved() { setTimeout(() => say('Early'), 1500); setTimeout(() => area.style.left = '300px', 1500 + gap); },
+  // A change every 10 ms for five seconds.
+  busy() {
+    const text = say('Busy');
+    let count = 0;
+    const timer = setInterval(() => {
+      text.textContent = 'Busy ' + ++count;
+      if (count === 500) { clearInterval(timer); text.textContent = 'Later'; tell('busy'); }
+    }, 10);
+  },
+  // Every key also changes a paragraph.
+  typed() { document.querySelector('input').addEventListener('input', event => mirror.textContent = 'Mirror ' + event.target.value); },
+  // The page ends its own load.
+  stop() { setTimeout(() => { window.stop(); tell('stopped'); }, 1500); },
+  still() {},
+};
+// A page whose frame is such a page does nothing itself.
+if (!(asked.get('hang') ?? '').startsWith('in-')) ways[asked.get('do')]();
+// A request that blocks the page's main thread until the server answers.
+function hold() {
+  const request = new XMLHttpRequest();
+  request.open('GET', '/hold', false);
+  request.send();
+}
+if (asked.has('held')) fetch('/when-to-hold').then(hold);
+</script>

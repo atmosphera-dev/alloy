@@ -52,6 +52,7 @@ UNIT_ROWS = {
     'alloy_guest_integration_unittests': (5, 8),
     'alloy_guest_accessibility_unittests': (9,),
     'alloy_guest_accessibility_client_unittests': (9,),
+    'alloy_page_accessibility_unittests': (9,),
     'alloy_capture_unittests': (8,),
     'alloy_video_constraints_unittests': (8,),
     'alloy_video_capture_endpoint_unittests': (8,),

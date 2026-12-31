@@ -3,13 +3,14 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Observe native AX outcomes and real Orca against an app-owned private bus."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 import http.server
 import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import threading
@@ -59,6 +60,8 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(b'<!doctype html><title>AX_LOADING</title>\n<button>Loading button</button>\n<p>Text</p>\n')
             self.wfile.flush()
             self.server.picture_release.wait(600)
+        elif url.path == '/late.html':
+            self.late(parse_qs(url.query).get('hang', ['nothing'])[0], url.query)
         elif url.path == '/held-picture':
             self.server.picture_release.wait(600)
             self.send_response(204)
@@ -70,6 +73,36 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
         else:
             super().do_GET()
+
+
+    def late(self, hang, query):
+        """late.html with one request at its end that is never answered, or a page of which the rest never comes."""
+        body = (Path(self.directory) / 'late.html').read_bytes()
+        frame = f'<iframe src="{{}}/late.html?{query}" width="300" height="200"></iframe>\n'
+        site = f'http://localhost:{self.server.server_port}'
+        body += {
+            'nothing': '', 'half': '', 'broken': '',
+            'picture': '<img src="/held-picture" width="20" height="20" alt="">\n',
+            'style': '<link rel="stylesheet" href="/held-picture">\n<p>After the style sheet</p>\n',
+            'script': '<script src="/held-picture"></script>\n<p>After the script</p>\n',
+            'frame': '<iframe src="/held-picture" width="300" height="200"></iframe>\n',
+            # The page itself has nothing to wait for but its frame, and the frame is such a page.
+            'in-frame': frame.format('').replace('in-frame', 'picture'),
+            'in-other-site': frame.format(site).replace('in-other-site', 'picture'),
+            'whole-frame': frame.format(site).replace('whole-frame', 'nothing').replace('do=', 'held&do='),
+        }[hang].encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        if hang == 'broken':  # The connection ends in the middle.
+            self.send_header('Content-Length', str(len(body) + 1000))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        if hang == 'half':
+            self.server.picture_release.wait(600)
+        elif hang == 'broken':
+            self.server.page_release.wait(600)
+            self.connection.shutdown(socket.SHUT_RDWR)
 
 
 def take_update(trees, update):
@@ -528,6 +561,159 @@ def loading_page(out, evidence, base, server, rounds=3):
     return {'rounds': rounds}
 
 
+class LatePage:
+    """late.html in a guest of its own, and what the app has of it."""
+
+    def __init__(self, out, evidence, base, server):
+        evidence.mkdir()
+        self.server, self.base, self.count = server, base, 0
+        for event in (server.page_held, server.page_release, server.hold_page):
+            event.clear()
+        self.client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                              environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+        self.client.wait('ready')
+
+    def load(self, do, hang='picture', gap=100):
+        """Shows a new page. Nothing in it or in the tree is left from the one before."""
+        with self.server.lock:
+            self.server.receipts.clear()
+        self.count += 1
+        before = len(self.client.events)
+        queued = self.client.command({'op': 'navigate', 'url':
+                                      f'{self.base}/late.html?hang={hang}&do={do}&gap={gap}&run={self.count}'})
+        assert queued['ok'], queued
+        title = self.client.wait('title', lambda v: v['title'] == 'AX_LATE', after=before)
+        self.client.wait('update', lambda v: v['document'] == title['document'] and
+                         self.client.named('Late button'), after=before)
+        return before
+
+    def has(self, name, seconds=8):
+        """Does the app get to know it? Nothing asks the page again meanwhile."""
+        return self.true(lambda: self.client.named(name) is not None, seconds)
+
+    def true(self, state, seconds=8):
+        deadline = time.monotonic() + seconds
+        while not state():
+            if time.monotonic() > deadline:
+                return False
+            self.client.pump(0.2)
+        return True
+
+    def quiet(self, seconds):
+        """Lets time pass, and returns the updates that came meanwhile."""
+        before, end = len(self.client.events), time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.client.pump(left)
+        return [event for event in self.client.events[before:] if event['event'] == 'update']
+
+    def settled(self, seconds=1.5):
+        while self.quiet(seconds):
+            pass
+
+    def loaded(self, only=None):
+        trees = [tree for tree in self.client.trees.values() if only in (None, tree['id'])]
+        return bool(trees) and all(tree['loaded'] for tree in trees)
+
+    def dispose(self):
+        for event in (self.server.page_release, self.server.hold_page):
+            event.set()
+        self.client.dispose()
+
+
+def updates_while_loading(out, evidence, base, server, rounds=15):
+    """The last state of a page arrives while its load hangs, without a question from the app. Every part runs."""
+    evidence.mkdir()
+    results = {}
+
+    def part(name, run, times=rounds, busy=False):
+        with busy_machine() if busy else nullcontext():
+            page = LatePage(out, evidence / name, base, server)
+            try:
+                good = sum(bool(run(page)) for _ in range(times))
+                page.client.close()
+            finally:
+                page.dispose()
+        results[name] = [good, times]
+        print('LATE', name, f'{good} of {times}', flush=True)
+
+    def two(hang, gap, do='two', arrives=lambda page: page.has('Later')):
+        def run(page):
+            page.load(do, hang, gap)
+            return page.has('Early', 30) and arrives(page)
+        return run
+
+    def area(page):
+        return page.true(lambda: page.client.named('Late area')[1]['bounds'][0] == 300)
+
+    def typed(page):
+        page.load('typed')
+        page.settled()
+        field, _ = page.client.node('Late field')
+        assert page.client.action(field, 'focus')['outcome'] == 'accepted'
+        for letter in 'abcdefghij':
+            assert page.client.command({'op': 'text', 'text': letter, 'document': field['document'],
+                                        'geometry': field['geometry']})['ok']
+            page.quiet(0.05)
+        return (page.true(lambda: page.client.named('Late field')[1]['value'] == 'abcdefghij') and
+                page.has('Mirror abcdefghij'))
+
+    def opened_list(page):
+        """The list has a document of its own, and the page takes its changes along."""
+        page.load('still')
+        page.settled()
+        field, _ = page.client.node('Late list')
+        before = len(page.client.events)
+        assert page.client.action(field)['outcome'] == 'accepted'
+        shown = page.client.wait('popup', lambda v: v['visible'] and v['width'] > 0, after=before)
+        page.settled()
+
+        def press(key, native):
+            for up in (False, True):
+                assert page.client.command({'op': 'key', 'key': key, 'native': native, 'modifiers': 0, 'up': up,
+                                            'document': field['document'], 'geometry': shown['geometry']})['ok']
+
+        def chosen(option):
+            return page.true(lambda: page.client.named('Late list')[1]['value'] == option)
+        press(40, 116)
+        there = chosen('Second option')
+        press(38, 111)
+        return there and chosen('First option')
+
+    def rate(page):
+        before = page.load('busy')
+        arrived = page.true(lambda: receipt(server, '/order', {'step': ['busy']}), 90) and page.has('Later')
+        times = [int(event['capture_us']) for event in page.client.events[before:]
+                 if event['event'] == 'update' and any(node['name'].startswith('Busy ')
+                                                       for tree in event['trees'] for node in tree['nodes'])]
+        # The page waits 350 ms after the browser has taken an update. Those that ran together count, too.
+        least = (times[-1] - times[0]) / 350000 + 2 if times else 0
+        print('LATE rate', len(times), 'updates in', (times[-1] - times[0]) / 1e6 if times else 0, 's', flush=True)
+        return arrived and len(times) <= least
+
+    def still(page):
+        page.load('still')
+        page.settled()
+        return not page.quiet(10)
+
+    for busy in (False, True):
+        load = '-busy' if busy else ''
+        part('100ms' + load, two('picture', 100), busy=busy)
+        part('1000ms' + load, two('picture', 1000), busy=busy)
+        part('no-picture' + load, two('nothing', 100), busy=busy)
+    for hang in ('style', 'script', 'frame', 'half', 'in-frame', 'in-other-site'):
+        part(hang, two(hang, 100), 5)
+    part('unseen', two('picture', 100, 'unseen'), 5)
+    part('unseen-later', two('picture', 1000, 'unseen'), 5)
+    part('moved', two('picture', 100, 'moved', area), 5)
+    part('moved-later', two('picture', 1000, 'moved', area), 5)
+    part('typed', typed, 5)
+    part('list', opened_list, 5)
+    part('rate', rate, 3)
+    part('still', still, 1)
+    assert all(good == times for good, times in results.values()), results
+    return results
+
+
 def processor_seconds(pids):
     """The time that these processes have used so far, in user mode and in the kernel."""
     ticks = 0
@@ -963,7 +1149,7 @@ def main():
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
-                                           'busy-frames', 'starts', 'popup-starts',
+                                           'updates-while-loading', 'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -987,6 +1173,7 @@ def main():
         'many-frames': lambda: many_frames(out, evidence / 'many-frames', base, server),
         'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
         'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
+        'updates-while-loading': lambda: updates_while_loading(out, evidence / 'updates-while-loading', base, server),
         'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),

@@ -1872,6 +1872,11 @@
       "patch": "brave-core/0371-one-way-to-the-lists.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0380-loading-pages-stay-current.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

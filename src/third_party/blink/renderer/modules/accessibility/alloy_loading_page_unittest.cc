@@ -90,6 +90,11 @@ class AlloyLoadingPageTest : public SimTest {
       picture_.emplace("https://example.com/picture", "image/png");
     }
     LoadURL("https://example.com/");
+    // The tree is wanted before the page comes, so it knows the white space.
+    GetDocument().GetFrame()->SetEmbeddingToken(
+        ui::AXTreeID::CreateNewAXTreeID().token().value());
+    context_ = std::make_unique<AXContext>(GetDocument(),
+                                           ui::kAXModeDefaultForTests);
     const char* content =
         "<p id=first>One</p><p id=second>Two</p><button id=button>Go</button>";
     if (half) {
@@ -98,10 +103,6 @@ class AlloyLoadingPageTest : public SimTest {
       page_->Complete(String(content) + "<img src=/picture>\n");
       page_.reset();
     }
-    GetDocument().GetFrame()->SetEmbeddingToken(
-        ui::AXTreeID::CreateNewAXTreeID().token().value());
-    context_ = std::make_unique<AXContext>(GetDocument(),
-                                           ui::kAXModeDefaultForTests);
     Cache().DescribeAgain();
     Pass(base::Seconds(3));
     ASSERT_FALSE(GetDocument().IsLoadCompleted());
@@ -199,7 +200,9 @@ TEST_F(AlloyLoadingPageTest, AChangeBeforeTheBrowserHasAnsweredIsSent) {
 
 TEST_F(AlloyLoadingPageTest, AChangeIsSentThoughTheRestOfThePageDoesNotCome) {
   Show(true);
-  Say("second", "Later");
+  // Not a new text: outside of a script it would count as more of the page.
+  GetElementById("button")->setAttribute(html_names::kAriaLabelAttr,
+                                         AtomicString("Later"));
   Pass(base::Seconds(1));
   EXPECT_TRUE(App().Has("Later"));
 }
@@ -262,8 +265,17 @@ TEST_F(AlloyLoadingPageTest, APageWhoseConnectionBreaksSaysThatItsLoadHasEnded) 
   Pass(base::Seconds(1));
   EXPECT_TRUE(App().loaded_);
   EXPECT_EQ(1, App().sent_);
-  // The page is still there and can change.
-  Say("second", "Later");
+  // The page is still there and can change. It waits no longer than any other
+  // page whose load has ended.
+  Forget();
+  for (int i = 0; i < 300; ++i) {
+    Say("second", i < 299 ? "Sooner" : "Later");
+    GetElementById("button")->setAttribute(html_names::kAriaLabelAttr,
+                                           AtomicString::Number(i));
+    Pass(base::Milliseconds(10));
+  }
+  EXPECT_GT(App().sent_, 3000 / 350 + 1);
+  EXPECT_LE(App().sent_, 3000 / 150 + 1);
   Pass(base::Seconds(1));
   EXPECT_TRUE(App().Has("Later"));
 }

@@ -63,6 +63,24 @@
  #include "third_party/blink/renderer/core/page/chrome_client.h"
  #include "third_party/blink/renderer/core/page/focus_controller.h"
  #include "third_party/blink/renderer/core/page/page.h"
+@@ -3433,7 +3435,7 @@
+   // Shync with same constant in CrossPlatformAccessibilityBrowserTest.
+   constexpr int kDelayForDeferredUpdatesAfterPageLoad = 150;
+ 
+-  return GetDocument().IsLoadCompleted()
++  return HasLoadEnded(GetDocument())
+              ? kDelayForDeferredUpdatesAfterPageLoad
+              : kDelayForDeferredUpdatesBeforePageLoad;
+ }
+@@ -3448,7 +3450,7 @@
+   constexpr int kDelayForLocationUpdatesFocused = 75;
+ 
+   // The layout often shifts during the load process.
+-  if (!GetDocument().IsLoadCompleted()) {
++  if (!HasLoadEnded(GetDocument())) {
+     return kDelayForLocationUpdatesNonFocused;
+   }
+ 
 @@ -6917,13 +6919,26 @@
    }
  }

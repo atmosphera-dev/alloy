@@ -607,8 +607,9 @@ class LatePage:
         return [event for event in self.client.events[before:] if event['event'] == 'update']
 
     def settled(self, seconds=1.5):
+        deadline = time.monotonic() + 60
         while self.quiet(seconds):
-            pass
+            assert time.monotonic() < deadline, 'the updates do not end'
 
     def loaded(self, only=None):
         trees = [tree for tree in self.client.trees.values() if only in (None, tree['id'])]

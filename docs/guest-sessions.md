@@ -65,23 +65,22 @@ close. A request cancelled before native start reports `ERR_ABORTED` (-3) and
 document 0; it is not attributed to the current document. Native-initiated
 loads retain their document reports with request 0. Title and frame events
 remain keyed by document.
-A navigation racing an external kill either loads or completes with
+A request that is on its way when the renderer of the page ends goes on in a new
+renderer and completes with its own result. Only when its page had already been handed
+to the renderer that ended does it complete with
 `ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED` (-10000), distinguishable from native
 app/user cancellation (`ERR_ABORTED`, -3). The constant is declared in
 `include/internal/alloy_guest_navigation_types.h` for C and C++ consumers.
 The app receives an actual outcome, not just the earlier queue acknowledgement.
-There is no automatic retry: after a crash abort the next app-requested navigation
+There is no automatic retry after that: the next app-requested navigation
 loads in a new renderer. A replacement document or closed view still retires
 the original intent explicitly. No process-readiness check can serialize a
 navigation with a kill sent outside the browser before that process exits.
-Native document adoption is independent of that single-use outcome: a pending
-cross-site renderer can still commit after the old primary crashes. Its matching
-document, title and stream become live without a second completion callback.
 
 `OnRendererGone(view, document)` reports that the page's renderer ended, also
 while the page was idle and no request is there to complete. The view stays open;
 `Reload` or `Navigate` loads in a new renderer. A request that was still loading
-completes after this call. Closing a view does not cause it, and the crash of a
+goes on or completes after this call, see above. Closing a view does not cause it, and the crash of a
 cross-site frame inside the page is not reported.
 
 ## When the advertisements of a page are hidden
@@ -142,17 +141,33 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 | 7 | A link straight to a video or sound file | As row 1: the HTTP status, once the player has its first data or waits for it in vain. The server is asked twice, for the page and for the player |
 | 8 | A download, also of a video or sound file | `ERR_ABORTED`, and the page before it stays |
 
-Commands apply to what the view shows when they arrive, so each one counts:
-two quick `GoBack()` calls go back two entries, and the first may complete with
-`ERR_ABORTED`. A `Navigate` still replaces an unstarted `Navigate`.
+### Commands that follow each other quickly
+
+**The last command of the app wins**, however quickly it follows the one before. Each
+request still completes once. One that was replaced completes with `ERR_ABORTED`, or
+with its own result if it had ended already. The page of a replaced request can appear
+for a moment before the last one takes its place.
+
+| # | Case | What happens |
+|---|---|---|
+| 1 | `Navigate`, `Navigate` | The second address loads. The same address twice is two loads |
+| 2 | `Navigate`, then `GoBack()`, `GoForward()` or `Reload()` | They count from the page in the view. That is the page before, or the new one if it has come already. To be sure which, wait for the completion of the `Navigate` |
+| 3 | The same, but the step only moves a frame or stays within the document | It ends the `Navigate` too. If the new page was already on its way in, the page before is loaded again: HTTP status, new document |
+| 4 | `Navigate`, then a command with nothing to do (rows 4 and 5 above) | Only that command ends. The `Navigate` goes on |
+| 5 | `Navigate`, `Stop()` | The page before stays, or as much of the new one as has come |
+| 6 | `Navigate`, then one that ends as a download, an error or a refusal | The first is replaced all the same. After a download the page before stays |
+| 7 | Any of these commands, then `Navigate` | The address loads. Two quick `GoBack()` calls go back two entries |
+| 8 | The page goes somewhere by itself, reloads or stops itself at the same time | Ignored until the command has ended or its page has come. This also goes for what the page does after a click |
+
+Input for a page is refused while a navigation replaces it, so no later click of a person
+is lost by row 8.
 
 An error page stays until the app loads something. Unlike Chrome, a guest does
 not load a failed address again by itself.
 
 Chromium's history rules apply. `GoBack()` and `GoForward()` skip entries that a
 page added by itself until the user has interacted with the page. If Chromium
-drops a cached page while restoring it, the request completes with `ERR_ABORTED`
-and the page then loads normally, reported with request 0.
+drops a cached page while restoring it, the same request loads the page normally.
 
 `OnNavigationStateChanged(view, url, can_go_back, can_go_forward, is_loading)`
 supplies what an address bar and its buttons need. The first call follows

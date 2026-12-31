@@ -241,7 +241,6 @@ std::optional<Owner> Session::RestartStream(uint64_t view) {
 }
 
 bool Session::CanNavigate(const Owner& origin) const {
-  auto current = Find(origin.view);
-  return current && current->document == origin.document;
+  return Find(origin.view).has_value();
 }
 }  // namespace alloy::guest

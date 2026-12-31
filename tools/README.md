@@ -509,6 +509,12 @@ python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
     --evidence evidence/filter-pages
 ```
 
+`guest_quick_navigation_probe.py` lets an app of a guest give its navigation commands
+quickly one after the other, with 0, 1, 5 and 20 ms in between, in about 50 kinds of
+groups. After each group the last command must have won, and the completions, the last
+state, the title and the page must agree. `--count` sets the groups of each kind,
+`--busy` keeps every processor busy and `--sdk` takes a packaged SDK instead of `--out`.
+
 `guest_adverts_probe.py` has an app of a guest read each page as soon as it hears
 `OnAdvertsHidden`: the page itself, the pictures with `HasAdvertsHidden` and the
 accessibility tree. It checks that the event comes once for every kind of document,

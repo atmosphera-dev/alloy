@@ -937,7 +937,7 @@ def paused_updates(out, evidence, base, server, rounds=1000):
                 processes.kill_all('renderer')
                 processes.close()
             page.client.pump(0.003)
-        # A navigation that meets a page whose process has just ended is given up. That is not what this is about.
+        # A navigation can be given up when the process of the page ends. That is not what this is about.
         page.client.command({'op': 'resume'})
 
         def open_requests():

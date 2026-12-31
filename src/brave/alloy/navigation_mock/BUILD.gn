@@ -4,6 +4,7 @@ import("//testing/test.gni")
 
 test("alloy_navigation_mock_unittests") {
   sources = [
+    "app_command_unittest.cc",
     "navigation_mock_unittest.cc",
     "test_main.cc",
     "//content/browser/renderer_host/render_widget_host_input_event_router_unittest.cc",

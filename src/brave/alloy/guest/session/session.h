@@ -138,8 +138,9 @@ class Session {
   bool ObserveGeneration(const Owner& owner);
   bool RetireView(uint64_t view);
   bool Owns(const Owner& owner) const;
-  // Navigation is a view/document intent, not a stream-generation operation.
-  // A renderer/GPU recovery does not invalidate an already queued intent.
+  // A command to go somewhere belongs to the view, not to the document that the
+  // app knew when it gave it. The guest can be ahead of the app: an earlier
+  // command or the page itself may have started a document meanwhile.
   bool CanNavigate(const Owner& origin) const;
   std::optional<Owner> RestartStream(uint64_t view);
 

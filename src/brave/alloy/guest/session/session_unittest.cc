@@ -415,8 +415,10 @@ TEST(GuestSession, QueuedNavigationSurvivesCrashOrGpuGenerationRetirement) {
   ASSERT_TRUE(session.RestartStream(view->view));
   EXPECT_FALSE(session.Owns(*document));
   EXPECT_TRUE(session.CanNavigate(request));
+  // The guest has started another document, and the app does not know it yet.
+  // This was refused until 0.3.7, and the last command of the app was lost.
   ASSERT_TRUE(session.Navigate(view->view));
-  EXPECT_FALSE(session.CanNavigate(request));
+  EXPECT_TRUE(session.CanNavigate(request));
 }
 TEST(GuestSession, RetiredViewsNeverAdmitQueuedNavigation) {
   auto session = Active();

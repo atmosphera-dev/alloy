@@ -44,6 +44,16 @@ cancelled native menu leave their corresponding page state unchanged.
 The audio-start click has its own visible and audible marker; steady-state
 A/V sync grading starts with the next action.
 
+Sound may be at most 40 ms from its picture at each graded tone, and that
+distance may move by at most 20 ms from the first to the last one. The page
+also paints a counter of its animation frames. Chromium sometimes shows the
+page one frame later than usual and catches up again; the counter then steps
+unlike the display times in `recorded.jsonl`. One such frame between the
+first and the last graded tone is taken out of the 20 ms comparison and
+reported as `page_frames_gained` (-1, 0 or 1). Two or more are refused, and
+so is a counter that repeats or runs backwards. The 40 ms limit always
+applies to the measured distance.
+
 The overlay is explicit app output and contains synthetic text from the
 fixture. It does not change Alloy's interaction retention or set a
 redaction policy for other apps.

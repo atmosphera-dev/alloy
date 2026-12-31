@@ -16,6 +16,9 @@ SCHEMA = 'alloy-t1000-overlay-v1'
 RATE = 48_000
 CHANNELS = 2
 MARKER_STRIDE = 6 * 8 * 4
+FRAMES_PER_SECOND = 60  # The consumer's pictures and the page's animation frames.
+MAX_OFFSET_US = 40_000
+MAX_DRIFT_US = 20_000
 
 
 def verify_timeline(events, attempts, pictures, origin_us, clock=None):
@@ -90,10 +93,11 @@ def stream_time_us(ticks, time_base):
 
 
 def marker(pixels):
+    """The page's effect and its counter of animation frames, or None without a marker."""
     values = []
-    for byte in range(5):
+    for byte in range(6):
         values.append(sum((pixels[4 * (8 * byte + bit) + 2] > 127) << bit for bit in range(8)))
-    return tuple(values[1:]) if values[0] == 0xd3 else None
+    return (tuple(values[1:5]), values[5]) if values[0] == 0xd3 else None
 
 
 def decode_media(recording):
@@ -115,16 +119,19 @@ def decode_media(recording):
     if len(raw) != MARKER_STRIDE * len(video['frames']):
         raise ValueError('Decoded video frame count disagrees with Matroska timestamps.')
     pictures = []
+    counters = []
     for index, frame in enumerate(video['frames']):
-        effect = marker(raw[index * MARKER_STRIDE:(index + 1) * MARKER_STRIDE])
-        if effect is None:
+        found = marker(raw[index * MARKER_STRIDE:(index + 1) * MARKER_STRIDE])
+        if found is None:
             if pictures:
                 raise ValueError(f'Missing or invalid page marker in admitted picture {index}.')
             continue
         pts = stream_time_us(frame['pts'], video_stream['time_base'])
         if pictures and pts <= pictures[-1][0]:
             raise ValueError('Decoded picture timestamps do not advance.')
+        effect, counter = found
         pictures.append((pts, effect))
+        counters.append((index, counter))
     if not pictures or pictures[0][1] != (0, 0, 0, 0):
         raise ValueError('Missing initial decoded page marker.')
 
@@ -135,7 +142,7 @@ def decode_media(recording):
     if not pcm or len(pcm) % CHANNELS:
         raise ValueError('Incomplete decoded PCM.')
     start = stream_time_us(audio_stream['start_pts'], audio_stream['time_base'])
-    return pictures, pcm, start
+    return pictures, pcm, start, counters
 
 
 def audio_start_us(offset_us):
@@ -193,7 +200,59 @@ def tone_power(samples, frequency):
     return (real * real + imag * imag) * 2 / len(samples)
 
 
-def verify_tones(pictures, pcm, audio_start):
+def shown_page_frames(counters, recorded):
+    """Join each decoded page counter to the display time of its picture."""
+    if not counters or len(recorded) != counters[-1][0] + 1:
+        raise ValueError('The recorder receipts and the decoded pictures differ in number.')
+    shown = []
+    for index, counter in counters:
+        if recorded[index]['index'] != index:
+            raise ValueError(f'The recorder receipt of picture {index} is missing.')
+        shown.append((index, recorded[index]['reference_us'], counter))
+    return shown
+
+
+def page_frame_moves(shown):
+    """Where the page came nearer to the display (+) or fell behind it (-), in page frames.
+
+    The page paints a counter of its animation frames. While pictures come out of
+    the browser at a steady delay, it advances by one for each display frame, also
+    across pictures that the recorder lost."""
+    moves = []
+    for (_, display_before, before), (index, display, counter) in zip(shown, shown[1:]):
+        page_frames = (counter - before) & 255
+        if not 0 < page_frames < 128:
+            raise ValueError(f'The page counter repeats or runs backwards at picture {index}: '
+                             f'{counter} after {before}.')
+        if display <= display_before:
+            raise ValueError(f'The display time runs backwards at picture {index}.')
+        display_frames = round(Fraction((display - display_before) * FRAMES_PER_SECOND, 1_000_000))
+        if page_frames != display_frames:
+            moves.append((index, page_frames - display_frames))
+    return moves
+
+
+def verify_offsets(offsets, moves):
+    """Grade sound minus picture; return the page frames taken out of the drift."""
+    # Chromium may show the page one frame later than usual, and catch up again,
+    # with sound, recorder and clocks in order. One such move is no drift. More
+    # of them are a picture path that does not keep up.
+    if sum(abs(frames) for _, frames in moves) > 1:
+        named = ', '.join(f"{abs(frames)} {'gained' if frames > 0 else 'lost'} at picture {index}"
+                          for index, frames in moves)
+        raise ValueError(f'More than one page frame gained or lost between the first and the last tone: {named}.')
+    gained = sum(frames for _, frames in moves)
+    # Stage 10 starts the audio graph with a trusted gesture. Its effect is
+    # verified in both streams, but its startup delay is not steady-state sync.
+    steady = [offsets[stage] for stage in range(1, 10)]
+    drift = steady[-1] - steady[0] - round(Fraction(gained * 1_000_000, FRAMES_PER_SECOND))
+    if max(map(abs, steady)) > MAX_OFFSET_US or abs(drift) > MAX_DRIFT_US:
+        raise ValueError(f'Decoded A/V offset or drift outside acceptance limits: {offsets}, '
+                         f'page frames gained {gained}.')
+    return gained
+
+
+def verify_tones(pictures, pcm, audio_start, shown):
     # A 10 ms block has an integral number of cycles for each source tone.
     block = RATE // 100
     first_tone = {}
@@ -207,18 +266,16 @@ def verify_tones(pictures, pcm, audio_start):
                 first_tone.setdefault(stage, audio_start + start * 1_000_000 // RATE)
                 break
     first_picture = {}
-    for pts, effect in pictures:
+    positions = {}
+    for position, (pts, effect) in enumerate(pictures):
         if effect[0]:
             first_picture.setdefault(effect[0], pts)
+            positions.setdefault(effect[0], position)
     if list(first_tone) != list(first_picture) or not first_picture:
         raise ValueError('Decoded PCM tone order disagrees with decoded page transitions.')
     offsets = {stage: first_tone[stage] - pts for stage, pts in first_picture.items()}
-    # Stage 10 starts the audio graph with a trusted gesture. Its effect is
-    # verified in both streams, but its startup delay is not steady-state sync.
-    steady = [offsets[stage] for stage in range(1, 10)]
-    if max(map(abs, steady)) > 40_000 or abs(steady[-1] - steady[0]) > 20_000:
-        raise ValueError(f'Decoded A/V offset or drift outside acceptance limits: {offsets}.')
-    return offsets
+    moves = page_frame_moves(shown[positions[1]:positions[9] + 1])
+    return offsets, verify_offsets(offsets, moves)
 
 
 def verify(recording_dir, attempts_path, overlay_path=None):
@@ -236,7 +293,9 @@ def verify(recording_dir, attempts_path, overlay_path=None):
     if any(row['type'] == 'recorder-loss' for row in records):
         raise ValueError('The recorder reported unexpected loss.')
     attempts = json.loads(attempts_path.read_text())
-    pictures, pcm, audio_start = decode_media(recording_dir / 'recording.mkv')
+    pictures, pcm, audio_start, counters = decode_media(recording_dir / 'recording.mkv')
+    with (recording_dir / 'recorded.jsonl').open() as source:
+        shown = shown_page_frames(counters, [json.loads(line) for line in source])
     events = [row for row in records if row['type'] == 'interaction']
     gaps = [row for row in records if row['type'] == 'pcm-gap']
     count = verify_timeline(events, attempts['interactions'], pictures, origin, header)
@@ -245,10 +304,11 @@ def verify(recording_dir, attempts_path, overlay_path=None):
     target = {(row['view'], row['document']) for row in [*events, *gaps]}
     if len(target) != 1:
         raise ValueError('Overlay actions and PCM gap do not belong to one view and document.')
+    offsets, page_frames_gained = verify_tones(pictures, pcm, audio_start, shown)
     return dict(interactions=count, rejected=sum(row['outcome'].startswith('rejected:') for row in events),
                 picture_markers=len(pictures), pcm_frames=len(pcm) // CHANNELS,
                 gap_packets=len(gaps), gap_frames=verify_gaps(gaps, pcm, recorder, origin, attempts['gap_packets']),
-                av_offsets_us=verify_tones(pictures, pcm, audio_start))
+                av_offsets_us=offsets, page_frames_gained=page_frames_gained)
 
 
 def main():

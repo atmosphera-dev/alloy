@@ -57,8 +57,8 @@ bool Older(Owner value, Owner current) {
 class State final : public ExtensionSink, public std::enable_shared_from_this<State> {
  public:
   explicit State(ExtensionEndpoint endpoint) : endpoint_(std::move(endpoint)) {}
-  // The latest handler gets everything from here on, in line with the calls that
-  // are already on their way.
+  // The latest handler gets everything from here on, also what waited for the one
+  // before. Only a call that already runs still ends there.
   bool Attach(CefRefPtr<AlloyGuestMediaHandler> handler) {
     if (!handler) return false;
     {
@@ -66,7 +66,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (retired_) return false;
       next_handler_ = std::move(handler);
       if (attached_) {
-        tasks_.push_back([this] { TakeHandler(); });
+        tasks_.push_back([] {});  // Lets the handler before go soon.
         cv_.notify_one();
         return true;
       }
@@ -284,9 +284,15 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     }
     endpoint_.release(Feature::kMedia, info.owner, std::to_string(info.token));
   }
+  // A fault of a capture that has ended is for nobody.
+  void Refuse(const PcmInfo& info) {
+    Released(info);
+    if (Current(PcmCapture(info.token))) Unavailable();
+  }
   void Accept(Owner owner, const std::string& description, stream::Resource* resource) {
     PcmInfo info;
     if (!UnpackPcm(owner, description, &info)) { Unavailable(); return; }
+    size_t extent = 0;  // Of its own capture: another one can begin meanwhile.
     base::ScopedFD handle;
     bool stale = false, declined = false;
     {
@@ -326,6 +332,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         stale = late || Older(owner, owner_);
         if (!stale && (!pending.announced || !pending.handle.is_valid())) return;
         handle = std::move(pending.handle);
+        extent = extent_;
         pending_.erase(found);
       }
     }
@@ -335,12 +342,12 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     constexpr int seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL;
     int actual = handle.is_valid() ? fcntl(handle.get(), F_GET_SEALS) : -1;
     if (!handle.is_valid() || fstat(handle.get(), &stat) || !S_ISREG(stat.st_mode) ||
-        stat.st_size < 0 || static_cast<uint64_t>(stat.st_size) != extent_ ||
+        stat.st_size < 0 || static_cast<uint64_t>(stat.st_size) != extent ||
         actual < 0 || (actual & seals) != seals) {
-      Released(info); Unavailable(); return;
+      Refuse(info); return;
     }
     void* mapping = mmap(nullptr, info.bytes, PROT_READ, MAP_SHARED, handle.get(), 0);
-    if (mapping == MAP_FAILED) { Released(info); Unavailable(); return; }
+    if (mapping == MAP_FAILED) { Refuse(info); return; }
     std::weak_ptr<State> weak = shared_from_this();
     CefRefPtr<AlloyGuestAudioPacket> packet = new Packet(info, mapping, [weak, info] {
       if (auto self = weak.lock()) self->Released(info);
@@ -371,6 +378,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         else { task = std::move(tasks_.front()); tasks_.pop_front(); }
       }
       if (!task) break;
+      TakeHandler();
       task();
     }
     TakeHandler();

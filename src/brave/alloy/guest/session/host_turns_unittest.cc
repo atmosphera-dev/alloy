@@ -26,6 +26,7 @@ namespace alloy::guest {
 namespace {
 using namespace std::chrono_literals;
 constexpr auto kStuck = 10s;  // Only for a host that never wakes.
+constexpr auto kDue = base::Seconds(2);  // Long enough to see the host asleep before.
 
 SessionId Id() {
   SessionId id = {};
@@ -82,15 +83,16 @@ class Host {
     return !stuck;
   }
 
-  // From outside: waits until the host sleeps and takes no turn any more.
+  // From outside: waits until the host sleeps and takes no turn any more. One that
+  // is done is only waited for, and that is no sleep.
   bool Sleeps() {
     const auto end = std::chrono::steady_clock::now() + kStuck / 2;
-    while (std::chrono::steady_clock::now() < end) {
+    while (!done && std::chrono::steady_clock::now() < end) {
       const int before = turns_;
       bool asleep = true;
       for (int look = 0; asleep && look < 50; ++look) {
         std::this_thread::sleep_for(1ms);
-        asleep = ThreadState() == 'S' && turns_ == before;
+        asleep = ThreadState() == 'S' && turns_ == before && !done;
       }
       if (asleep) return true;
     }
@@ -144,8 +146,7 @@ TEST(GuestHostTurns, SleepsUntilAnotherThreadPostsATask) {
 TEST(GuestHostTurns, SleepsUntilADelayedTaskIsDue) {
   Host host;
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-      FROM_HERE, base::BindOnce([](Host* host) { host->done = true; }, base::Unretained(&host)),
-      base::Milliseconds(400));
+      FROM_HERE, base::BindOnce([](Host* host) { host->done = true; }, base::Unretained(&host)), kDue);
   EXPECT_TRUE(host.Run([&] { EXPECT_TRUE(host.Sleeps()); }));
 }
 TEST(GuestHostTurns, SleepsUntilControlInputAndReadsAllOfIt) {
@@ -188,7 +189,7 @@ TEST(GuestHostTurns, AClosingHostSleepsBesideUnreadInputAndALostApp) {
 TEST(GuestHostTurns, SleepsUntilTheTimeThatAStepWaitsFor) {
   Host host;
   HostAlarm alarm;
-  const auto when = base::TimeTicks::Now() + base::Milliseconds(400);
+  const auto when = base::TimeTicks::Now() + kDue;
   host.work.before = [&] {
     const auto now = base::TimeTicks::Now();
     alarm.Set(when, now);

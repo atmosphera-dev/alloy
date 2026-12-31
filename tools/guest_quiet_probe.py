@@ -23,6 +23,8 @@ OPERATIONS = ('paint', 'go', 'download', 'dialog')
 # The host's turns were about 1000 a second. What is left are Chromium's own
 # timers, far less than one of its loops that polls.
 MOST_WAKES_A_SECOND = 20
+# A loop that never sleeps hardly wakes either, but it takes the whole core.
+MOST_CPU_PERCENT = 5
 AUDIO_SERVICE = 'audio.mojom.AudioService'
 
 SCRIPT = '''
@@ -159,7 +161,7 @@ def watch(root, seconds):
         row = {'role': role, 'thread': name, 'pid': key[0], 'tid': key[1],
                'wakes': round((wakes - wakes_before) / taken, 2),
                'cpu': round((ran - ran_before) / taken / 1e7, 3)}
-        if row['wakes']:
+        if row['wakes'] or row['cpu']:
             rows.append(row)
         whole = processes.setdefault(role, {'wakes': 0, 'cpu': 0})
         for value in whole:
@@ -167,9 +169,9 @@ def watch(root, seconds):
     return {'processes': processes, 'threads': sorted(rows, key=lambda row: -row['wakes'])}
 
 
-def host(seen):
+def host(seen, what='wakes'):
     """The thread of the guest's browser process that runs its host."""
-    return sum(row['wakes'] for row in seen['threads']
+    return sum(row[what] for row in seen['threads']
                if row['role'] == 'browser' and row['thread'] == 'main')
 
 
@@ -190,7 +192,8 @@ def rest(app, base, seconds):
         app.must('close')
         print(f'{size} still page: host {host(seen)} wake-ups a second, '
               f'browser process {seen["processes"]["browser"]}', flush=True)
-        assert host(seen) < MOST_WAKES_A_SECOND, f'the host does not sleep beside a {size} page: {seen}'
+        assert host(seen) < MOST_WAKES_A_SECOND and host(seen, 'cpu') < MOST_CPU_PERCENT, \
+            f'the host does not sleep beside a {size} page: {seen}'
     return result
 
 
@@ -266,7 +269,8 @@ def sound(app, base, seconds, rounds):
             counts.append(held())
     result['handles and threads'] = counts
     # The page plays in every other sample, with a few threads and handles of its own.
-    assert max(counts[-2:]) <= max(counts[:4]), f'starts and stops leave something behind: {counts}'
+    for kind in zip(*counts):
+        assert max(kind[-2:]) <= max(kind[:4]), f'starts and stops leave something behind: {counts}'
     last = packets()
     assert last['late'] == last['backwards'] == 0, last
     result['last'] = last

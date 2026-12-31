@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/run_loop.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/task_environment.h"
@@ -251,6 +252,11 @@ TEST(GuestMediaCapture, WhatWaitedAtTheStopDoesNotCome) {
   Guest guest;
   CefRefPtr<Listener> listener = new Listener;
   listener->busy = true;
+  // Also when the test ends early: the guest waits for this handler.
+  base::ScopedClosureRunner ready(base::BindOnce([](Listener* listener) {
+    { std::lock_guard lock(listener->mutex); listener->busy = false; }
+    listener->changed.notify_all();
+  }, base::Unretained(listener.get())));
   guest.Play(true);
   ASSERT_TRUE(guest.Start(listener));
   ASSERT_TRUE(guest.UntilPackets(listener, 1));
@@ -262,8 +268,7 @@ TEST(GuestMediaCapture, WhatWaitedAtTheStopDoesNotCome) {
   guest.Play(false);  // Its own "stopped" waits as well, and is for nobody after ours.
   guest.tasks.RunUntilIdle();
   ASSERT_TRUE(guest.Stop(listener));
-  { std::lock_guard lock(listener->mutex); listener->busy = false; }
-  listener->changed.notify_all();
+  ready.RunAndReset();
   ASSERT_TRUE(guest.UntilStopped(listener));
   EXPECT_EQ(1, listener->packets);
   EXPECT_EQ(1, std::ranges::count(listener->states, "stopped"));
@@ -378,6 +383,47 @@ TEST(GuestMediaCapture, TheLatestHandlerHearsEverythingFromThenOn) {
   guest.sink->Wait();
   EXPECT_EQ(0, first->closed);
   EXPECT_EQ(1, second->closed);
+}
+TEST(GuestMediaCapture, AReplacedHandlerDoesNotHearWhatWaited) {
+  Guest guest;
+  CefRefPtr<Listener> first = new Listener, second = new Listener;
+  first->busy = true;
+  base::ScopedClosureRunner ready(base::BindOnce([](Listener* listener) {
+    { std::lock_guard lock(listener->mutex); listener->busy = false; }
+    listener->changed.notify_all();
+  }, base::Unretained(first.get())));
+  guest.Play(true);
+  ASSERT_TRUE(guest.Start(first));
+  ASSERT_TRUE(guest.UntilPackets(first, 1));
+  ASSERT_TRUE(guest.client->SynchronizeClock());
+  for (int i = 0; i < 20; ++i) guest.tasks.RunUntilIdle();
+  ASSERT_TRUE(guest.client->Attach(second));
+  ready.RunAndReset();
+  ASSERT_TRUE(guest.UntilPackets(second, 5));
+  EXPECT_EQ(1, second->samples);
+  EXPECT_EQ(0, first->samples);
+  EXPECT_EQ(1, first->packets);
+}
+TEST(GuestMediaCapture, AnotherThreadCanChangeThePacketSizeAtAnyMoment) {
+  Guest guest;
+  CefRefPtr<Listener> listener = new Listener;
+  guest.Play(true);
+  ASSERT_TRUE(guest.client->Attach(listener));
+  std::atomic<bool> over{false};
+  std::thread app([&] {
+    for (int i = 0; i < 1000; ++i) {
+      EXPECT_TRUE(guest.client->Start(listener, 48000, ::media::CHANNEL_LAYOUT_STEREO,
+                                      i % 2 ? kFrames : kFrames / 2, kSlots, kBudget));
+      std::this_thread::sleep_for(std::chrono::microseconds(i % 700));
+      EXPECT_TRUE(guest.client->Stop());
+    }
+    over = true;
+  });
+  while (!over) guest.tasks.RunUntilIdle();
+  app.join();
+  std::lock_guard lock(listener->mutex);
+  EXPECT_GT(listener->packets, 0);
+  EXPECT_EQ(0, listener->unavailable);
 }
 }  // namespace
 }  // namespace alloy::guest::media

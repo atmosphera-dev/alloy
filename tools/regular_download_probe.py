@@ -1576,8 +1576,11 @@ def media_links(case, app):
         app.ask('hide', 'unseen', 'hidden')
         after = len(app.events)
         app.send('script', 'unseen', code="location.href = '/media/film.webm'")
-        row = app.wait('loaded', 'unseen', after=after)
-        outcomes['unseen'] = ([row['status']], [row['error'] for row in app.seen('load-error', 'unseen')])
+        app.wait('loaded', 'unseen', after=after)
+        app.answers('unseen')  # Whatever else it had to say about the load has come before this.
+        reports = [row for row in app.events[after:] if row['name'] == 'unseen']
+        outcomes['unseen'] = ([row['status'] for row in reports if row['event'] == 'loaded'],
+                              [row['error'] for row in reports if row['event'] == 'load-error'])
     app.quit()
     assert outcomes == {name: ([404 if 'status' in name else 200], []) for name in outcomes}, outcomes
     return outcomes

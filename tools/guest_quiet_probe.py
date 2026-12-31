@@ -23,18 +23,28 @@ OPERATIONS = ('paint', 'go', 'download', 'dialog')
 # The host's turns were about 1000 a second. What is left are Chromium's own
 # timers, far less than one of its loops that polls.
 MOST_WAKES_A_SECOND = 20
+AUDIO_SERVICE = 'audio.mojom.AudioService'
 
 SCRIPT = '''
-let count = 0, red = false;
+let count = 0, red = false, tone;
 const row = (name, act) => document.getElementById(name).onclick = act;
 row('paint', () => paint.style.background = (red = !red) ? '#c03020' : '#2030c0');
 row('dialog', () => { confirm('Go on?'); document.title = 'answered ' + ++count; });
+row('sound', () => {
+  if (tone) { tone.close(); tone = null; }
+  else {
+    tone = new AudioContext();
+    const wave = tone.createOscillator();
+    wave.connect(tone.destination); wave.start();
+  }
+  document.title = (tone ? 'playing ' : 'silent ') + ++count;
+});
 '''
 ROWS = ''.join(
     f'<{tag} id={name} style="position:fixed;left:0;width:100%;height:80px;top:{top}px;background:{color}"{more}>'
     f'{name}</{tag}>' for name, tag, top, color, more in (
         ('paint', 'div', 10, '#2030c0', ''), ('download', 'a', 110, '#ddd', ' href="/file" download'),
-        ('dialog', 'div', 210, '#bbb', '')))
+        ('dialog', 'div', 210, '#bbb', ''), ('sound', 'div', 310, '#999', '')))
 
 
 def page(size):
@@ -124,6 +134,8 @@ def threads(root):
             arguments = (proc / 'cmdline').read_bytes().split(b'\0')
             role = 'app' if pid == root else process_role(
                 arguments, str((proc / 'exe').resolve(strict=True)), lambda: process_threads(proc))
+            if AUDIO_SERVICE.encode() in b' '.join(arguments):
+                role = 'audio-service'
             for task in (proc / 'task').iterdir():
                 status = dict(line.split(':\t', 1) for line in (task / 'status').read_text().splitlines()
                               if ':\t' in line)
@@ -196,18 +208,77 @@ def answers(app, base, seconds, rounds):
     return result
 
 
+def has_audio_service(app):
+    return any(role == 'audio-service' for role, *_ in threads(app.process.pid).values())
+
+
+def sound(app, base, seconds, rounds):
+    result = {}
+    root = app.process.pid
+    app.must('open', 0, f'{base}/small')
+    def packets():
+        app.must('sound')
+        return app.last['sound']
+
+    def level(name):
+        time.sleep(3)
+        result[name] = watch(root, seconds)['processes']
+        print(name, result[name], flush=True)
+
+    app.must('play')
+    level('nobody has listened yet')
+    app.must('listen')
+    level('somebody listens')
+    heard = packets()
+    assert heard['packets'] > 50 * seconds, heard
+    app.must('leave')
+    level('they have left')
+    left = packets()
+    app.must('clock')
+    app.must('listen')
+    time.sleep(2)
+    again = packets()
+    assert again['packets'] > left['packets'] and again['last_us'] > left['last_us'], (left, again)
+    assert again['generation'] > left['generation'], (left, again)
+    app.must('leave')
+
+    def held():
+        return (sum(len(list((Path('/proc') / str(pid) / 'fd').iterdir())) for pid in [root, *descendants(root)]
+                    if (Path('/proc') / str(pid)).exists()), len(threads(root)))
+    counts = []
+    for number in range(rounds):
+        app.must('listen')
+        if number % 3 == 0:
+            app.must('play')  # The page ends or begins to play meanwhile.
+        if number % 2:
+            time.sleep(.05)
+        app.must('leave')
+        if number % 20 == 19:
+            time.sleep(1)
+            counts.append(held())
+    result['handles and threads'] = counts
+    # The page plays in every other sample, with a few threads and handles of its own.
+    assert max(counts[-2:]) <= max(counts[:4]), f'starts and stops leave something behind: {counts}'
+    last = packets()
+    assert last['late'] == last['backwards'] == 0, last
+    result['last'] = last
+    app.must('close')
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--check', choices=('all', 'rest', 'answers'), default='all')
+    parser.add_argument('--check', choices=('all', 'rest', 'answers', 'sound'), default='all')
     parser.add_argument('--seconds', type=float, help='how long a guest is left alone or watched')
     parser.add_argument('--rounds', type=int)
     args = parser.parse_args()
     out, evidence = args.out.resolve(), args.evidence.resolve()
     evidence.mkdir(parents=True)
     checks = {'rest': lambda app, base: rest(app, base, args.seconds or 10),
-              'answers': lambda app, base: answers(app, base, args.seconds or 3, args.rounds or 5)}
+              'answers': lambda app, base: answers(app, base, args.seconds or 3, args.rounds or 5),
+              'sound': lambda app, base: sound(app, base, args.seconds or 10, args.rounds or 200)}
     with native_consumer_executable(out) as binary, pages() as base:
         compile_consumer(SOURCE, binary, out, evidence)
         for name in checks if args.check == 'all' else [args.check]:

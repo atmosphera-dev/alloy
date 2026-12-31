@@ -24,7 +24,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto kLost = std::chrono::seconds(20);  // An answer that never comes.
 constexpr int kWidth = 640, kHeight = 480;
-constexpr int kPaint = 50, kDownload = 150, kDialog = 250;  // Rows of the page.
+constexpr int kPaint = 50, kDownload = 150, kDialog = 250, kSound = 350;  // Rows of the page.
 
 int64_t Micros(Clock::duration time) {
   return std::chrono::duration_cast<std::chrono::microseconds>(time).count();
@@ -64,7 +64,7 @@ class Sink final : public AlloyGuestFile {
 
 class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                     public AlloyGuestStreamHandler, public AlloyGuestIntegrationHandler,
-                    public AlloyGuestAccessibilityHandler {
+                    public AlloyGuestAccessibilityHandler, public AlloyGuestMediaHandler {
  public:
   explicit Guest(int number) : number_(number) {}
 
@@ -106,6 +106,11 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
     const auto title = title_;
     return Click(lock, kDialog, [&] { return title_ != title; });
   }
+  int64_t Sound() {
+    std::unique_lock lock(mutex_);
+    const auto title = title_;
+    return Click(lock, kSound, [&] { return title_ != title; });
+  }
   int64_t Close() {
     const auto begin = Clock::now();
     std::unique_lock lock(mutex_);
@@ -114,9 +119,39 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
     if (session) session->Close();
     lock.lock();
     const bool closed = Wait(lock, [this] { return ended_; });
-    view_ = nullptr; stream_ = nullptr; session_ = nullptr;
+    view_ = nullptr; stream_ = nullptr; media_ = nullptr; session_ = nullptr;
     return closed && reason_ == "closed" ? Micros(Clock::now() - begin) : -1;
   }
+  bool Listen() {
+    std::unique_lock lock(mutex_);
+    stopped_ = false;
+    return media_ && media_->Start(this, 48000, CEF_CHANNEL_LAYOUT_STEREO, 480, 16, 1 << 20);
+  }
+  bool Leave() {
+#if defined(ALLOY_WITHOUT_STOP)
+    return false;
+#else
+    CefRefPtr<AlloyGuestMedia> media;
+    { std::lock_guard lock(mutex_); media = media_; }
+    if (!media || !media->Stop()) return false;
+    std::unique_lock lock(mutex_);
+    return Wait(lock, [this] { return stopped_; });
+#endif
+  }
+  int64_t Time() {
+    std::unique_lock lock(mutex_);
+    const auto before = samples_;
+    const auto begin = Clock::now();
+    return media_ && media_->SynchronizeClock() && Wait(lock, [&] { return samples_ != before; })
+        ? Micros(Clock::now() - begin) : -1;
+  }
+  void Report() {
+    std::lock_guard lock(mutex_);
+    Print("sound", Field("guest", number_) + Field("packets", packets_) +
+          Field("late", late_) + Field("backwards", backwards_) + Field("last_us", last_us_) +
+          Field("generation", generation_) + Field("samples", samples_));
+  }
+
   void OnPrepared(CefRefPtr<AlloyGuestSession> session, CefRefPtr<AlloyGuestProtection>,
                   CefRefPtr<AlloyGuestCapabilities>) override { session->Accept(); }
   void OnStateChanged(CefRefPtr<AlloyGuestSession> session, const CefString& state) override {
@@ -130,7 +165,7 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
     const bool started = stream && stream->Start(this, 3, 8 * 1024 * 1024) &&
         stream->Configure(kWidth, kHeight, 1, 60) &&
         view->GetAccessibility()->Start(this) && view->GetIntegration()->Start(this);
-    Set([&] { view_ = view; stream_ = stream; ready_ = started; });
+    Set([&] { view_ = view; stream_ = stream; media_ = view->GetMedia(); ready_ = started; });
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t, const CefString& title) override {
     Set([&] { title_ = title.ToString(); });
@@ -180,6 +215,21 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
   void OnRequestEnded(uint64_t, const CefString&) override {}
   void OnUpdate(CefRefPtr<CefDictionaryValue>) override {}
 
+  void OnAudioPacket(CefRefPtr<AlloyGuestAudioPacket> packet) override {
+    Set([&] {
+      ++packets_;
+      if (stopped_) ++late_;
+      if (packet->GetReferenceTimeUs() < last_us_) ++backwards_;
+      last_us_ = packet->GetReferenceTimeUs();
+      generation_ = packet->GetGeneration();
+    });
+  }
+  void OnStreamState(const CefString& state, uint64_t) override {
+    Set([&] { stopped_ = state == "stopped"; });
+  }
+  void OnClockSample(int64_t, uint64_t, uint64_t generation) override {
+    if (generation) Set([&] { ++samples_; });
+  }
   void OnUnavailable() override { Print("unavailable", Field("guest", number_)); }
   void OnClosed() override {}
 
@@ -205,10 +255,12 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;
-  bool ready_ = false, ended_ = false, downloaded_ = false;
+  CefRefPtr<AlloyGuestMedia> media_;
+  bool ready_ = false, ended_ = false, downloaded_ = false, stopped_ = false;
   std::string reason_, title_;
   uint64_t done_ = 0, document_ = 0, painted_ = 0, geometry_ = 0;
-  int64_t frames_ = 0;
+  uint64_t last_us_ = 0, generation_ = 0;
+  int64_t frames_ = 0, packets_ = 0, late_ = 0, backwards_ = 0, samples_ = 0;
   int status_ = 0;
   uint32_t color_ = 0;
   IMPLEMENT_REFCOUNTING(Guest);
@@ -238,6 +290,11 @@ int main() {
       else if (command == "paint") time = guest->Paint();
       else if (command == "download") time = guest->Download();
       else if (command == "dialog") time = guest->Dialog();
+      else if (command == "play") time = guest->Sound();
+      else if (command == "listen") time = guest->Listen() ? 0 : -1;
+      else if (command == "leave") time = guest->Leave() ? 0 : -1;
+      else if (command == "clock") time = guest->Time();
+      else if (command == "sound") { guest->Report(); time = 0; }
       else if (command == "close") { time = guest->Close(); guests.erase(number); }
     }
     Print("done", ",\"command\":\"" + command + "\"" + Field("guest", number) + Field("us", time));

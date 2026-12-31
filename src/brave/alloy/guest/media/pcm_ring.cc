@@ -73,6 +73,18 @@ bool PcmRing::Configure(uint32_t count, uint64_t budget, int rate, int layout,
   rate_ = rate; layout_ = layout; channels_ = channels; max_frames_ = max_frames;
   return true;
 }
+void PcmRing::Continue(uint64_t capture, const PcmPosition& after) {
+  capture_ = capture;
+  sequence_ = after.sequence;
+  generation_ = after.generation;
+  dropped_.store(after.dropped_frames);
+  owner_ = {};  // The first packet starts a source epoch.
+}
+bool PcmRing::Leased() const {
+  for (const auto& slot : slots_)
+    if (slot->state.load(std::memory_order_acquire) == Slot::kLeased) return true;
+  return false;
+}
 void PcmRing::Gap(uint64_t frames) {
   uint64_t old = dropped_.load();
   for (;;) {
@@ -92,7 +104,7 @@ bool PcmRing::Capture(Owner owner, const float* const* input, int frames,
   const uint64_t gap_frames = static_cast<uint64_t>(wide_gap);
   if (gap_frames > std::numeric_limits<uint64_t>::max() - cursor_ ||
       static_cast<uint64_t>(frames) > std::numeric_limits<uint64_t>::max() - cursor_ - gap_frames ||
-      sequence_ == std::numeric_limits<uint64_t>::max()) { Retire(); return false; }
+      sequence_ == kPcmMaxPacket) { Retire(); return false; }
   cursor_ += gap_frames;
   Gap(gap_frames);
   if (retired_) return false;
@@ -113,7 +125,7 @@ bool PcmRing::Capture(Owner owner, const float* const* input, int frames,
                input[c], static_cast<size_t>(frames) * sizeof(float));
     size_t bytes = 0;
     PcmBytes(channels_, frames, &bytes);
-    slot->info = {owner, sequence_, generation_, sequence_, first, dropped_.load(),
+    slot->info = {owner, capture_ << kPcmPacketBits | sequence_, generation_, sequence_, first, dropped_.load(),
                   time, source, gap, rate_, channels_, layout_, frames, bytes};
     slot->state.store(Slot::kReady, std::memory_order_release);
     const size_t tail = published_.load(std::memory_order_relaxed);

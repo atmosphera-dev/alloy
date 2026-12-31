@@ -374,7 +374,8 @@ source_set("stream_client_test_support") {
 }
 source_set("media_client_test_support") {
   testonly = true
-  sources = [ "media/media_client.cc", "media/media_client_unittest.cc" ]
+  sources = [ "media/media_client.cc", "media/media_client_unittest.cc",
+              "media/media_host.cc", "media/media_capture_unittest.cc" ]
   deps = [ ":foundation", "media", "//cef:libcef", "//cef:cef_make_headers", "//media",
            "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]

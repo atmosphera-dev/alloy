@@ -108,7 +108,7 @@ TEST(GuestPcmClient, CancelledStartNotifiesLiveClientButNotRetiredClient) {
   auto state = handler->state.get_future();
   f.start_completion(ProviderResult::kCancelled, 0, {});
   std::string payload;
-  ASSERT_TRUE(PackFields({"stopped", "0"}, &payload));
+  ASSERT_TRUE(PackFields({"stopped", "0", "0"}, &payload));
   f.sink->Event(kOwner, "state", std::move(payload));
   ASSERT_EQ(std::future_status::ready, state.wait_for(std::chrono::seconds(3)));
   f.sink->Retire();

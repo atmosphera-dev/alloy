@@ -6,6 +6,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <sys/mman.h>
@@ -55,6 +56,30 @@ bool Older(Owner value, Owner current) {
 class State final : public ExtensionSink, public std::enable_shared_from_this<State> {
  public:
   explicit State(ExtensionEndpoint endpoint) : endpoint_(std::move(endpoint)) {}
+  // The latest handler gets everything from here on, in line with the calls that
+  // are already on their way.
+  bool Attach(CefRefPtr<AlloyGuestMediaHandler> handler) {
+    if (!handler) return false;
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_) return false;
+      next_handler_ = std::move(handler);
+      if (attached_) {
+        tasks_.push_back([this] { TakeHandler(); });
+        cv_.notify_one();
+        return true;
+      }
+      attached_ = true;
+      TakeHandlerLocked();
+    }
+    if (!endpoint_.attach(Feature::kMedia, shared_from_this())) {
+      std::lock_guard lock(mutex_);
+      retired_ = done_ = true; handler_ = next_handler_ = nullptr;
+      return false;
+    }
+    std::thread([self = shared_from_this()] { self->Run(); }).detach();
+    return true;
+  }
   bool Start(CefRefPtr<AlloyGuestMediaHandler> handler, int rate, int layout,
                int frames, uint32_t slots, uint64_t budget) {
     if (!handler || rate <= 0 || layout < 0 || layout > ::media::CHANNEL_LAYOUT_MAX ||
@@ -62,33 +87,50 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     int channels = ::media::ChannelLayoutToChannelCount(static_cast<::media::ChannelLayout>(layout));
     size_t extent = 0;
     if (!PcmBytes(channels, frames, &extent) || slots > budget / extent) return false;
+    // Commands of two threads must reach the guest in the order in which they took effect.
+    std::lock_guard command(command_mutex_);
+    uint64_t capture = 0;
     {
       std::lock_guard lock(mutex_);
-      if (started_ || retired_) return false;
-      started_ = true; handler_ = std::move(handler);
+      if (capturing_ || retired_ || next_capture_ > kPcmMaxCapture) return false;
+      capturing_ = true; capture = capture_ = next_capture_++;
       slots_ = slots; budget_ = budget; extent_ = extent;
       rate_ = rate; layout_ = layout; channels_ = channels; frames_ = frames;
     }
-    if (!endpoint_.attach(Feature::kMedia, shared_from_this())) {
-      std::lock_guard lock(mutex_);
-      retired_ = done_ = true; handler_ = nullptr;
-      return false;
-    }
-    std::thread([self = shared_from_this()] { self->Run(); }).detach();
+    if (!Attach(std::move(handler))) return false;
     std::string payload;
     PackFields({std::to_string(rate), std::to_string(layout), std::to_string(frames),
-                std::to_string(slots), std::to_string(budget)}, &payload);
+                std::to_string(slots), std::to_string(budget), std::to_string(capture)}, &payload);
     std::weak_ptr<State> weak = shared_from_this();
     if (!endpoint_.call(Feature::kMedia, "start", std::move(payload),
-        [weak](ProviderResult result, uint64_t, std::string) {
-          if (auto self = weak.lock()) self->CompleteStart(result);
+        [weak, capture](ProviderResult result, uint64_t, std::string) {
+          if (auto self = weak.lock()) self->CompleteStart(capture, result);
         })) {
       Retire(); return false;
     }
     return true;
   }
+  bool Stop() {
+    std::lock_guard command(command_mutex_);
+    std::map<uint64_t, Pending> abandoned;
+    uint64_t capture = 0;
+    {
+      std::lock_guard lock(mutex_);
+      if (!capturing_ || retired_) return false;
+      capturing_ = false; capture = capture_;
+      abandoned.swap(pending_);
+    }
+    for (const auto& [token, pending] : abandoned) Released(pending.info);
+    return endpoint_.call(Feature::kMedia, "stop", {},
+        [weak = weak_from_this(), capture](ProviderResult result, uint64_t, std::string dropped) {
+          auto self = weak.lock();
+          uint64_t frames = 0;
+          if (self && result == ProviderResult::kOk && ParseUnsigned(dropped, &frames))
+            self->CompleteStop(capture, frames);
+        });
+  }
   bool Synchronize() {
-    { std::lock_guard lock(mutex_); if (!started_ || retired_) return false; }
+    { std::lock_guard lock(mutex_); if (!attached_ || retired_) return false; }
     const uint64_t sent = AppTimeUs();
     std::weak_ptr<State> weak = shared_from_this();
     return endpoint_.call(Feature::kMedia, "clock", {},
@@ -114,27 +156,30 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     if (operation == "pcm") { Accept(owner, payload, nullptr); return; }
     if (operation != "state") { Unavailable(); return; }
     std::vector<std::string> fields;
-    uint64_t dropped = 0;
-    if (!UnpackFields(payload, 2, &fields) || !ParseUnsigned(fields[1], &dropped) ||
+    uint64_t dropped = 0, capture = 0;
+    if (!UnpackFields(payload, 3, &fields) || !ParseUnsigned(fields[1], &dropped) ||
+        !ParseUnsigned(fields[2], &capture) ||
         (fields[0] != "configured" && fields[0] != "started" && fields[0] != "stopped" &&
          fields[0] != "error" && fields[0] != "gap")) { Unavailable(); return; }
     std::lock_guard lock(mutex_);
     if (retired_ || owner != owner_) return;
     if (fields[0] == "configured") {
-      tasks_.push_back([this, dropped] { handler_->OnStreamState("configured", dropped); });
+      tasks_.push_back([this, capture, dropped] {
+        if (Current(capture)) handler_->OnStreamState("configured", dropped);
+      });
     } else {
       // State is a mailbox, not an unbounded history while an app callback
       // stalls. Keep errors separately so recovery cannot conceal a failure.
       auto& value = fields[0] == "error" ? error_state_ : latest_state_;
       const bool queued = value.has_value();
-      value = std::make_pair(fields[0], dropped);
+      value = CaptureState{fields[0], dropped, capture};
       if (!queued) tasks_.push_back([this, error = fields[0] == "error"] {
-        std::optional<std::pair<std::string, uint64_t>> state;
+        std::optional<CaptureState> state;
         {
           std::lock_guard guard(mutex_);
           state = std::exchange(error ? error_state_ : latest_state_, std::nullopt);
         }
-        if (state) handler_->OnStreamState(state->first, state->second);
+        if (state && Current(state->capture)) handler_->OnStreamState(state->name, state->dropped);
       });
     }
     cv_.notify_one();
@@ -184,8 +229,41 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     bool announced = false;
     base::ScopedFD handle;
   };
-  void CompleteStart(ProviderResult result) {
-    if (result != ProviderResult::kOk) Unavailable();
+  struct CaptureState {
+    std::string name;
+    uint64_t dropped = 0;
+    uint64_t capture = 0;
+  };
+  // What a stopped capture still sends is for nobody.
+  bool CurrentLocked(uint64_t capture) const {
+    return !retired_ && capturing_ && capture == capture_;
+  }
+  bool Current(uint64_t capture) {
+    std::lock_guard lock(mutex_);
+    return CurrentLocked(capture);
+  }
+  void CompleteStart(uint64_t capture, ProviderResult result) {
+    if (result != ProviderResult::kOk && Current(capture)) Unavailable();
+  }
+  // The guest has ended the native capture. A start since then has taken over.
+  void CompleteStop(uint64_t capture, uint64_t dropped) {
+    std::lock_guard lock(mutex_);
+    if (retired_ || capture != capture_) return;
+    tasks_.push_back([this, capture, dropped] {
+      bool last;
+      { std::lock_guard guard(mutex_); last = !retired_ && !capturing_ && capture == capture_; }
+      if (last) handler_->OnStreamState("stopped", dropped);
+    });
+    cv_.notify_one();
+  }
+  // Handlers are used and let go on the media sequence.
+  void TakeHandler() {
+    CefRefPtr<AlloyGuestMediaHandler> previous = handler_;
+    std::lock_guard lock(mutex_);
+    TakeHandlerLocked();
+  }
+  void TakeHandlerLocked() {
+    if (next_handler_) handler_ = std::exchange(next_handler_, nullptr);
   }
   void Unavailable() {
     std::lock_guard lock(mutex_);
@@ -224,8 +302,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         if (live_.contains(info.token)) return;
         declined = late || info.token <= last_seen_ ||
             info.rate != rate_ || info.channels != channels_ || info.layout != layout_ ||
-            info.frames > frames_ || info.bytes > extent_ || live_.size() >= slots_ ||
-            live_.size() >= budget_ / extent_;
+            info.frames > frames_ || info.bytes > extent_ ||
+            !CurrentLocked(PcmCapture(info.token)) || LiveLocked() >= slots_ ||
+            LiveLocked() >= budget_ / extent_;
         last_seen_ = std::max(last_seen_, info.token);
         if (!declined) {
           live_.emplace(info.token, true);
@@ -267,12 +346,17 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     });
     std::lock_guard lock(mutex_);
     if (retired_) return;
-    tasks_.push_back([this, owner, packet] {
+    tasks_.push_back([this, owner, packet, capture = PcmCapture(info.token)] {
       bool current;
-      { std::lock_guard lock(mutex_); current = !retired_ && owner == owner_; }
+      { std::lock_guard lock(mutex_); current = CurrentLocked(capture) && owner == owner_; }
       if (current) handler_->OnAudioPacket(packet);
     });
     cv_.notify_one();
+  }
+  // Packets of this capture that are out. Those that the app keeps from an earlier
+  // one have their own memory.
+  size_t LiveLocked() const {
+    return std::distance(live_.lower_bound(capture_ << kPcmPacketBits), live_.end());
   }
   void Run() {
     for (;;) {
@@ -287,15 +371,19 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (!task) break;
       task();
     }
+    TakeHandler();
     handler_->OnClosed(); handler_ = nullptr;
     std::lock_guard lock(mutex_); done_ = true; cv_.notify_all();
   }
   const ExtensionEndpoint endpoint_;
+  std::mutex command_mutex_;  // Taken before |mutex_|; never by a callback of the guest.
   std::mutex mutex_;
   std::condition_variable cv_;
-  bool started_ = false, retired_ = false, done_ = false;
+  uint64_t capture_ = 0, next_capture_ = 0;
+  bool capturing_ = false;  // From Start() to Stop(), whatever the guest does yet.
+  bool attached_ = false, retired_ = false, done_ = false;
   bool unavailable_queued_ = false;
-  std::optional<std::pair<std::string, uint64_t>> latest_state_, error_state_;
+  std::optional<CaptureState> latest_state_, error_state_;
   uint32_t slots_ = 0;
   uint64_t budget_ = 0, last_resource_ = 0, last_announcement_ = 0;
   uint64_t last_seen_ = 0;
@@ -303,7 +391,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   int rate_ = 0, layout_ = 0, channels_ = 0, frames_ = 0;
   Owner owner_;
   ClockMapping mapping_;
-  CefRefPtr<AlloyGuestMediaHandler> handler_;
+  CefRefPtr<AlloyGuestMediaHandler> handler_, next_handler_;
   std::deque<std::function<void()>> tasks_;
   std::map<uint64_t, Pending> pending_;
   std::map<uint64_t, bool> live_;
@@ -315,6 +403,7 @@ class Client final : public AlloyGuestMedia {
                int frames, uint32_t slots, uint64_t budget) override {
     return state_->Start(std::move(handler), rate, layout, frames, slots, budget);
   }
+  bool Stop() override { return state_->Stop(); }
   bool SynchronizeClock() override { return state_->Synchronize(); }
   uint64_t GetAppTimeUs() override { return AppTimeUs(); }
  private:

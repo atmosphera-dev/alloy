@@ -1305,6 +1305,10 @@ class SessionImpl final : public AlloyGuestSession {
       if (handler) handler->OnTitleChanged(view, envelope.owner.document, envelope.payload);
       return true;
     }
+    if (envelope.message == Message::kAdvertsHidden) {
+      if (handler) handler->OnAdvertsHidden(view, envelope.owner.document);
+      return true;
+    }
     return envelope.message == Message::kUnavailable;
   }
 

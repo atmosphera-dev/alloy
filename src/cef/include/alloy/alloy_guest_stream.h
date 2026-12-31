@@ -182,6 +182,14 @@ class AlloyGuestFrame : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual int64_t GetSourceTimeUs() = 0;
   ///
+  /// True when the picture was taken after the page had drawn itself with its
+  /// advertisements hidden, see AlloyGuestViewHandler::OnAdvertsHidden. The
+  /// first such picture comes as soon as the page has drawn, also when nothing
+  /// in it changes. A page that hangs or that nobody sees draws nothing.
+  ///
+  /*--cef()--*/
+  virtual bool HasAdvertsHidden() = 0;
+  ///
   /// Return physical pixel width.
   ///
   /*--cef()--*/

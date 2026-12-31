@@ -1897,6 +1897,26 @@
       "patch": "chromium/0382-links-to-media-files-are-loaded.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0382-hide-when-the-page-is-parsed.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0383-tell-when-the-page-is-hidden.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0384-tell-when-a-document-is-stopped.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0385-know-when-a-picture-was-taken.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

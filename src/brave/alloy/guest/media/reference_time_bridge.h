@@ -9,6 +9,7 @@ struct SourceReference {
   base::TimeTicks reference;
   int64_t source_us = 0;
   uint64_t gap_us = 0;
+  base::TimeTicks captured;  // When Chromium took the picture.
 };
 // Synchronous callback scope, never a retained pointer into CEF's frame/PCM pool.
 // Existing CEF ABI/timestamps are unchanged. Alloy reads the original TimeTicks

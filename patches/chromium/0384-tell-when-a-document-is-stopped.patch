@@ -1,0 +1,60 @@
+--- a/content/public/renderer/render_frame_observer.h
++++ b/content/public/renderer/render_frame_observer.h
+@@ -133,6 +133,8 @@ class CONTENT_EXPORT RenderFrameObserver {
+   virtual void DidCommitProvisionalLoad(ui::PageTransition transition) {}
+   virtual void DidFailProvisionalLoad() {}
+   virtual void DidFinishLoad() {}
++  // The load of the document ended early. See WebLocalFrameClient.
++  virtual void DidFailLoad() {}
+   virtual void DidFinishLoadForPrinting() {}
+   virtual void DidDispatchDOMContentLoadedEvent() {}
+   virtual void DidHandleOnloadEvents() {}
+--- a/content/renderer/render_frame_impl.cc
++++ b/content/renderer/render_frame_impl.cc
+@@ -5689,6 +5689,12 @@ void RenderFrameImpl::DidStopLoading() {
+   GetFrameHost()->DidStopLoading();
+ }
+ 
++void RenderFrameImpl::DidFailLoad() {
++  for (auto& observer : observers_) {
++    observer.DidFailLoad();
++  }
++}
++
+ void RenderFrameImpl::NotifyAccessibilityModeChange(ui::AXMode new_mode) {
+   for (auto& observer : observers_) {
+     observer.AccessibilityModeChanged(new_mode);
+--- a/content/renderer/render_frame_impl.h
++++ b/content/renderer/render_frame_impl.h
+@@ -320,6 +320,7 @@ class CONTENT_EXPORT RenderFrameImpl
+   // logic in the browser side to balance starts/stops.
+   void DidStartLoading() override;
+   void DidStopLoading() override;
++  void DidFailLoad() override;
+ 
+   // Returns the object implementing the RenderAccessibility mojo interface and
+   // serves as a bridge between RenderFrameImpl and RenderAccessibilityImpl.
+--- a/third_party/blink/public/web/web_local_frame_client.h
++++ b/third_party/blink/public/web/web_local_frame_client.h
+@@ -369,6 +369,9 @@ class BLINK_EXPORT WebLocalFrameClient {
+   // These notifications bracket any loading that occurs in the WebFrame.
+   virtual void DidStartLoading() {}
+   virtual void DidStopLoading() {}
++  // The load of the document ended early: it was stopped, or an error came. The
++  // document may be on its way out, and no script may run here.
++  virtual void DidFailLoad() {}
+ 
+   // A datasource has been created for a new navigation.  The given
+   // datasource will become the provisional datasource for the frame.
+--- a/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
++++ b/third_party/blink/renderer/core/frame/web_local_frame_impl.cc
+@@ -2752,6 +2752,9 @@ void WebLocalFrameImpl::DidFailLoad(const ResourceError& error,
+   DCHECK(document_loader);
+   GetFrame()->GetLocalFrameHostRemote().DidFailLoadWithError(
+       document_loader->GetUrl(), error.ErrorCode());
++  if (Client()) {
++    Client()->DidFailLoad();
++  }
+ }
+ 
+ void WebLocalFrameImpl::DidFinish() {

@@ -28,7 +28,7 @@ bool Known(Message message) {
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
   return message >= Message::kHello && message <= Message::kMediaDiagnostic;
 #else
-  return message >= Message::kHello && message <= Message::kRendererGone;
+  return message >= Message::kHello && message <= Message::kAdvertsHidden;
 #endif
 }
 

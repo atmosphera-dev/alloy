@@ -46,6 +46,9 @@ class View {
   bool HasCpu(uint64_t epoch) const;
   bool TryGpuPictures();
   void GpuCaptureFailed();
+  // The document has drawn itself after its first round of hiding. Pictures that
+  // are taken from now on say so, and one comes in any case.
+  void AdvertsAreHidden();
   void PopupShow(bool visible);
   void PopupSize(const CefRect& rectangle);
   void Cursor(cef_cursor_type_t type, const CefCursorInfo& info);
@@ -55,6 +58,7 @@ class View {
             DeliveryCheck check = {});
   void Release(const Owner& original, const std::string& payload, ProviderReply reply);
  private:
+  bool TakenAfterHiding() const;
   void Configured();
   void ResetFrameClock();
   bool AdvanceInputGeneration();
@@ -77,6 +81,7 @@ class View {
   bool gpu_frames_;
   bool gpu_capture_failed_ = false;
   uint64_t cpu_epoch_ = 0;
+  base::TimeTicks adverts_hidden_since_;  // Null while it is not known.
   Input input_;
   bool popup_visible_ = false;
   CefRect popup_;

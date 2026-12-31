@@ -148,6 +148,8 @@ PROBES = (
           ('--out', '{out}', '--evidence', '{case}'), ('GUEST_CERTIFICATE_HANDLER_PASS',)),
     Probe('devtools', (5,), 'guest_devtools_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('GUEST_DEVTOOLS_PASS',)),
+    Probe('quick-navigation', (5,), 'guest_quick_navigation_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('GUEST_QUICK_NAVIGATION_PASS',)),
     Probe('adverts', (5,), 'guest_adverts_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('GUEST_ADVERTS_PASS',)),
     Probe('profile-store', (5,), 'profile_store_probe.py', ('--out', '{out}'), ('PASS profile-core-api',)),

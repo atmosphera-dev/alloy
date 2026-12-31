@@ -142,9 +142,26 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 | 7 | A link straight to a video or sound file | As row 1: the HTTP status, once the player has its first data or waits for it in vain. The server is asked twice, for the page and for the player |
 | 8 | A download, also of a video or sound file | `ERR_ABORTED`, and the page before it stays |
 
-Commands apply to what the view shows when they arrive, so each one counts:
-two quick `GoBack()` calls go back two entries, and the first may complete with
-`ERR_ABORTED`. A `Navigate` still replaces an unstarted `Navigate`.
+### Commands that follow each other quickly
+
+**The last command of the app wins**, however quickly it follows the one before. Each
+request still completes once. One that was replaced completes with `ERR_ABORTED`, or
+with its own result if it had ended already. The page of a replaced request can appear
+for a moment before the last one takes its place.
+
+| # | Case | What happens |
+|---|---|---|
+| 1 | `Navigate`, `Navigate` | The second address loads. The same address twice is two loads |
+| 2 | `Navigate`, then `GoBack()`, `GoForward()` or `Reload()` | They count from the page in the view. That is the page before, or the new one if it has come already. To be sure which, wait for the completion of the `Navigate` |
+| 3 | The same, but the step only moves a frame or stays within the document | It ends the `Navigate` too. If the new page was already on its way in, the page before is loaded again: HTTP status, new document |
+| 4 | `Navigate`, then a command with nothing to do (rows 4 and 5 above) | Only that command ends. The `Navigate` goes on |
+| 5 | `Navigate`, `Stop()` | The page before stays, or as much of the new one as has come |
+| 6 | `Navigate`, then one that ends as a download, an error or a refusal | The first is replaced all the same. After a download the page before stays |
+| 7 | Any of these commands, then `Navigate` | The address loads. Two quick `GoBack()` calls go back two entries |
+| 8 | The page goes somewhere by itself, reloads or stops itself at the same time | Ignored until the command has ended or its page has come. This also goes for what the page does after a click |
+
+Input for a page is refused while a navigation replaces it, so no later click of a person
+is lost by row 8.
 
 An error page stays until the app loads something. Unlike Chrome, a guest does
 not load a failed address again by itself.

@@ -1917,6 +1917,11 @@
       "patch": "cef/0385-know-when-a-picture-was-taken.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0390-the-last-command-of-the-app-wins.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

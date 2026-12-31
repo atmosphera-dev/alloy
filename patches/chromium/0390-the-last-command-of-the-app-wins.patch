@@ -1,0 +1,290 @@
+--- a/content/browser/renderer_host/navigation_controller_impl.cc
++++ b/content/browser/renderer_host/navigation_controller_impl.cc
+@@ -3785,6 +3785,43 @@ void NavigationControllerImpl::PruneOldestSkippableEntryIfFull() {
+   NotifyPrunedEntries(this, index, 1);
+ }
+ 
++void NavigationControllerImpl::ReplaceMainFrameNavigationByAlloyStep(
++    std::vector<std::unique_ptr<NavigationRequest>>& same_document_loads,
++    std::vector<std::unique_ptr<NavigationRequest>>& different_document_loads,
++    base::TimeTicks actual_navigation_start) {
++  FrameTreeNode* root = frame_tree_->root();
++  const auto moves_root = [root](const auto& request) {
++    return request->frame_tree_node() == root;
++  };
++  if (std::ranges::any_of(same_document_loads, moves_root) ||
++      std::ranges::any_of(different_document_loads, moves_root)) {
++    return;  // It replaces the earlier one by itself.
++  }
++  if (!root->render_manager()->HasPendingCommitForCrossDocumentNavigation()) {
++    root->CancelNavigation(NavigationDiscardReason::kNewHistoryNavigation);
++    return;
++  }
++  // The present page is about to go and its frames with it, and nothing stops
++  // that any more. Come back to the whole page then.
++  auto whole = CreateNavigationRequestFromEntry(
++      root, pending_entry_, pending_entry_->GetFrameEntry(root),
++      ReloadType::NONE, /*is_same_document_history_load=*/false,
++      /*is_history_navigation_in_new_child=*/false,
++      /*initiator_frame_token=*/std::nullopt, ChildProcessId(),
++      /*initiator_navigation_state=*/nullptr, actual_navigation_start);
++  if (!whole) {
++    return;
++  }
++  for (auto* loads : {&same_document_loads, &different_document_loads}) {
++    for (auto& unused_request : *loads) {
++      unused_request->set_navigation_discard_reason(
++          NavigationDiscardReason::kNeverStarted);
++    }
++    loads->clear();
++  }
++  different_document_loads.push_back(std::move(whole));
++}
++
+ std::vector<base::WeakPtr<NavigationRequest>>
+ NavigationControllerImpl::NavigateToExistingPendingEntry(
+     ReloadType reload_type,
+@@ -3888,6 +3925,11 @@ NavigationControllerImpl::NavigateToExistingPendingEntry(
+     DCHECK_EQ(reload_type, ReloadType::NONE);
+   }
+ 
++  if (alloy_on_request_created_) {
++    ReplaceMainFrameNavigationByAlloyStep(
++        same_document_loads, different_document_loads, actual_navigation_start);
++  }
++
+   // If the initiator is top-navigation sandboxed, then track whether this
+   // navigation affects any frame outside the frame's subtree.
+   if (initiator_rfh && initiator_rfh->IsSandboxed(
+@@ -4498,6 +4540,7 @@ NavigationControllerImpl::NavigateWithoutEntry(
+       request.value()->GetWeakPtr();
+ 
+   if (params.alloy_on_request_created) {
++    created_request->set_is_alloy_app_command();
+     params.alloy_on_request_created.Run(*created_request);
+   }
+ 
+@@ -5110,6 +5153,7 @@ NavigationControllerImpl::CreateNavigationRequestFromEntry(
+   request->set_remove_extra_headers_on_cross_origin_redirect(
+       entry->GetRemoveExtraHeadersOnCrossOriginRedirect());
+   if (alloy_on_request_created_ && frame_tree_node->IsMainFrame()) {
++    request->set_is_alloy_app_command();
+     alloy_on_request_created_.Run(*request);
+   }
+   return request;
+--- a/content/browser/renderer_host/navigation_controller_impl.h
++++ b/content/browser/renderer_host/navigation_controller_impl.h
+@@ -1230,6 +1230,13 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
+   // NO_RELOAD otherwise.
+   ReloadType pending_reload_ = ReloadType::NONE;
+ 
++  // Lets a step in history that an app asked for replace an earlier navigation
++  // of the main frame also when the step itself would only move frames.
++  void ReplaceMainFrameNavigationByAlloyStep(
++      std::vector<std::unique_ptr<NavigationRequest>>& same_document_loads,
++      std::vector<std::unique_ptr<NavigationRequest>>& different_document_loads,
++      base::TimeTicks actual_navigation_start);
++
+   // Set only while AlloyNavigateHistory() runs.
+   base::RepeatingCallback<void(NavigationHandle&)> alloy_on_request_created_;
+ 
+--- a/content/browser/renderer_host/navigation_request.h
++++ b/content/browser/renderer_host/navigation_request.h
+@@ -666,6 +666,12 @@ class CONTENT_EXPORT NavigationRequest
+ 
+   bool from_begin_navigation() const { return from_begin_navigation_; }
+ 
++  // The app of a guest has asked for this navigation. Each command of an app
++  // counts: it is never taken for an accidental repetition, and the page that it
++  // is about to leave does not replace it.
++  void set_is_alloy_app_command() { is_alloy_app_command_ = true; }
++  bool is_alloy_app_command() const { return is_alloy_app_command_; }
++
+   AssociatedRenderFrameHostType GetAssociatedRFHType() const;
+ 
+   void SetAssociatedRFHType(AssociatedRenderFrameHostType type);
+@@ -3935,6 +3941,7 @@ class CONTENT_EXPORT NavigationRequest
+   // cross-document navigations.
+   scoped_refptr<AlloyNetworkGeneration> alloy_network_generation_;
+   bool alloy_network_generation_owned_ = false;
++  bool is_alloy_app_command_ = false;
+   base::UnguessableToken network_restrictions_id_ =
+       network::GetNoOpNetworkRestrictionsId();
+ 
+--- a/content/browser/renderer_host/navigator.cc
++++ b/content/browser/renderer_host/navigator.cc
+@@ -303,6 +303,19 @@ bool HasEmbeddingControl(NavigationRequest* navigation_request) {
+   return false;
+ }
+ 
++// Whether the frame is on its way to where a command of a guest's app leads. A
++// request that is about to commit no longer belongs to the node, but to the
++// frame host that it will appear in.
++bool HasAlloyAppCommand(FrameTreeNode& node) {
++  if (node.navigation_request() &&
++      node.navigation_request()->is_alloy_app_command()) {
++    return true;
++  }
++  const auto* next = node.render_manager()->speculative_frame_host();
++  return (next && next->HasPendingCommitOfAlloyAppCommand()) ||
++         node.current_frame_host()->HasPendingCommitOfAlloyAppCommand();
++}
++
+ }  // namespace
+ 
+ struct Navigator::NavigationMetricsData {
+@@ -450,10 +463,18 @@ bool Navigator::CheckWebUIRendererDoesNotDisplayNormalURL(
+ // Renderer-initiated history traversals cause navigations to be ignored for
+ // compatibility reasons - this behavior is asserted by several web platform
+ // tests.
++// A command of a guest's app has precedence over every request of the page that
++// it leaves, until it has committed or ended. A person cannot be behind one of
++// those: a guest passes no input on to a page that is being left.
+ // static
+ bool Navigator::ShouldIgnoreIncomingRendererRequest(
+-    const NavigationRequest* ongoing_navigation_request,
++    FrameTreeNode* frame_tree_node,
+     bool has_user_gesture) {
++  if (HasAlloyAppCommand(*frame_tree_node)) {
++    return true;
++  }
++  const NavigationRequest* ongoing_navigation_request =
++      frame_tree_node->navigation_request();
+   return ongoing_navigation_request &&
+          (ongoing_navigation_request->browser_initiated() ||
+           NavigationTypeUtils::IsHistory(
+@@ -985,7 +1006,7 @@ std::optional<NavigationNotStartedReason> Navigator::Navigate(
+         }
+       }
+     }
+-    if (start_diff_under_threshold &&
++    if (start_diff_under_threshold && !request->is_alloy_app_command() &&
+         GetContentClient()->ShouldIgnoreDuplicateNavs(
+             request->GetURL(), request->IsRendererInitiated())) {
+       request->set_navigation_discard_reason(
+@@ -1237,8 +1258,7 @@ void Navigator::NavigateFromFrameProxy(
+ 
+   if (is_renderer_initiated &&
+       ShouldIgnoreIncomingRendererRequest(
+-          render_frame_host->frame_tree_node()->navigation_request(),
+-          has_user_gesture)) {
++          render_frame_host->frame_tree_node(), has_user_gesture)) {
+     return;
+   }
+ 
+@@ -1375,7 +1395,7 @@ void Navigator::OnBeginNavigation(
+ 
+   // Verify this navigation has precedence.
+   if (ShouldIgnoreIncomingRendererRequest(
+-          ongoing_navigation_request,
++          frame_tree_node,
+           common_params->has_possibly_filtered_user_gesture)) {
+     return;
+   }
+--- a/content/browser/renderer_host/navigator.h
++++ b/content/browser/renderer_host/navigator.h
+@@ -77,7 +77,7 @@ class CONTENT_EXPORT Navigator {
+       bool is_renderer_initiated_check);
+ 
+   static bool ShouldIgnoreIncomingRendererRequest(
+-      const NavigationRequest* ongoing_navigation_request,
++      FrameTreeNode* frame_tree_node,
+       bool has_user_gesture);
+ 
+   // Returns the delegate of this Navigator.
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -7032,6 +7032,12 @@ bool RenderFrameHostImpl::HasPendingCommitForCrossDocumentNavigation() const {
+   return !navigation_requests_.empty();
+ }
+ 
++bool RenderFrameHostImpl::HasPendingCommitOfAlloyAppCommand() const {
++  return std::ranges::any_of(navigation_requests_, [](const auto& request) {
++    return request.first->is_alloy_app_command();
++  });
++}
++
+ void RenderFrameHostImpl::RecordMetricsForBlockedGetFrameHostAttempt(
+     bool commit_attempt) {
+   CHECK_EQ(lifecycle_state_, LifecycleStateImpl::kPendingCommit);
+@@ -9369,7 +9375,7 @@ void RenderFrameHostImpl::GoToEntryAtOffset(
+   // the frame(s) affected by the session history navigation, rather than just
+   // the main frame.
+   if (Navigator::ShouldIgnoreIncomingRendererRequest(
+-          frame_tree_->root()->navigation_request(), has_user_gesture)) {
++          frame_tree_->root(), has_user_gesture)) {
+     return;
+   }
+ 
+@@ -9404,7 +9410,7 @@ void RenderFrameHostImpl::NavigateToNavigationApiKey(
+   // the frame(s) affected by the session history navigation, rather than just
+   // the main frame.
+   if (Navigator::ShouldIgnoreIncomingRendererRequest(
+-          frame_tree_->root()->navigation_request(), has_user_gesture)) {
++          frame_tree_->root(), has_user_gesture)) {
+     return;
+   }
+ 
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -1170,6 +1170,9 @@ class CONTENT_EXPORT RenderFrameHostImpl
+   // all the RenderFrameHosts for that FrameTreeNode.
+   bool HasPendingCommitForCrossDocumentNavigation() const;
+ 
++  // Whether one of these is a command of a guest's app.
++  bool HasPendingCommitOfAlloyAppCommand() const;
++
+   // Helper for recording metrics when another NavigationRequest is blocked by
+   // navigation queueing, i.e. because this NavigationRequest is in the process
+   // of committing a navigation in a kPendingCommit RenderFrameHost.
+@@ -1255,6 +1258,9 @@ class CONTENT_EXPORT RenderFrameHostImpl
+     return is_waiting_for_beforeunload_completion_;
+   }
+ 
++  // Ends that wait because the page is left now.
++  void StopWaitingForBeforeUnload() { ResetWaitingState(); }
++
+   // True if more than |beforeunload_timeout_delay_| has elapsed since starting
+   // beforeunload. This may be true before |beforeunload_timeout_| actually
+   // fires, as the task can be delayed by task scheduling. See crbug.com/1056257
+--- a/content/browser/renderer_host/render_frame_host_manager.cc
++++ b/content/browser/renderer_host/render_frame_host_manager.cc
+@@ -1024,6 +1024,20 @@ void RenderFrameHostManager::DidNavigateFrame(
+   }
+ }
+ 
++namespace {
++
++// Starts a command that waited for a page that is gone.
++void BeginAlloyAppCommand(base::WeakPtr<NavigationRequest> request) {
++  if (request &&
++      request->state() == NavigationRequest::WAITING_FOR_RENDERER_RESPONSE) {
++    request->frame_tree_node()->navigator().BeforeUnloadCompleted(
++        request->frame_tree_node(), /*proceed=*/true, base::TimeTicks::Now(),
++        /*for_legacy=*/false, /*showed_dialog=*/false);
++  }
++}
++
++}  // namespace
++
+ void RenderFrameHostManager::CommitPendingIfNecessary(
+     RenderFrameHostImpl* render_frame_host,
+     bool was_caused_by_user_gesture,
+@@ -1039,6 +1053,17 @@ void RenderFrameHostManager::CommitPendingIfNecessary(
+   }
+ 
+   if (render_frame_host == speculative_render_frame_host_.get()) {
++    // A command of a guest's app can still wait for the present page to say
++    // whether it can be left. That page goes now, and with it can go its answer.
++    NavigationRequest* waiting = frame_tree_node_->navigation_request();
++    if (waiting && waiting->is_alloy_app_command() &&
++        waiting->state() == NavigationRequest::WAITING_FOR_RENDERER_RESPONSE) {
++      render_frame_host_->StopWaitingForBeforeUnload();
++      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&BeginAlloyAppCommand,
++                                    waiting->GetWeakPtr()));
++    }
++
+     // A cross-RenderFrameHost navigation completed, so show the new renderer.
+     CommitPending(std::move(speculative_render_frame_host_),
+                   std::move(stored_page_to_restore_), clear_proxies_on_commit,

@@ -215,7 +215,7 @@ def made_up_sound(parts):
 class ToneStartTest(unittest.TestCase):
     MS = verify_overlay.RATE // 1000
     # Starts at every millisecond of a 10 ms block, and between them.
-    PLACES = [20 * MS + place for place in range(0, 10 * MS, MS - 5)]
+    PLACES = range(20 * MS, 30 * MS, MS - 5)
 
     def assert_start(self, before, stage, at):
         starts = verify_overlay.tone_starts(made_up_sound([(before, at), (stage, 15 * self.MS)]))

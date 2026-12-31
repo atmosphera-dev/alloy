@@ -233,6 +233,33 @@ TEST_F(GuestAccessibilityClientBase, AnUnreadableSnapshotDoesNotLeaveTheGuestWai
   EXPECT_TRUE(WaitRequests(2));
 }
 
+// A guest that sends broken partial trees, again and again.
+TEST_F(GuestAccessibilityClientBase, ABrokenPartialTreeAsksForOneSnapshot) {
+  const auto partial = [this](int sequence, const std::string& removed) {
+    auto json = Json(sequence, false);
+    const std::string whole = R"("nodes":[{)";
+    json.insert(json.find(whole), R"("partial":true,"moved":[],"removed_nodes":[)" + removed + "],");
+    Part(std::to_string(sequence), std::to_string(json.size()), "0", json);
+  };
+  Update(1, true);
+  ASSERT_TRUE(handler_->WaitUpdates(1));
+  int sequence = 1;
+  for (int round = 1; round <= 5; ++round) {
+    SCOPED_TRACE(round);
+    partial(++sequence, "");  // A good one.
+    ASSERT_TRUE(handler_->WaitUpdates(2 * round));
+    partial(++sequence, "99");
+    ASSERT_TRUE(WaitRequests(round));
+    partial(++sequence, "99"); partial(++sequence, "");  // They were on their way.
+    Update(++sequence, true);
+    Complete(ProviderResult::kOk);
+    auto healed = handler_->WaitUpdates(2 * round + 1); ASSERT_TRUE(healed);
+    EXPECT_TRUE(healed->GetBool("snapshot"));
+    EXPECT_EQ(requests(), round);
+  }
+  EXPECT_EQ(handler_->updates(), 11); EXPECT_EQ(handler_->unavailable(), 0);
+}
+
 TEST_F(GuestAccessibilityClientBase, APauseIsNoFailureOfTheRecovery) {
   EXPECT_FALSE(MakeClient({})->Pause());  // Not started.
   Update(1, true);

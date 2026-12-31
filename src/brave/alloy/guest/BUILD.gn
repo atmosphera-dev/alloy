@@ -407,6 +407,7 @@ test("alloy_guest_stream_unittests") {
 
 test("alloy_guest_accessibility_unittests") {
   sources = [ "accessibility/accessibility_unittest.cc",
+              "accessibility/partial_tree_unittest.cc",
               "accessibility/projection_unittest.cc",
               "accessibility/update_unittest.cc" ]
   deps = [ "accessibility", ":provider_api", "//base/test:run_all_unittests",

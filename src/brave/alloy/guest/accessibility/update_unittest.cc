@@ -274,7 +274,7 @@ class RandomPage {
   double scale() const { return scale_; }
   size_t size() const { return described_.size(); }
   void Step() {
-    switch (Up(12)) {
+    switch (Up(16)) {
       case 0: Text(); break;
       case 1: case 2: Move(); break;
       case 3: ScrollArea(); break;
@@ -285,6 +285,10 @@ class RandomPage {
       case 9: if (Up(4) == 0) ready_ = !ready_; else if (Up(8) == 0) scale_ = 1 + Up(2); break;
       case 10: DescribeAgain(); break;
       case 11: MoveWithinTree(); break;
+      case 12: AddElements(); break;
+      case 13: DropElement(false); break;
+      case 14: DropElement(true); break;
+      case 15: Reorder(); break;
     }
   }
 
@@ -323,8 +327,7 @@ class RandomPage {
   void Text() {
     auto& frame = AnyFrame(); auto& [node, data] = Any(frame.nodes);
     data.AddStringAttribute(ax::mojom::StringAttribute::kName, base::NumberToString(Up(1000)));
-    auto update = frame.Data(); update.nodes.push_back(data);
-    Send(frame, std::move(update));
+    SendOne(frame, node);
   }
   void Move() {
     auto& frame = AnyFrame(); auto& [node, data] = Any(frame.nodes);
@@ -333,16 +336,53 @@ class RandomPage {
     if (node != kRoot && Up(3) == 0) place.offset_container_id = Up(2) ? frame.ParentOf(node) : 0;
     if (Up(4) == 0) place.transform = std::make_unique<gfx::Transform>(gfx::Transform::MakeScale(1 + Up(3)));
     else if (Up(3) == 0) place.transform.reset();
-    if (Up(2)) {
-      auto update = frame.Data(); update.nodes.push_back(data);
-      Send(frame, std::move(update));
-      return;
-    }
+    if (Up(2)) { SendOne(frame, node); return; }
     for (auto* trees : {&sender_, &reference_}) {
       ui::AXLocationAndScrollUpdates changes;
       changes.location_changes.emplace_back(node, place);
       EXPECT_TRUE(trees->Location(frame.id, changes));
     }
+  }
+  void SendOne(const Frame& frame, int node) {
+    auto update = frame.Data(); update.nodes.push_back(frame.nodes.at(node));
+    Send(frame, std::move(update));
+  }
+  void AddElements() {
+    auto& frame = AnyFrame();
+    if (frame.nodes.size() > 40) return;
+    const int under = Any(frame.nodes).first;
+    int above = under;
+    for (int left = 1 + Up(3); left; --left) {
+      const int node = frame.next++;
+      frame.Add(above, node, Rectangle(), Up(2) ? above : 0);
+      if (Up(2)) above = node;
+    }
+    Send(frame, frame.Part(under));
+  }
+  // An element with all that is in it. |again|: others get the same numbers at once.
+  void DropElement(bool again) {
+    auto& frame = AnyFrame();
+    std::vector<int> able;
+    for (const auto& [node, data] : frame.nodes)
+      if (node > kText && std::ranges::none_of(frame.Part(node).nodes, [](const auto& data) { return data.GetChildTreeID().has_value(); }))
+        able.push_back(node);
+    if (able.empty()) return;
+    const int node = able[Up(static_cast<int>(able.size()))], under = frame.ParentOf(node);
+    auto dropped = frame.Part(node).nodes;
+    frame.Drop(node);
+    SendOne(frame, under);
+    if (!again) return;
+    for (auto& data : dropped) {
+      if (Up(2)) data.AddStringAttribute(ax::mojom::StringAttribute::kName, "again");
+      frame.nodes[data.id] = data;
+    }
+    frame.nodes.at(kArea).child_ids.push_back(node);
+    Send(frame, frame.Part(kArea));
+  }
+  void Reorder() {
+    auto& frame = AnyFrame(); auto& [node, data] = Any(frame.nodes);
+    std::ranges::shuffle(data.child_ids, random_);
+    SendOne(frame, node);
   }
   void ScrollArea() {
     auto& frame = AnyFrame();
@@ -505,16 +545,16 @@ void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
     ASSERT_EQ(trees, numbers.AsIn(trees, slow.Trees()));
   }
 }
-TEST_F(GuestAccessibilityUpdate, TheAppsModelSharesWhatADeltaDoesNotName) {
+TEST_F(GuestAccessibilityUpdate, TheAppsModelKeepsWhatADeltaDoesNotName) {
   Model app;
-  ASSERT_EQ(Model::Result::kApplied, app.Apply(Framed(trees_.Snapshot(), 1, true)));
-  const auto main = app.Find(Id(1).ToString()), last = app.Find(Id(3).ToString());
-  ASSERT_TRUE(main && last);
+  const auto first = Framed(trees_.Snapshot(), 1, true);
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(first));
+  const auto tree = [&](uint64_t number) { return app.Delta(first, {Id(number).ToString()}); };
+  const auto main = tree(1), last = tree(3);
   Rename(trees_, last_, kText, "last");
   ASSERT_EQ(Model::Result::kApplied, app.Apply(Framed(trees_.Delta(), 2, false)));
-  EXPECT_EQ(main, app.Find(Id(1).ToString()));
-  EXPECT_NE(last, app.Find(Id(3).ToString()));
-  EXPECT_FALSE(app.Find(Id(99).ToString()));
+  EXPECT_EQ(main, tree(1));
+  EXPECT_NE(last, tree(3));
 }
 TEST_F(GuestAccessibilityUpdate, AChangedTreeCannotContradictOneThatStays) {
   Model app;

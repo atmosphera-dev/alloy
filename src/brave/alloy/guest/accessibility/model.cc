@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/accessibility/model.h"
 #include <cmath>
+#include <optional>
 #include <set>
+#include <utility>
 #include <vector>
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
@@ -38,50 +40,108 @@ bool Attributes(const base::DictValue& data) {
   }
   return true;
 }
+// The four numbers of a rectangle from |first| on.
+bool Bounds(const base::ListValue& values, size_t first) {
+  if (first + 4 > values.size()) return false;
+  for (size_t i = 0; i < 4; ++i) {
+    const auto& value = values[first + i];
+    if (!value.is_double() && !value.is_int()) return false;
+    if (!std::isfinite(value.GetDouble()) || (i >= 2 && value.GetDouble() < 0)) return false;
+  }
+  return true;
 }
-bool ValidateTree(const base::DictValue& tree) {
+bool Numbers(const base::ListValue& ids) {
+  for (const auto& id : ids) if (!id.is_int() || id.GetInt() == 0) return false;
+  return true;
+}
+bool ValidTreeData(const base::DictValue& tree) {
   uint64_t generation = 0;
   const auto* id = tree.FindString("id");
-  const auto* nodes = tree.FindList("nodes");
-  auto root = tree.FindInt("root");
-  auto focus = tree.FindInt("focus");
-  if (!id || id->empty() || !base::IsStringUTF8(*id) || !nodes || !root || *root == 0 || !focus ||
-      !Counter(tree, "generation", &generation) || !generation ||
-      !Text(tree, "parent") || !Text(tree, "focused_tree") || !tree.FindBool("loaded")) return false;
-  std::map<int, const base::ListValue*> children;
-  for (const auto& item : *nodes) {
-    if (!item.is_dict()) return false;
-    const auto& node = item.GetDict();
-    auto number = node.FindInt("id");
-    const auto* ids = node.FindList("children");
-    const auto* bounds = node.FindList("bounds");
-    if (!number || *number == 0 || !ids || !children.emplace(*number, ids).second ||
-        !Counter(node, "generation", &generation) || !generation ||
-        !Text(node, "role") || !Text(node, "name") || !Text(node, "value") ||
-        !Text(node, "description") || !Text(node, "child_tree") ||
-        !TextList(node, "states") || !TextList(node, "actions") ||
-        !node.FindBool("ignored") || !node.FindBool("bounds_available") ||
-        !bounds || bounds->size() != 4 || !node.FindDict("attributes") ||
-        !Attributes(*node.FindDict("attributes"))) return false;
-    for (size_t i = 0; i < bounds->size(); ++i) {
-      if (!(*bounds)[i].is_double() && !(*bounds)[i].is_int()) return false;
-      double value = (*bounds)[i].GetDouble();
-      if (!std::isfinite(value) || (i >= 2 && value < 0)) return false;
-    }
-  }
-  if (!children.contains(*root) || (*focus != 0 && !children.contains(*focus))) return false;
-  std::set<int> visited;
-  std::vector<int> work{*root};
+  const auto root = tree.FindInt("root");
+  return id && !id->empty() && base::IsStringUTF8(*id) && tree.FindList("nodes") &&
+      root && *root != 0 && tree.FindInt("focus") &&
+      Counter(tree, "generation", &generation) && generation &&
+      Text(tree, "parent") && Text(tree, "focused_tree") && tree.FindBool("loaded");
+}
+bool ValidElement(const base::DictValue& node) {
+  uint64_t generation = 0;
+  const auto id = node.FindInt("id");
+  const auto* children = node.FindList("children");
+  const auto* bounds = node.FindList("bounds");
+  return id && *id != 0 && children && Numbers(*children) &&
+      Counter(node, "generation", &generation) && generation &&
+      Text(node, "role") && Text(node, "name") && Text(node, "value") &&
+      Text(node, "description") && Text(node, "child_tree") &&
+      TextList(node, "states") && TextList(node, "actions") &&
+      node.FindBool("ignored") && node.FindBool("bounds_available") &&
+      bounds && bounds->size() == 4 && Bounds(*bounds, 0) && node.FindDict("attributes") &&
+      Attributes(*node.FindDict("attributes"));
+}
+}
+std::optional<Model::Placed> Model::Put(base::Value element, Tree* into) {
+  if (!element.is_dict() || !ValidElement(element.GetDict())) return std::nullopt;
+  auto value = std::move(element).TakeDict();
+  const int id = *value.FindInt("id");
+  if (const auto& child = *value.FindString("child_tree"); child.empty()) into->hosted.erase(id);
+  else into->hosted.insert_or_assign(id, child);
+  std::vector<int> children;
+  for (const auto& child : *value.FindList("children")) children.push_back(child.GetInt());
+  const auto [place, added] = into->elements.try_emplace(id);
+  const bool same_children = !added && place->second.children == children;
+  place->second.value = std::move(value); place->second.children = std::move(children);
+  return Placed{id, !added, same_children};
+}
+// Each element hangs in the tree, in one place, and none is missing.
+bool Model::IsComplete(Tree* tree) {
+  const uint64_t walk = ++tree->walks;
+  size_t visited = 0;
+  std::vector<int> work{*tree->data.FindInt("root")};
   while (!work.empty()) {
-    int node = work.back(); work.pop_back();
-    auto found = children.find(node);
-    if (found == children.end() || !visited.insert(node).second) return false;
-    for (const auto& child : *found->second) {
-      if (!child.is_int() || child.GetInt() == 0) return false;
-      work.push_back(child.GetInt());
-    }
+    const auto found = tree->elements.find(work.back()); work.pop_back();
+    if (found == tree->elements.end() || found->second.walk == walk) return false;
+    found->second.walk = walk; ++visited;
+    work.insert(work.end(), found->second.children.begin(), found->second.children.end());
   }
-  return visited.size() == children.size();
+  return visited == tree->elements.size();
+}
+bool Model::Replace(base::DictValue tree, Tree* into) {
+  auto nodes = std::move(*tree.FindList("nodes"));
+  tree.Remove("nodes");
+  *into = {}; into->data = std::move(tree);
+  into->elements.reserve(nodes.size());
+  for (auto& node : nodes)
+    if (const auto placed = Put(std::move(node), into); !placed || placed->had) return false;
+  return IsComplete(into);
+}
+// In the order in which the documentation tells an app to do it.
+bool Model::Change(base::DictValue tree, Tree* into) {
+  const auto* removed = tree.FindList("removed_nodes");
+  const auto* moved = tree.FindList("moved");
+  if (!removed || !Numbers(*removed) || !moved || moved->size() % 5 ||
+      *tree.FindString("generation") != *into->data.FindString("generation")) return false;
+  // Only another structure can make a complete tree incomplete.
+  bool restructured = !removed->empty() || tree.FindInt("root") != into->data.FindInt("root");
+  for (const auto& id : *removed) {
+    if (!into->elements.erase(id.GetInt())) return false;
+    into->hosted.erase(id.GetInt());
+  }
+  std::set<int> changed;
+  for (auto& node : *tree.FindList("nodes")) {
+    const auto placed = Put(std::move(node), into);
+    if (!placed || !changed.insert(placed->id).second) return false;
+    restructured |= !placed->same_children;
+  }
+  for (size_t i = 0; i < moved->size(); i += 5) {
+    const auto& id = (*moved)[i];
+    const auto found = id.is_int() ? into->elements.find(id.GetInt()) : into->elements.end();
+    if (found == into->elements.end() || !Bounds(*moved, i + 1)) return false;
+    base::ListValue bounds;
+    for (size_t j = 1; j <= 4; ++j) bounds.Append((*moved)[i + j].Clone());
+    found->second.value.Set("bounds", std::move(bounds));
+  }
+  for (const char* field : {"partial", "removed_nodes", "moved", "nodes"}) tree.Remove(field);
+  into->data = std::move(tree);
+  return !restructured || IsComplete(into);
 }
 bool AllParentsEnd(const std::vector<std::string>& ids,
                    base::FunctionRef<const std::string*(const std::string&)> parent) {
@@ -109,48 +169,48 @@ Model::Result Model::Adopt(base::DictValue& update) {
       !Text(update, "root_tree") ||
       !update.FindBool("view_focused") ||
       !snapshot || !changed || !scale || !std::isfinite(*scale) || *scale <= 0 ||
-      !update.FindList("events")) { Clear(); return Result::kResync; }
+      !update.FindList("events")) return Refuse();
   if (sequence <= sequence_) return Result::kOld;
-  if (!*snapshot && (!ready_ || sequence != sequence_ + 1)) {
-    Clear(); return Result::kResync;
-  }
-  std::map<std::string, Tree> candidate;
-  if (!*snapshot) candidate = trees_;
+  if (!*snapshot && (!ready_ || sequence != sequence_ + 1)) return Refuse();
+  // From here on the trees change in place. Nobody sees them before all is done, and
+  // Refuse() leaves none of them.
+  if (*snapshot) trees_.clear();
   if (const auto* removed = update.FindList("removed")) for (const auto& id : *removed) {
-    if (!id.is_string()) { Clear(); return Result::kResync; }
-    candidate.erase(id.GetString());
+    if (!id.is_string()) return Refuse();
+    trees_.erase(id.GetString());
   }
   std::set<std::string> ids;
-  for (const auto& item : *changed)
-    if (!item.is_dict() || !ValidateTree(item.GetDict()) ||
-        !ids.insert(*item.GetDict().FindString("id")).second) { Clear(); return Result::kResync; }
   for (auto& item : *changed) {
-    const auto id = *item.GetDict().FindString("id");
-    Tree tree{std::make_shared<const base::DictValue>(std::move(item).TakeDict()), {}};
-    for (const auto& node : *tree.value->FindList("nodes"))
-      if (const auto& child = *node.GetDict().FindString("child_tree"); !child.empty()) tree.hosted.push_back(child);
-    candidate.insert_or_assign(id, std::move(tree));
+    if (!item.is_dict() || !ValidTreeData(item.GetDict())) return Refuse();
+    auto tree = std::move(item).TakeDict();
+    const auto id = *tree.FindString("id");
+    if (!ids.insert(id).second) return Refuse();
+    const auto* partial = tree.Find("partial");
+    const auto held = trees_.find(id);
+    if (partial && (!partial->is_bool() || !partial->GetBool() || *snapshot || held == trees_.end())) return Refuse();
+    auto& into = partial ? held->second : trees_[id];
+    if (!(partial ? Change(std::move(tree), &into) : Replace(std::move(tree), &into))) return Refuse();
+    if (const int focus = *into.data.FindInt("focus"); focus && !into.elements.contains(focus)) return Refuse();
   }
   // An unchanged tree can contradict a changed one, so all relations count.
   std::map<std::string, size_t> hosts;
   std::vector<std::string> all;
-  for (const auto& [id, tree] : candidate) {
+  for (const auto& [id, tree] : trees_) {
     all.push_back(id);
-    for (const auto& child : tree.hosted) {
-      const auto found = candidate.find(child);
-      if (found != candidate.end() &&
-          (*found->second.value->FindString("parent") != id || ++hosts[child] != 1)) {
-        Clear(); return Result::kResync;
-      }
+    for (const auto& [element, child] : tree.hosted) {
+      const auto found = trees_.find(child);
+      if (found != trees_.end() &&
+          (*found->second.data.FindString("parent") != id || ++hosts[child] != 1)) return Refuse();
     }
   }
   if (!AllParentsEnd(all, [&](const std::string& id) {
-        const auto* parent = candidate.at(id).value->FindString("parent");
-        return candidate.contains(*parent) ? parent : nullptr;
-      })) { Clear(); return Result::kResync; }
-  trees_ = std::move(candidate); sequence_ = sequence; ready_ = true;
+        const auto* parent = trees_.at(id).data.FindString("parent");
+        return trees_.contains(*parent) ? parent : nullptr;
+      })) return Refuse();
+  sequence_ = sequence; ready_ = true;
   return Result::kApplied;
 }
+Model::Result Model::Refuse() { Clear(); return Result::kResync; }
 void Model::Clear() { ready_ = false; trees_.clear(); }
 base::DictValue Model::Snapshot(const base::DictValue& context) const {
   std::vector<std::string> ids;
@@ -164,13 +224,22 @@ base::DictValue Model::Delta(const base::DictValue& context, const std::vector<s
   base::DictValue result;
   for (const auto [key, value] : context) if (key != "trees") result.Set(key, value.Clone());
   base::ListValue trees;
-  for (const auto& id : ids) trees.Append(trees_.at(id).value->Clone());
+  for (const auto& id : ids) trees.Append(Whole(trees_.at(id)));
   result.Set("trees", std::move(trees));
   return result;
 }
-std::shared_ptr<const base::DictValue> Model::Find(const std::string& id) const {
-  const auto found = trees_.find(id);
-  return found == trees_.end() ? nullptr : found->second.value;
+// In the order in which the guest writes a whole tree.
+base::DictValue Model::Whole(const Tree& tree) {
+  auto result = tree.data.Clone();
+  base::ListValue nodes;
+  std::vector<int> work{*tree.data.FindInt("root")};
+  while (!work.empty()) {
+    const auto& node = tree.elements.at(work.back()); work.pop_back();
+    work.insert(work.end(), node.children.begin(), node.children.end());
+    nodes.Append(node.value.Clone());
+  }
+  result.Set("nodes", std::move(nodes));
+  return result;
 }
 UpdateParts::Result UpdateParts::Add(uint64_t sequence, uint64_t total,
     uint64_t offset, const std::string& part, std::string* complete) {

@@ -273,6 +273,7 @@ def sound(app, base, seconds, rounds):
             counts.append(held())
     result['handles and threads'] = counts
     # The page plays in every other sample, with a few threads and handles of its own.
+    assert len(counts) > 5, 'too few starts and stops to compare the first with the last'
     for kind in zip(*counts):
         assert max(kind[-2:]) <= max(kind[:4]), f'starts and stops leave something behind: {counts}'
     last = packets()

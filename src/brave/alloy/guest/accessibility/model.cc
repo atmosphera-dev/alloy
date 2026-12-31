@@ -95,9 +95,13 @@ bool AllParentsEnd(const std::vector<std::string>& ids,
   return true;
 }
 Model::Result Model::Apply(const base::DictValue& update) {
+  auto copy = update.Clone();
+  return Adopt(copy);
+}
+Model::Result Model::Adopt(base::DictValue& update) {
   uint64_t sequence = 0, geometry = 0, document = 0, time = 0;
   auto snapshot = update.FindBool("snapshot");
-  const auto* changed = update.FindList("trees");
+  auto* changed = update.FindList("trees");
   auto scale = update.FindDouble("scale");
   if (!Counter(update, "sequence", &sequence) || !sequence ||
       !Counter(update, "geometry", &geometry) || !geometry ||
@@ -117,11 +121,12 @@ Model::Result Model::Apply(const base::DictValue& update) {
     candidate.erase(id.GetString());
   }
   std::set<std::string> ids;
-  for (const auto& item : *changed) {
-    if (!item.is_dict() || !ValidateTree(item.GetDict())) { Clear(); return Result::kResync; }
-    const auto& id = *item.GetDict().FindString("id");
-    if (!ids.insert(id).second) { Clear(); return Result::kResync; }
-    Tree tree{std::make_shared<const base::DictValue>(item.GetDict().Clone()), {}};
+  for (const auto& item : *changed)
+    if (!item.is_dict() || !ValidateTree(item.GetDict()) ||
+        !ids.insert(*item.GetDict().FindString("id")).second) { Clear(); return Result::kResync; }
+  for (auto& item : *changed) {
+    const auto id = *item.GetDict().FindString("id");
+    Tree tree{std::make_shared<const base::DictValue>(std::move(item).TakeDict()), {}};
     for (const auto& node : *tree.value->FindList("nodes"))
       if (const auto& child = *node.GetDict().FindString("child_tree"); !child.empty()) tree.hosted.push_back(child);
     candidate.insert_or_assign(id, std::move(tree));

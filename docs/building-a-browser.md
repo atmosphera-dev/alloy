@@ -184,7 +184,8 @@ entry points as removed.
 - **Guest native services:** Start `AlloyGuestIntegration` for menus,
   clipboard, drag, fullscreen, file pickers and download sinks. Start
   `AlloyGuestAccessibility` for semantic updates; map bounds to the app UI,
-  use `Resync()` on bridge reset, and send actions against the original
+  use `Resync()` on bridge reset, `Pause()` and `Resume()` around times in which
+  nobody reads the tree, and send actions against the original
   document, geometry, tree and node. The app creates native accessible
   objects. Session and view lifecycle callbacks share a sequence; stream,
   media, integration, accessibility and DevTools each have their own. Marshal work to

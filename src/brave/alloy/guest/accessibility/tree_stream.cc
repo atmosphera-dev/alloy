@@ -127,6 +127,13 @@ const ui::AXNode* TreeStream::Resolve(const std::string& id, uint64_t generation
   return current != found->second->nodes.end() && current->second == incarnation
       ? found->second->value.GetFromId(node) : nullptr;
 }
+std::optional<std::pair<uint64_t, uint64_t>> TreeStream::Incarnation(const ui::AXTreeID& id, int node) const {
+  const auto found = trees_.find(id);
+  if (found == trees_.end()) return std::nullopt;
+  const auto current = found->second->nodes.find(node);
+  if (current == found->second->nodes.end()) return std::nullopt;
+  return std::pair(found->second->generation, current->second);
+}
 std::optional<std::vector<TreeStream::Host>> TreeStream::HostsOf(const ui::AXTreeID& id) const {
   const auto* tree = Find(id);
   if (!tree) return std::nullopt;

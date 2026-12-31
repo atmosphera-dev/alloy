@@ -912,6 +912,8 @@ TEST(GuestProviders, EndpointSetupRunsForTheDocumentOfNow) {
   const std::pair<Feature, const char*> setup[] = {
       {Feature::kStream, "start"}, {Feature::kStream, "configure"},
       {Feature::kAccessibility, "start"}, {Feature::kAccessibility, "resync"},
+      {Feature::kAccessibility, "taken"}, {Feature::kAccessibility, "pause"},
+      {Feature::kAccessibility, "resume"},
       {Feature::kIntegration, "start"}, {Feature::kIntegration, "stop"},
       {Feature::kIntegration, "clipboard-changed"},
       {Feature::kMedia, "start"}, {Feature::kMedia, "clock"}};

@@ -4,7 +4,7 @@
 <style>body { margin: 0; } #area { position: absolute; left: 0; top: 200px; width: 100px; height: 40px; }</style>
 <!-- A page that changes in the way that ?do= names, at times that it chooses itself. The server puts one request
      that it never answers at the end, see ?hang= in guest_accessibility_probe.py. -->
-<button>Late button</button>
+<button onclick="tell('pressed')">Late button</button>
 <input aria-label="Late field">
 <select aria-label="Late list"><option>First option</option><option>Second option</option></select>
 <p id="mirror">Mirror</p>
@@ -34,6 +34,19 @@ const ways = {
   // The page ends its own load.
   stop() { setTimeout(() => { window.stop(); tell('stopped'); }, 1500); },
   still() {},
+  // Twenty changes, when the server says so.
+  twenty() {
+    const text = say('Change 0');
+    fetch('/when-to-hold').then(() => {
+      let count = 0;
+      const timer = setInterval(() => {
+        text.textContent = 'Change ' + ++count;
+        if (count === 20) { clearInterval(timer); tell('twenty'); }
+      }, 20);
+    });
+  },
+  // A change every 20 ms, as long as the page is there.
+  always() { const text = say('Always 0'); let count = 0; setInterval(() => text.textContent = 'Always ' + ++count, 20); },
 };
 // A page whose frame is such a page does nothing itself.
 if (!(asked.get('hang') ?? '').startsWith('in-')) ways[asked.get('do')]();

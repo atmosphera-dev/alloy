@@ -4,8 +4,11 @@
 #include <utility>
 #include "base/strings/string_number_conversions.h"
 namespace alloy::guest::accessibility {
-Projection::Result Projection::Receive(const base::DictValue& update) {
-  const auto result = model_.Apply(update);
+Projection::Result Projection::Adopt(base::DictValue update) {
+  std::vector<std::string> trees;
+  if (const auto* list = update.FindList("trees")) for (const auto& tree : *list)
+    if (const auto* id = tree.is_dict() ? tree.GetDict().FindString("id") : nullptr) trees.push_back(*id);
+  const auto result = model_.Adopt(update);
   if (result == Model::Result::kOld) return Result::kIgnored;
   if (result == Model::Result::kResync) {
     pending_.reset(); coalesced_ = 0;
@@ -17,8 +20,8 @@ Projection::Result Projection::Receive(const base::DictValue& update) {
   }
   resync_pending_ = false;
   if (pending_) ++coalesced_; else coalesced_ = 0;
-  pending_.emplace(Pending{model_.Delta(update, {}), {}});
-  for (const auto& tree : *update.FindList("trees")) pending_->trees.push_back(*tree.GetDict().FindString("id"));
+  update.Set("trees", base::ListValue());
+  pending_.emplace(Pending{std::move(update), std::move(trees)});
   return Result::kQueued;
 }
 bool Projection::RequestResync() {
@@ -31,10 +34,12 @@ bool Projection::CompleteResync() {
   if (model_.ready()) return true;
   Fail(); return false;
 }
+bool Projection::Follows(const std::optional<Owner>& now, const Owner& next) {
+  return !now || !(next == *now || next.view != now->view || next.document < now->document ||
+      (next.document == now->document && next.generation < now->generation));
+}
 bool Projection::SetOwner(Owner owner) {
-  if (owner_ && (owner == *owner_ || owner.view != owner_->view ||
-      owner.document < owner_->document ||
-      (owner.document == owner_->document && owner.generation < owner_->generation))) return false;
+  if (!Follows(owner_, owner)) return false;
   owner_ = owner; Clear(); return true;
 }
 void Projection::Fail() { model_.Clear(); pending_.reset(); coalesced_ = 0; resync_pending_ = false; unavailable_ = true; }

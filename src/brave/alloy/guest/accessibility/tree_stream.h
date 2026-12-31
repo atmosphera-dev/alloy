@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include "base/values.h"
 #include "ui/accessibility/ax_tree.h"
@@ -64,6 +65,8 @@ class TreeStream {
   const ui::AXTree* Find(const ui::AXTreeID& id) const;
   const ui::AXNode* Resolve(const std::string& id, uint64_t tree_generation,
                             int node, uint64_t node_generation) const;
+  // The generation of the tree and of the node, if it is there.
+  std::optional<std::pair<uint64_t, uint64_t>> Incarnation(const ui::AXTreeID& id, int node) const;
   // Bounds are root-frame-relative DIP, including scroll and frame transforms.
   std::optional<gfx::RectF> Bounds(const ui::AXTreeID& id, int node) const;
   // Where the tree of a frame lies. Unlike its bounds, this knows nothing of the

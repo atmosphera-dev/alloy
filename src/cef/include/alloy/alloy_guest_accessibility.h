@@ -61,6 +61,24 @@ class AlloyGuestAccessibility : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual bool Resync() = 0;
   ///
+  /// Stop the updates, for example while nobody reads them. The guest writes and
+  /// sends none, and OnUpdate may still come for those on their way. Trees in the
+  /// guest go on following the page, and SendAction works as before. A pause
+  /// belongs to the view and stays over navigations, new geometry and renderer
+  /// crashes. Calls take effect in their order. False means unqueued, for
+  /// example before Start.
+  ///
+  /*--cef()--*/
+  virtual bool Pause() = 0;
+  ///
+  /// Go on with the updates. A complete snapshot always comes first, also if
+  /// nothing has changed or there was no pause. Elements that are still there
+  /// keep their identity. Events of the pause are not repeated. False means
+  /// unqueued.
+  ///
+  /*--cef()--*/
+  virtual bool Resume() = 0;
+  ///
   /// Queue a typed native AX action against the exact original document,
   /// geometry, frame-tree incarnation and node incarnation supplied by OnUpdate.
   /// Action is "default", "focus", "blur", "expand", "collapse", "increment",

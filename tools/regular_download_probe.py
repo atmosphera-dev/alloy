@@ -1570,6 +1570,14 @@ def media_links(case, app):
             app.answers(view)
             outcomes[name] = ([row['status'] for row in app.seen('loaded', view)],
                               [row['error'] for row in app.seen('load-error', view)])
+        # A view that nobody sees may put its player off, but not the end of the load.
+        app.send('view', 'unseen', context='context', url=f'{fixtures.base}/title/BEFORE', folder=str(case.folder))
+        app.wait('loaded', 'unseen')
+        app.ask('hide', 'unseen', 'hidden')
+        after = len(app.events)
+        app.send('script', 'unseen', code="location.href = '/media/film.webm'")
+        row = app.wait('loaded', 'unseen', after=after)
+        outcomes['unseen'] = ([row['status']], [row['error'] for row in app.seen('load-error', 'unseen')])
     app.quit()
     assert outcomes == {name: ([404 if 'status' in name else 200], []) for name in outcomes}, outcomes
     return outcomes

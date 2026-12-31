@@ -415,6 +415,10 @@ def withdrawals(app):
     asked = app.question(after, view=view)
     with Members(app.client.process.pid) as members:
         members.kill('renderer')
+    # All pages end, the one that marks progress too. A load that races with that may
+    # end as a crash.
+    for gone in (view, app.idle):
+        app.client.wait('guest', 'renderer-gone', lambda row, gone=gone: row['view'] == gone, after=after)
     ended(asked['id'], after)
     app.show(view)
     results['renderer gone'] = asked['id']

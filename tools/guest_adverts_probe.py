@@ -347,7 +347,7 @@ def hangs(start, port, _data, _counts):
     guest.send('go', 'loops-after', f'http://{SITE}:{port}/loops-after')
     document = guest.wait('hidden', 'loops-after')['document']
     while len(guest.rows('picture', 'loops-after', document=document)) < 15:
-        guest.wait('picture', 'loops-after', after=len(guest.events))
+        guest.wait('picture', 'loops-after', lambda row: row['document'] == document, len(guest.events))
     assert not guest.rows('picture', 'loops-after', marked=True)
     guest.send('close', 'loops-after')
     for path in ('script', 'defer', 'endless'):
@@ -423,12 +423,14 @@ def killed_frame(start, port, _data, _counts):
             assert guest.process.poll() is None and time.monotonic() < end, 'no renderer for the frame'
             owned, now = renderers()
             new = [fd for pid, fd in now.items() if pid not in before]
+            killed = time.monotonic() * 1000  # The clock of the app's events.
             for fd in new:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
             owned.close()
         guest.wait_any(('hidden', 'gone'), after)
-        ends[next(row['event'] for row in guest.events[after:] if row['event'] in ('hidden', 'gone'))] += 1
-    assert ends['hidden'], ends
+        end = next(row for row in guest.events[after:] if row['event'] in ('hidden', 'gone'))
+        ends[end['event'] if end['ms'] > killed else 'too early to count'] += 1
+    assert ends['hidden'] >= 6, ends
     guest.quit()
     return dict(ends)
 
@@ -455,7 +457,10 @@ def late_lists(start, port, data, _counts):
         guest = start()
         guest.view()
         guest.send('go', 'v', f'http://{SITE}:{port}/small')
-        until(awaited, 'nobody reads the lists')
+        def read():
+            assert guest.process.poll() is None, 'the app ended'
+            return awaited()
+        until(read, 'nobody reads the lists')
         time.sleep(2)  # Time enough for an event that does not wait.
         guest.send('view', 'other', 0, 0)
         guest.wait('ready', 'other')

@@ -70,7 +70,9 @@ inline constexpr char kGetStatusProtection[] = "get-effective-protection";
 inline bool IsEndpointSetup(Feature feature, std::string_view operation) {
   switch (feature) {
     case Feature::kStream: return operation == "start" || operation == "configure";
-    case Feature::kAccessibility: return operation == "start" || operation == "resync";
+    case Feature::kAccessibility:
+      return operation == "start" || operation == "resync" || operation == "taken" ||
+          operation == "pause" || operation == "resume";
     case Feature::kIntegration:
       return operation == "start" || operation == "stop" || operation == "clipboard-changed";
     case Feature::kMedia: return operation == "start" || operation == "clock";

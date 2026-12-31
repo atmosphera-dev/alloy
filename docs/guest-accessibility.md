@@ -64,6 +64,12 @@ are still there keep their identity; only the lines of a text (`inlineTextBox`) 
 Calls do not add up: the page is asked at most once in 350 ms, and a frame that has not
 answered yet only once more, after its answer. The last call always counts.
 
+One update is on its way at a time. The guest sends the next one when Alloy in the app's
+process has the last one, with everything that changed until then: so a large page is not
+written more often than it can be read. Events of the same kind for the same element are
+joined, and those of elements that are gone are left out. A new document, new geometry and
+`Resync()` do not wait. Neither does the guest wait for a slow handler, see below.
+
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
 `coalesced_updates` describing skipped pending updates. Intermediate semantic
@@ -76,6 +82,25 @@ Deleting a node retires its incarnation even if Chromium reuses its numeric
 ID. Navigation, frame retirement, renderer recovery and closure retire the
 original owners before new actions can be admitted. Reentrant handlers may
 close/release endpoints; closing never authorizes a callback to resurrect one.
+
+## While nobody reads
+
+An app that does not need the tree for a while calls `Pause()`, and `Resume()` before it
+reads again. While paused the guest writes and sends no updates, which is what costs most
+in a large page. `OnUpdate` can still come for updates that were on their way.
+
+| # | What | While paused |
+|---|---|---|
+| 1 | `Resume()` | A snapshot always comes first, also if nothing changed or nothing was paused. `capture_us` says when it was made. It shows the page as the guest knows it then. A page tells its changes at most every 150 ms (350 ms while it loads), so one of the last moment follows in the next delta |
+| 2 | Navigation, new geometry, a renderer that crashed | The pause stays. The snapshot after it is that of the new document and geometry |
+| 3 | Trees and elements | The guest goes on following the page, so an element that is still there keeps its `generation` |
+| 4 | `SendAction` | Works, with the same checks |
+| 5 | `Resync()` | Returns true and sends nothing. After `Resume()` every frame is asked, too |
+| 6 | Events | Not kept |
+| 7 | `OnUnavailable`, `OnClosed` | Come as always |
+
+The calls take effect in their order, and the last one counts. `Pause()` before `Start` is
+refused. Accessibility stays on in the page, so a screen reader or an agent can go on at once.
 
 ## Pages that are still loading
 

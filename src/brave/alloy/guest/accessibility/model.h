@@ -16,6 +16,8 @@ class Model {
  public:
   enum class Result { kApplied, kOld, kResync };
   Result Apply(const base::DictValue& update);
+  // The same without a copy: takes the trees out of |update| if it is applied.
+  Result Adopt(base::DictValue& update);
   // |context| with every tree, or with the named ones only.
   base::DictValue Snapshot(const base::DictValue& context) const;
   base::DictValue Delta(const base::DictValue& context, const std::vector<std::string>& ids) const;

@@ -500,13 +500,21 @@ them loads pages, that other lists or rules of the user apply at once, and that 
 compiled lists on the disk are used, and made again when they are damaged. Sites that
 a rule blocks as a whole are checked in every mode and in contexts beside each other,
 also while a context ends (`--rounds` sets how often), and the lists must be opened
-once for each context.
+once for each context. When a page is complete, the advertisements that it was made
+with are hidden, also in a page that is never idle.
 It takes `--out` or `--sdk`, too.
 
 ```sh
 python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
     --evidence evidence/filter-pages
 ```
+
+`guest_adverts_probe.py` has an app of a guest read each page as soon as it hears
+`OnAdvertsHidden`: the page itself, the pictures with `HasAdvertsHidden` and the
+accessibility tree. It checks that the event comes once for every kind of document,
+after the document's address, whatever hangs beside the page, when a frame loops or
+its process ends, after `Stop()`, and as often as pages are opened. It needs `--out`
+and `--evidence`.
 
 `request_loss_probe.py` ends the network process under a request of a regular view:
 before the answer, halfway through it, while the app holds the request, while CEF

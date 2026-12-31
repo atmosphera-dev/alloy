@@ -26,6 +26,9 @@ with a temporary storage of their own. This check, and "don't warn again", use t
 filters of the page's own context only. Up to 0.3.6 whole pages followed the
 filters of the plain profile in every context.
 
+What filters hide is hidden as soon as the document, or a frame in it, is parsed,
+and before its `load` event. What a page adds later is hidden soon after it was added.
+
 Set replaces the complete native custom-filter list; an empty string clears it.
 True acknowledges native
 mutation admission, not completed encrypted I/O or an asynchronous engine rebuild.

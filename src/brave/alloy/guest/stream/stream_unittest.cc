@@ -159,13 +159,22 @@ TEST(GuestFrames, MetadataRoundtripRejectsWrongFormatStrideAndBounds) {
   EXPECT_TRUE(decoded.has_reference);
   EXPECT_EQ(17u, decoded.reference_time_us);
   EXPECT_EQ(1234567, decoded.source_time_us);
+  EXPECT_FALSE(decoded.adverts_hidden);
+  frame->adverts_hidden = true;
+  ASSERT_TRUE(PackFrame(*frame, &payload));
+  ASSERT_TRUE(UnpackFrame(kOwner, payload, &decoded));
+  EXPECT_TRUE(decoded.adverts_hidden);
   std::vector<std::string> fields;
-  ASSERT_TRUE(UnpackFields(payload, 14, &fields));
+  ASSERT_TRUE(UnpackFields(payload, 15, &fields));
+  fields[14] = "2";
+  ASSERT_TRUE(PackFields(fields, &payload));
+  EXPECT_FALSE(UnpackFrame(kOwner, payload, &decoded));
+  fields[14] = "1";
   fields[10] = "wrong-format";
   ASSERT_TRUE(PackFields(fields, &payload));
   EXPECT_FALSE(UnpackFrame(kOwner, payload, &decoded));
   PackFields({"1", "1", "1", "0", "0", "0", "2", "2", "4", "16",
-               "BGRA8-premultiplied-sRGB-full", "0", "0", "0"}, &payload);
+               "BGRA8-premultiplied-sRGB-full", "0", "0", "0", "0"}, &payload);
   EXPECT_FALSE(UnpackFrame(kOwner, payload, &decoded));
 }
 TEST(GuestResources, IdentitySequenceAndTransferredOwnership) {

@@ -54,6 +54,10 @@ pool/send losses on that surface. These counts are not presentation or recorder
 success. After a capacity release, a static page is invalidated if recovery is
 needed. No disk spill, codec or app output handle is involved.
 
+`HasAdvertsHidden()` tells the pictures that were taken after a page had drawn itself
+with its advertisements hidden from those before. See
+[when the advertisements of a page are hidden](guest-sessions.md#when-the-advertisements-of-a-page-are-hidden).
+
 ## Coordinates, epochs and time
 
 OnConfigured reports DIP viewport and device scale with a fresh stream geometry

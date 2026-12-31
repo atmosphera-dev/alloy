@@ -28,6 +28,7 @@
 #include "brave/alloy/guest/capture/guest_playout_reference.h"
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
 #include "brave/alloy/guest/capture/playout_reference.h"
+#include "brave/browser/cosmetic_filters/page_hiding.h"
 
 #include "base/alloy/buildflags.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
@@ -89,6 +90,7 @@
 #include "components/input/input_router.h"
 #include "components/input/render_widget_host_input_event_router.h"
 #include "content/browser/gpu/gpu_process_host.h"
+#include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
 #include "content/browser/web_contents/web_contents_impl.h"
@@ -470,6 +472,9 @@ class NativeView final : public CefClient,
           *web_contents(), owner_.view, referee_);
     }
     integration_.Bind(web_contents());
+    if (web_contents())
+      cosmetic_filters::PageHiding::CreateForWebContents(web_contents(),
+          base::BindRepeating(&NativeView::TellHiding, weak_.GetWeakPtr()));
     accessibility_ = std::make_unique<accessibility::Connector>(owner_, browser,
         [this] {
       CefSize pixels;
@@ -569,6 +574,7 @@ class NativeView final : public CefClient,
       if (!web_contents()->IsLoading())
         emit_({Message::kNavigationComplete, {}, 0, owner_, std::to_string(status_)});
     }
+    TellHiding();
     return true;
   }
   void Navigate(uint64_t request, const GURL& url) {
@@ -759,6 +765,8 @@ class NativeView final : public CefClient,
     ShowPage(navigation);
     FinishNavigation(navigation);
     if (navigation->IsInPrimaryMainFrame()) UpdateNavigationState();
+    // The page can be one from before, and then it is hidden already.
+    TellHiding();
   }
   void DidStartLoading() override { UpdateNavigationState(); }
   void DidStopLoading() override { UpdateNavigationState(); }
@@ -1182,6 +1190,22 @@ class NativeView final : public CefClient,
       emit_({Message::kNavigationComplete, {}, 0, *original, std::to_string(status)});
     }
   }
+  // Tells the app once for each of its document numbers that the first round of
+  // hiding is over, and the stream from when on pictures show the page after it.
+  void TellHiding() {
+    auto* main = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
+    auto* page = web_contents() ? cosmetic_filters::PageHiding::FromWebContents(web_contents()) : nullptr;
+    if (!page || !Current(main) || referee_->AwaitingPopupAttachment()) return;
+    // Nobody parses the empty page that a popup begins with.
+    const bool empty = static_cast<content::RenderFrameHostImpl*>(main)->is_initial_empty_document();
+    if (!empty && !page->IsOver(*main)) return;
+    if (std::exchange(hidden_document_, owner_.document) != owner_.document)
+      emit_({Message::kAdvertsHidden, {}, 0, owner_, {}});
+    if (shown_document_ != owner_.document && (empty || page->IsDrawn(*main))) {
+      shown_document_ = owner_.document;
+      stream_.AdvertsAreHidden();
+    }
+  }
   // The widgets of the page: one per renderer that draws a part of it, and an
   // open drop-down list.
   std::vector<content::RenderWidgetHostImpl*> Widgets() {
@@ -1294,6 +1318,9 @@ class NativeView final : public CefClient,
   // in the view. The page keeps its ID while a navigation waits to replace it.
   std::map<int64_t, uint64_t> started_documents_;
   uint64_t page_document_ = 0;
+  // The last documents of which the app and the stream know that the first
+  // round of hiding is over.
+  uint64_t hidden_document_ = 0, shown_document_ = 0;
   NavigationOutcome outcome_;
   std::weak_ptr<NavigationAttempt> unstarted_;
   int status_ = 0;

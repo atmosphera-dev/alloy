@@ -58,6 +58,14 @@ same settings of the blocker, locale and engine format. Otherwise the lists are
 compiled, and the result replaces the stored one. So an app that ships other
 lists gets them at its next start.
 
+The order is fixed: bundled lists as in the catalog, then the rules of the user,
+then subscriptions by their address. It does not matter which file is read first.
+A list that is switched on while the app runs is the last of its kind until the
+next start, which then compiles once more. If lists contradict each other, their
+order decides nothing about blocking or hiding: an exception beats a block,
+`$important` beats an exception, and `$badfilter` takes a rule away. Only between
+several redirects with the same priority the order can decide.
+
 | Profile | Where the compiled engines are |
 |---|---|
 | On the disk, without a password | `adblock_cache/engine0.snapshot` and `engine1.snapshot` in the initial profile directory |

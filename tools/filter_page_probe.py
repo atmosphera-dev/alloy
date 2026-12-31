@@ -6,6 +6,7 @@ page from its beginning or come later stay hidden, on the first page of a view a
 every other one, on every start of the app, and a redirect through a tracker goes
 straight to its target."""
 import argparse
+import base64
 from contextlib import contextmanager, suppress
 import fcntl
 from functools import partial
@@ -113,6 +114,27 @@ def data_directory(root):
     text.write_text(RULES)
     (data / 'lists/local-data/1/debounce.json').write_text(json.dumps(DEBOUNCE))
     return data
+
+
+SIZES = (300, 60000, 8000, 25000)  # Rules in the lists of each engine: the small ones are read first.
+
+
+def several_lists(data):
+    """Eight lists instead of the one, four for each engine. Every list blocks something of its own."""
+    components, catalog = data / 'lists/components', []
+    shutil.rmtree(components)
+    for number in range(2 * len(SIZES)):
+        key = hashlib.sha512(b'list %d' % number).digest() * 4
+        name = ''.join(chr(ord('a') + int(digit, 16)) for digit in hashlib.sha256(key).hexdigest()[:32])
+        rules = (f'||list{number}-rule{rule}.invalid^' for rule in range(SIZES[number % len(SIZES)]))
+        (components / name).mkdir(parents=True)
+        (components / name / 'list.txt').write_text('\n'.join([f'||{ADS}^*/list{number}/', *rules]) + '\n')
+        catalog.append(dict(
+            uuid=f'list-{number}', title=f'List {number}', desc='', langs=[], hidden=True, default_enabled=True,
+            first_party_protections=number < len(SIZES), permission_mask=0, sources=[],
+            list_text_component=dict(component_id=name, base64_public_key=base64.b64encode(key).decode())))
+    (data / 'lists/catalog/list_catalog.json').write_text(json.dumps(catalog))
+    return [f'/list{number}/' for number in range(len(catalog))]
 
 
 def ask(app, view, code):
@@ -284,6 +306,23 @@ def changed_lists(mode, root, start, port, asked, data):
         if mode == 'disk':
             until(lambda: compiled(root), 'the compiled lists were never stored')
         app.quit()
+
+
+def many_lists(mode, root, start, port, asked, data):
+    """The files of several lists are read in any order. Still each start finds what the first one compiled."""
+    paths, kept = several_lists(data), None
+    for number in range(1, 7):
+        app = start()
+        open_page(app, mode, root, port)
+        opened(app, f'start {number}')
+        passed = [path for path in paths if not blocked(app, port, path)]
+        assert not passed and not blocked(app, port, '/allowed'), (number, passed)
+        if kept is None:
+            until(lambda: compiled(root), 'the compiled lists were never stored')
+            kept = snapshots(root)
+        time.sleep(1)  # Whoever writes began before the page was answered.
+        app.quit()
+        assert snapshots(root) == kept, f'start {number} compiled the lists again'
 
 
 def change_byte(place):
@@ -472,13 +511,14 @@ def judge(case, mode, root, app, port, asked, restart):
 
 # They start the app themselves.
 STARTS = {'early-page': early_page, 'broken-lists': broken_lists, 'every-start': every_start,
-          'changed-lists': changed_lists, 'damaged-cache': damaged_cache, 'own-rules': own_rules}
+          'changed-lists': changed_lists, 'many-lists': many_lists, 'damaged-cache': damaged_cache,
+          'own-rules': own_rules}
 # An app can switch off the copy of the lists that the engine keeps in a profile.
 UNCACHED = {'early-page-uncached': early_page, 'broken-lists-uncached': broken_lists,
             'every-start-uncached': partial(every_start, cached=False)}
 CASES = ('adverts', 'mode', 'redirect', *STARTS, *UNCACHED)
 # Only these contexts have compiled lists in plain files, and rules that the app can change.
-ONLY = {'damaged-cache': ('disk',), 'own-rules': ('memory', 'encrypted')}
+ONLY = {'damaged-cache': ('disk',), 'many-lists': ('disk',), 'own-rules': ('memory', 'encrypted')}
 
 
 def run_case(context, mode, case):

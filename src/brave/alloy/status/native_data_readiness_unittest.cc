@@ -25,7 +25,7 @@ class AdBlockComponentFiltersProviderTest : public testing::Test {
   void AppendList(const base::FilePath& directory,
                   rust::Box<adblock::FilterSet>& filters) {
     constexpr std::array<uint8_t, crypto::kSHA256Length> key{};
-    brave_shields::AdBlockFiltersProviderManager manager(false);
+    brave_shields::AdBlockFiltersProviderManager manager;
     brave_shields::AdBlockComponentFiltersProvider provider(
         nullptr, &manager, key, "Bundled filters", 0, true);
     provider.OnComponentReady(directory);

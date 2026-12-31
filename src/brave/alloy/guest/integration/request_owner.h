@@ -52,7 +52,8 @@ class RequestOwner {
               DeliveryCheck guard = {});
   bool CancelPublication(Owner owner, uint64_t id);
   void Cancel(Owner owner);
-  void Sweep();
+  // True when a request ended here.
+  bool Sweep();
   void Close();
   size_t pending() const { return requests_->size(); }
 
@@ -62,7 +63,7 @@ class RequestOwner {
   void Retire(uint64_t id);
   static void FinishReady(Requests& requests, uint64_t id, bool allowed, std::string details);
   static void EndPublication(Requests& requests, uint64_t id, ViewReferee::Outcome outcome);
-  void RetireRequests(const std::function<bool(const Request&)>& select);
+  bool RetireRequests(const std::function<bool(const Request&)>& select);
   const std::shared_ptr<ViewReferee> referee_;
   uint64_t next_ = 1;
   bool closed_ = false;

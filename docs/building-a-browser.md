@@ -179,7 +179,8 @@ entry points as removed.
   time: `guest_us = app_us + offset_us`. Schedule from packet reference
   timestamps and the playback device clock, not callback arrival. Handle
   gaps and new generations; generation zero is not a valid mapping. The
-  guest has no native speaker output.
+  guest has no native speaker output. Call `Stop()` when nobody listens; use
+  `Attach` instead of `Start` if you only need the clock.
 - **Guest native services:** Start `AlloyGuestIntegration` for menus,
   clipboard, drag, fullscreen, file pickers and download sinks. Start
   `AlloyGuestAccessibility` for semantic updates; map bounds to the app UI,

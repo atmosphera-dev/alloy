@@ -4,6 +4,7 @@
 #include <atomic>
 #include <limits>
 #include <utility>
+#include <vector>
 #include "base/functional/bind.h"
 #include "base/task/single_thread_task_runner.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
@@ -97,15 +98,20 @@ class Host::State : public std::enable_shared_from_this<State> {
       reply(ProviderResult::kOk, std::to_string(clock_->Now())); return;
     }
     std::vector<std::string> fields;
-    uint64_t n[5] = {};
+    uint64_t n[6] = {};
+    if (operation == "stop") {
+      Stop();
+      reply(ProviderResult::kOk, std::to_string(last_.dropped_frames)); return;
+    }
     if (operation != "start") { reply(ProviderResult::kUnavailable, {}); return; }
-    if (ring_.load() || !UnpackFields(payload, 5, &fields)) {
+    if (ring_.load() || !UnpackFields(payload, 6, &fields)) {
       reply(ProviderResult::kFailed, {}); return;
     }
-    for (size_t i = 0; i < 5; ++i)
+    for (size_t i = 0; i < 6; ++i)
       if (!ParseUnsigned(fields[i], &n[i])) { reply(ProviderResult::kFailed, {}); return; }
     if (n[0] > std::numeric_limits<int>::max() || n[1] > ::media::CHANNEL_LAYOUT_MAX ||
-        n[2] > std::numeric_limits<int>::max() || n[3] > std::numeric_limits<uint32_t>::max()) {
+        n[2] > std::numeric_limits<int>::max() || n[3] > std::numeric_limits<uint32_t>::max() ||
+        n[5] > kPcmMaxCapture) {
       reply(ProviderResult::kFailed, {}); return;
     }
     const auto layout = static_cast<::media::ChannelLayout>(n[1]);
@@ -121,6 +127,8 @@ class Host::State : public std::enable_shared_from_this<State> {
     params_.channel_layout = static_cast<cef_channel_layout_t>(n[1]);
     params_.frames_per_buffer = n[2];
     channels_ = channels;
+    capture_ = n[5];
+    ring->Continue(capture_, last_);
     owned_ring_ = std::move(ring);
     ring_.store(owned_ring_.get());
     Event(owner, "configured", 0);
@@ -130,10 +138,28 @@ class Host::State : public std::enable_shared_from_this<State> {
   void Release(Owner owner, const std::string& payload, ProviderReply reply) {
     uint64_t token = 0;
     auto ring = ring_.load();
-    bool ok = ring && ParseUnsigned(payload, &token) && ring->Release(owner, token);
+    bool ok = ParseUnsigned(payload, &token) && ring && ring->Release(owner, token);
+    for (auto old = held_rings_.begin(); !ok && old != held_rings_.end(); ++old) {
+      if (!(ok = (*old)->Release(owner, token))) continue;
+      if (!(*old)->Leased()) held_rings_.erase(old);
+      break;
+    }
     reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
   }
  private:
+  // Ends the capture of the page's sound. The page plays on.
+  void Stop() {
+    if (!ring_.exchange(nullptr)) return;
+    // Parameters() refuses from here on. The reset ends the native stream and its
+    // thread before it returns, so nobody uses the ring after that.
+    capture_ready_(true);
+    owned_ring_->Retire();
+    last_ = owned_ring_->position();
+    // The app reads its packets as long as it likes. Their memory goes with the last.
+    if (owned_ring_->Leased()) held_rings_.push_back(std::move(owned_ring_));
+    owned_ring_.reset();
+    status_.store(0);
+  }
   void Status(unsigned code) { if (!retired_) { status_.store(code); Wake(); } }
   void Wake() {
     if (retired_ || wake_.exchange(true)) return;
@@ -144,7 +170,7 @@ class Host::State : public std::enable_shared_from_this<State> {
   }
   void Event(Owner owner, std::string state, uint64_t dropped) {
     std::string payload;
-    PackFields({std::move(state), std::to_string(dropped)}, &payload);
+    PackFields({std::move(state), std::to_string(dropped), std::to_string(capture_)}, &payload);
     event_(owner, "state", std::move(payload));
   }
   void Pump() {
@@ -189,6 +215,10 @@ class Host::State : public std::enable_shared_from_this<State> {
   std::atomic<bool> epoch_ready_{false};
   std::unique_ptr<PcmRing> owned_ring_;
   std::atomic<PcmRing*> ring_{nullptr};
+  // UI sequence only: earlier captures of which the app still holds packets.
+  std::vector<std::unique_ptr<PcmRing>> held_rings_;
+  PcmPosition last_;
+  uint64_t capture_ = 0;
   std::atomic<bool> retired_{false}, wake_{false};
   std::atomic<unsigned> status_{0};
   CefAudioParameters params_;

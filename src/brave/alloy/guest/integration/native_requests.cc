@@ -453,11 +453,12 @@ std::vector<base::OnceClosure> NativeRequests::TakeRetiredCaptures() {
   return callbacks;
 }
 
-void NativeRequests::Sweep() {
+bool NativeRequests::Sweep() {
   auto callbacks = TakeRetiredCaptures();
-  requests_.Sweep();
+  const bool ended = requests_.Sweep();
   // Native completion can destroy this owner. No member access after it starts.
   for (auto& callback : callbacks) std::move(callback).Run();
+  return ended || !callbacks.empty();
 }
 void NativeRequests::Notify(std::string operation, base::DictValue details) {
   if (closed_ || !attached_ || !owns_(owner_)) return;

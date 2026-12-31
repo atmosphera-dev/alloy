@@ -8,7 +8,8 @@ _implementation = [
   "bootstrap/wait_owner.c",
   "session/session.cc", "session/session.h", "session/client.cc", "session/client.h",
   "session/supervisor.cc", "session/supervisor.h", "session/host.cc",
-  "session/control_queue.h",
+  "session/control_queue.h", "session/control_socket.h", "session/control_socket.cc",
+  "session/host_turns.h", "session/host_turns.cc",
   "session/extensions.h", "session/extensions.cc", "session/event_scope.h",
   "session/action_order.h", "session/action_order.cc",
   "session/view_referee.h", "session/view_referee.cc",
@@ -67,6 +68,7 @@ _implementation = [
   "media/reference_time_bridge.h", "media/reference_time_bridge.cc",
   "media/pcm_ring.h", "media/pcm_ring.cc", "media/media_host.h", "media/media_host.cc",
   "media/media_client.h", "media/media_client.cc",
+  "//brave/alloy/thread_name.h",
   "//brave/alloy/gpu/gpu_copy_drain.h",
   "//brave/alloy/gpu/gpu_sync.h", "//brave/alloy/gpu/gpu_sync.cc",
   "//brave/alloy/gpu/gpu_types.h", "//brave/alloy/gpu/gpu_types.cc",
@@ -223,11 +225,14 @@ source_set("provider_api") {
   sources = [ "providers.h", "session/extensions.h", "session/extensions.cc",
               "session/action_order.h", "session/action_order.cc",
               "session/view_referee.h", "session/view_referee.cc" ]
-  public_deps = [ "protocol", "stream:resources", "//brave/alloy/status:data_readiness" ]
+  public_deps = [ "protocol", "stream:resources", "//brave/alloy:thread_name",
+                  "//brave/alloy/status:data_readiness" ]
 }
 
 source_set("foundation") {
   sources = [ "session/session.cc", "session/session.h", "session/control_queue.h",
+              "session/control_socket.h", "session/control_socket.cc",
+              "session/host_turns.h", "session/host_turns.cc",
               "session/event_scope.h", "providers.cc" ]
   public_deps = [ "protocol", ":provider_api", "//base" ]
   deps = [ "linux_lock", "stream", "media", "integration", "accessibility",
@@ -373,7 +378,8 @@ source_set("stream_client_test_support") {
 }
 source_set("media_client_test_support") {
   testonly = true
-  sources = [ "media/media_client.cc", "media/media_client_unittest.cc" ]
+  sources = [ "media/media_client.cc", "media/media_client_unittest.cc",
+              "media/media_host.cc", "media/media_capture_unittest.cc" ]
   deps = [ ":foundation", "media", "//cef:libcef", "//cef:cef_make_headers", "//media",
            "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
@@ -458,7 +464,7 @@ test("alloy_guest_certificate_client_unittests") {
 }
 
 test("alloy_guest_session_unittests") {
-  sources = [ "session/session_unittest.cc" ]
+  sources = [ "session/session_unittest.cc", "session/host_turns_unittest.cc" ]
   deps = [ ":foundation", "capture", "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
 }
 

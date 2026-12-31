@@ -76,5 +76,17 @@ TEST(GuestGpuRecovery, StartupCpuNeverRetriesAndRejectedTrialDoesNotReportGpu) {
   retry.PictureFailed(kHardware, kHardwareBudget, now);
   EXPECT_EQ(retry.state(), GpuRecovery::State::kCpu);
 }
+
+// A sleeping host sets its alarm by this.
+TEST(GuestGpuRecovery, TellsTheTimeThatARetryWaitsForAndOnlyThen) {
+  GpuRecovery recovery(true);
+  EXPECT_TRUE(recovery.RetryTime().is_null());
+  recovery.PictureFailed(kHardware, kHardwareBudget, kStart);
+  const auto when = recovery.RetryTime();
+  EXPECT_EQ(when, kStart + base::Milliseconds(100));
+  EXPECT_FALSE(recovery.BeginRetry(kHardware, when - base::Microseconds(1), true));
+  ASSERT_TRUE(recovery.BeginRetry(kHardware, when, true));
+  EXPECT_TRUE(recovery.RetryTime().is_null());
+}
 }  // namespace
 }  // namespace alloy::guest::stream

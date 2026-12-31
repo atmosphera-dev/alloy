@@ -75,7 +75,8 @@ inline bool IsEndpointSetup(Feature feature, std::string_view operation) {
           operation == "pause" || operation == "resume";
     case Feature::kIntegration:
       return operation == "start" || operation == "stop" || operation == "clipboard-changed";
-    case Feature::kMedia: return operation == "start" || operation == "clock";
+    case Feature::kMedia:
+      return operation == "start" || operation == "stop" || operation == "clock";
     default: return false;
   }
 }

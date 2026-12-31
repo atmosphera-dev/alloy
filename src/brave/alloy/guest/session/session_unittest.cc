@@ -914,7 +914,7 @@ TEST(GuestProviders, EndpointSetupRunsForTheDocumentOfNow) {
       {Feature::kAccessibility, "resume"},
       {Feature::kIntegration, "start"}, {Feature::kIntegration, "stop"},
       {Feature::kIntegration, "clipboard-changed"},
-      {Feature::kMedia, "start"}, {Feature::kMedia, "clock"}};
+      {Feature::kMedia, "start"}, {Feature::kMedia, "stop"}, {Feature::kMedia, "clock"}};
   const std::pair<Feature, const char*> content[] = {
       {Feature::kStream, "input"}, {Feature::kStream, "presentation-timing"},
       {Feature::kStream, "picture-observed"}, {Feature::kAccessibility, "action"},

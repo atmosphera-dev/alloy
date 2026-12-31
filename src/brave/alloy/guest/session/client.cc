@@ -46,6 +46,7 @@
 #include "brave/alloy/guest/accessibility/accessibility_client.h"
 #include "brave/alloy/guest/devtools/devtools_client.h"
 #include "brave/alloy/guest/media/media_client.h"
+#include "brave/alloy/thread_name.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_version.h"
 #include "cef/libcef/browser/alloy/alloy_guard_impl.h"
@@ -1313,6 +1314,7 @@ class SessionImpl final : public AlloyGuestSession {
   }
 
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloySession");
     Supervisor child;
     Session session;
     Peer peer(id_);

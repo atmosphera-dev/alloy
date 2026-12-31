@@ -15,6 +15,7 @@ source_set("gpu") {
     "osr_frame_state.h",
   ]
   public_deps = [ "//base" ]
+  deps = [ "//brave/alloy:thread_name" ]
 }
 
 source_set("gpu_buffer") {

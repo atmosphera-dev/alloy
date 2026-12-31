@@ -204,6 +204,31 @@ Titles and completion values are live copied events. Alloy adds no request,
 blocked-attempt or interaction history. Test consumers retain only synthetic
 observations under their explicit evidence directories.
 
+## A guest at rest
+
+A session that nobody uses sleeps. Its browser process has no turn of its own: the
+host waits inside Chromium's message pump, and three things can wake it.
+
+| # | What | How it wakes the host |
+|---:|---|---|
+| 1 | Native work: a page that changes, a load, a timer of Chromium, a child that ended | It is a task or a handle of the pump that the host sleeps in |
+| 2 | The app: a message, or the end of the connection | The control socket is one of the handles that the pump watches |
+| 3 | A time that a step of the host waits for: the retry of GPU pictures, the end of the wait for the first GPU picture at startup | An alarm (`HostAlarm`) or timer, which is a task |
+
+The host's own steps are not told what changed. It therefore sleeps only after a whole
+turn in which nothing happened: no task ran, no step did anything, no message came or
+went. A step that waits for a time must set an alarm; there is no periodic look that
+would hide a forgotten one. While output waits for a slow app, no native work runs, and
+the host sleeps until the app reads or is gone.
+
+Pages, workers and Chromium's services have timers of their own, which still run.
+The supervisor and the init of the enclosure look for ended children 10 times a second.
+
+Alloy's threads in the app's process have names that begin with `Alloy`, for tools:
+`AlloySession`, `AlloySupervisor`, `AlloyStream`, `AlloyMedia`, `AlloyIntegrate`,
+`AlloyAccess`, `AlloyAccessRead`, `AlloyDevTools`, `AlloyGpuFences` and
+`AlloyCapture`.
+
 ## Process and extension boundary
 
 The app uses a C-only

@@ -85,7 +85,7 @@ remains true before capture starts, if capture errors, after it stops and
 during teardown. CEF's tab-loopback mute is not the speaker boundary.
 
 Call `GetMedia()->Start(handler, rate, channel_layout, frames_per_packet,
-packet_slots, byte_budget)` once. Chromium validates the requested format.
+packet_slots, byte_budget)` when somebody listens. Chromium validates the requested format.
 The callback `OnStreamState("configured", ...)` confirms admission; a true
 return from Start only confirms queueing. Attaching to an already audible
 page starts capture using that actual native source. Navigation stops the old
@@ -100,6 +100,22 @@ The slots and byte budget include retained old-source leases. Exhaustion drops
 new packets, advances sample positions and reports gaps. Native glitch duration
 and source epochs are preserved. Old packet samples remain readable after close.
 Memfds and app memory may swap; this is not a physical no-disk guarantee.
+
+### Stop and start again
+
+Call `Stop()` when the last listener has left. The guest then ends its native capture,
+and the page's sound costs what it did before anybody listened. The page notices nothing.
+
+| # | Promise |
+|---:|---|
+| 1 | No packet follows. Called from another thread, `Stop()` does not wait for an `OnAudioPacket` that is already under way, so that one may still come |
+| 2 | `OnStreamState("stopped", ...)` follows when the native capture has ended, unless a new `Start` came first. No packet of that capture comes after it |
+| 3 | `Start` works again as often as wanted, also while the page plays, and with another format |
+| 4 | Packets of the new capture have later times on the same session clock, a higher generation, and sequence and loss counts that go on |
+| 5 | Packets that the app still holds stay readable. They keep their memory in the guest until released, and do not count for the slots of the new capture |
+| 6 | `Stop()` belongs to this view's capture only. Calls, their microphone and other views go on |
+| 7 | `Stop()` returns false, and does nothing, before a `Start`, a second time, and after the view closed |
+| 8 | After `OnUnavailable`, call `Stop()` before the next `Start` |
 
 ## One reference clock
 
@@ -120,7 +136,8 @@ the session clock itself does not reset or move backwards.
 `guest_us = app_us + offset_us`, an uncertainty bound and mapping generation.
 The tightest compatible sample is retained. Incompatible intervals start a new
 mapping epoch. Generation zero explicitly retires a failed/cancelled exchange;
-final OnClosed retires remaining exchanges. Use `GetAppTimeUs()` for app input
+final OnClosed retires remaining exchanges. It needs a handler but no sound capture:
+`Attach(handler)` gives one without a capture, and exchanges go on after `Stop()`. Use `GetAppTimeUs()` for app input
 capture in the same domain. The app schedules video against its playback
 device's presentation clock, with its own buffering/resampling and loss choices.
 

@@ -1,6 +1,20 @@
 --- a/content/browser/renderer_host/frame_tree_node.cc
 +++ b/content/browser/renderer_host/frame_tree_node.cc
-@@ -1202,9 +1202,14 @@ void FrameTreeNode::RestartBackForwardCachedNavigationAsync(int nav_entry_id) {
+@@ -616,8 +616,12 @@ void FrameTreeNode::TakeNavigationRequest(
+ }
+ 
+ void FrameTreeNode::ResetNavigationRequest(NavigationDiscardReason reason) {
+-  if (!navigation_request_)
++  if (!navigation_request_) {
++    if (IsBeginningAlloyAppCommandAgain()) {
++      CancelRestartingBackForwardCacheNavigation();
++    }
+     return;
++  }
+ 
+   ResetNavigationRequestButKeepState(reason);
+ 
+@@ -1202,9 +1206,14 @@ void FrameTreeNode::RestartBackForwardCachedNavigationAsync(int nav_entry_id) {
    // as the restarted navigation.
    CHECK(navigation_request_->IsServedFromBackForwardCache());
    CHECK_EQ(navigation_request_->nav_entry_id(), nav_entry_id);
@@ -15,7 +29,7 @@
  
    // Post a task to restart the navigation asynchronously.
    restart_back_forward_cached_navigation_tracker_.PostTask(
-@@ -1218,8 +1223,11 @@ void FrameTreeNode::RestartBackForwardCachedNavigationImpl(int nav_entry_id) {
+@@ -1218,8 +1227,11 @@ void FrameTreeNode::RestartBackForwardCachedNavigationImpl(int nav_entry_id) {
                 "FrameTreeNode::RestartBackForwardCachedNavigationImpl");
    NavigationControllerImpl& controller = frame_tree_->controller();
    int nav_index = controller.GetEntryIndexWithUniqueID(nav_entry_id);
@@ -28,7 +42,7 @@
      controller.GoToIndex(nav_index);
    }
  }
-@@ -1228,6 +1236,7 @@ void FrameTreeNode::CancelRestartingBackForwardCacheNavigation() {
+@@ -1228,6 +1240,7 @@ void FrameTreeNode::CancelRestartingBackForwardCacheNavigation() {
    TRACE_EVENT0("navigation",
                 "FrameTreeNode::CancelRestartingBackForwardCacheNavigation");
    restart_back_forward_cached_navigation_tracker_.TryCancelAll();

@@ -1039,6 +1039,7 @@ def cross_site_crash(out, evidence, base, server):
         # Snapshot identities before A dies. The held HTTP request can be
         # observed before B's renderer threads are initialized. The assertion
         # below identifies B positively within this exact pre-crash census.
+        begun = client.wait('configured', lambda v: v['generation'] > first_frame['generation'], after=after, timeout=30)
         others = [row for row in pending.members if row['role'] in ('renderer', 'zygote')
                   and row['pid'] != old['pid']]
         assert others, ('No separate renderer while B is held', pending.members)
@@ -1048,7 +1049,7 @@ def cross_site_crash(out, evidence, base, server):
         poll.register(handle, select.POLLIN)
         assert poll.poll(30000), 'Original A renderer did not exit'
         # The guest knows of the crash, and the request is still open.
-        client.wait('configured', lambda v: v['generation'] > first_frame['generation'], after=after, timeout=30)
+        client.wait('configured', lambda v: v['generation'] > begun['generation'], after=after, timeout=30)
         assert not [v for v in client.events[after:] if v['event'] == 'load'], client.events[after:]
         server.cross_site_release.set()
         # An HTTP marker emitted by B's real JS proves native commitment even

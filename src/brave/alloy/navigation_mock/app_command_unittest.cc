@@ -8,6 +8,7 @@
 #include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/navigator.h"
 #include "content/public/common/content_features.h"
+#include "content/public/test/back_forward_cache_util.h"
 #include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/test/navigation_simulator_impl.h"
@@ -156,6 +157,47 @@ TEST_F(AppCommandTest, ItGoesOnWhenThePageDies) {
     NavigationSimulator::CreateFromPending(controller())->Commit();
     EXPECT_EQ(contents()->GetLastCommittedURL(), other);
   }
+}
+
+class CachedPageTest : public AppCommandTest {
+ protected:
+  CachedPageTest() {
+    cache_.InitWithFeaturesAndParameters(GetDefaultEnabledBackForwardCacheFeaturesForTesting(),
+                                         GetDefaultDisabledBackForwardCacheFeaturesForTesting());
+  }
+  // Goes back to a page in the cache, and the cache drops it before it is shown.
+  void GoBackToADroppedPage() {
+    NavigateAndCommit(kPage);
+    RenderFrameHostImpl* cached = main_test_rfh();
+    NavigateAndCommit(kNext);
+    ASSERT_TRUE(cached->IsInBackForwardCache());
+    ASSERT_TRUE(Step(Action::kBack));
+    ASSERT_TRUE(root()->navigation_request()->IsServedFromBackForwardCache());
+    cached->EvictFromBackForwardCacheWithReason(
+        BackForwardCacheMetrics::NotRestoredReason::kRendererProcessKilled);
+    ASSERT_FALSE(root()->navigation_request());
+    ASSERT_TRUE(root()->IsBeginningAlloyAppCommandAgain());
+  }
+
+ private:
+  base::test::ScopedFeatureList cache_;
+};
+
+TEST_F(CachedPageTest, TheCommandLoadsADroppedPageAgain) {
+  GoBackToADroppedPage();
+  EXPECT_TRUE(IgnoresPage(true));
+  base::RunLoop().RunUntilIdle();
+  ASSERT_TRUE(root()->navigation_request());
+  EXPECT_TRUE(root()->navigation_request()->is_alloy_app_command());
+  EXPECT_FALSE(root()->IsBeginningAlloyAppCommandAgain());
+}
+
+TEST_F(CachedPageTest, StopAlsoEndsACommandThatIsAboutToBeginAgain) {
+  GoBackToADroppedPage();
+  contents()->Stop();
+  EXPECT_FALSE(root()->IsBeginningAlloyAppCommandAgain());
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(root()->navigation_request());
 }
 
 TEST_F(AppCommandTest, OtherNavigationsOfTheBrowserEndWhenThePageDies) {

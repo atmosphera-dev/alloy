@@ -112,7 +112,7 @@ def site():
 class Guest:
     def __init__(self, binary, library, root, data):
         self.events, self.incoming, self.completions = [], queue.Queue(), Counter()
-        self.library, self.given_up = library, 0
+        self.library, self.given_up, self.titles = library, 0, {}
         self.stderr = (root / 'stderr.log').open('x')
         self.process = subprocess.Popen([binary, 'memory', str(data)], cwd=library, text=True, bufsize=1,
                                         env=environment(root / 'env', library), stdin=subprocess.PIPE,
@@ -143,6 +143,8 @@ class Guest:
             self.events.append(row)
             if row['event'] == 'load' and row['request']:
                 self.completions[row['view'], row['request']] += 1
+            if row['event'] == 'title':
+                self.titles[row['view']] = row['document'], row['title']
 
     def look(self, view):
         """The page itself, and all states until now."""
@@ -280,9 +282,10 @@ def places(kind, names, commands):
     return {names[end] for end in kind.ends if end != '@'} | (named if '@' in kind.ends else set())
 
 
-def judge(rows, commands, page, allowed):
+def judge(rows, commands, page, titled, allowed):
     """What is wrong with the story of one view, or None. |rows| are its events since the first command, |page| is
-    what the page says about itself, |allowed| are the addresses that the view may show in the end."""
+    what the page says about itself, |titled| the last title that the app heard, with its document, and |allowed| are
+    the addresses that the view may show in the end."""
     asked = {row['request']: row['command'] for row in rows if row['event'] == 'asked' and row['request']}
     loads = {}
     for row in rows:
@@ -319,8 +322,8 @@ def judge(rows, commands, page, allowed):
         return None if before and before[-1]['status'] == 200 else 'the last page was called cancelled'
     if not is_right(load['status'], last):
         return 'the last command was cancelled'
-    named = [row for row in rows if row['event'] == 'title']
-    if not failed and named and (named[-1]['document'], named[-1]['title']) != (load['document'], title):
+    stayed = load['status'] == ABORTED  # A download. The page has told its title before.
+    if not failed and titled != (titled[0] if stayed else load['document'], title):
         return 'the title belongs to another document'
     return None
 
@@ -411,7 +414,9 @@ def group(guest, port, kind, number, pause):
         after = len(guest.events)
         status = around_the_end(guest, kind, commands[0][1], pause)['status']
         guest.given_up += status == CRASHED
-        if kind.dies == 'after' or kind.dies == 'before' and status == CRASHED:
+        if status != 200 and (status != CRASHED or kind.dies == 'alone'):
+            return f'the command ended with {status}'
+        if kind.dies == 'after' or status == CRASHED:
             # The page has ended, before or after the command had. The next one brings a new one.
             guest.wait('gone', 'v', after=after)
             later = guest.load('v', address(port, '/page?later-@', number))['status']
@@ -436,7 +441,7 @@ def group(guest, port, kind, number, pause):
             continue
         page = rest(guest, view)
         wrong = judge([row for row in guest.events[after:] if row['view'] == view], mine, page,
-                      places(kind, names, mine))
+                      guest.titles.get(view), places(kind, names, mine))
         if wrong:
             found.append(wrong)
     return found[0] if found else None

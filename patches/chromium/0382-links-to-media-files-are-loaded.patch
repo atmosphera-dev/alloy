@@ -1,0 +1,16 @@
+--- a/third_party/blink/renderer/core/loader/document_loader.cc
++++ b/third_party/blink/renderer/core/loader/document_loader.cc
+@@ -2280,6 +2280,13 @@
+   // TODO(dcheng): Barring something really strange and unusual, there should
+   // always be a frame here.
+   if (frame_ && frame_->GetDocument()->IsMediaDocument()) {
++    if (frame_->IsMainFrame()) {
++      // Only the request ends here, not the load. StopLoading() would report
++      // it as aborted, the same as a download or a real stop. Like any page it
++      // is loaded when its content is, and here that is the player.
++      FinishedLoading(base::TimeTicks::Now());
++      return;
++    }
+     parser_->Finish();
+     StopLoading();
+     return;

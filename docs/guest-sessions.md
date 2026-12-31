@@ -98,6 +98,8 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 | 4 | No entry to go to, or nothing to reload | `ERR_ABORTED`, document 0 |
 | 5 | Reload of a page that was the result of a form POST | Where the form data is kept: `ERR_ABORTED`, document 0, and the page stays. A stateless session keeps none and sends a plain GET. The form is never sent again |
 | 6 | `Stop()`, or the page calling `window.stop()`, before the load finished | `ERR_ABORTED` |
+| 7 | A link straight to a video or sound file | As row 1: the HTTP status, once the player has its first data or waits for it in vain. The server is asked twice, for the page and for the player |
+| 8 | A download, also of a video or sound file | `ERR_ABORTED`, and the page before it stays |
 
 Commands apply to what the view shows when they arrive, so each one counts:
 two quick `GoBack()` calls go back two entries, and the first may complete with

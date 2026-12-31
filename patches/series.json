@@ -1884,6 +1884,21 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0380-loading-pages-stay-current.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0381-tell-when-a-load-ends-early.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0382-links-to-media-files-are-loaded.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "brave-core/0382-hide-when-the-page-is-parsed.patch",
       "root": "brave",
       "stage": "after-prune"

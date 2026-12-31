@@ -1,0 +1,202 @@
+--- a/third_party/blink/renderer/modules/accessibility/BUILD.gn
++++ b/third_party/blink/renderer/modules/accessibility/BUILD.gn
+@@ -89,3 +89,27 @@
+     defines = [ "REDUCE_AX_INLINE_TEXTBOXES" ]
+   }
+ }
++
++import("//testing/test.gni")
++
++test("alloy_page_accessibility_unittests") {
++  sources = [
++    "//third_party/blink/renderer/controller/tests/run_all_tests.cc",
++    "alloy_loading_page_unittest.cc",
++  ]
++  configs += [
++    "//third_party/blink/renderer:config",
++    "//third_party/blink/renderer:inside_blink",
++    "//third_party/blink/renderer/core:blink_core_pch",
++  ]
++  deps = [
++    "//base/test:test_support",
++    "//content/test:test_support",
++    "//testing/gtest",
++    "//third_party/blink/renderer/core:unit_test_support",
++    "//third_party/blink/renderer/modules",
++    "//third_party/blink/renderer/platform:test_support",
++    "//ui/accessibility",
++  ]
++  data_deps = [ "//content/shell:pak" ]
++}
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
+@@ -3447,6 +3447,11 @@
+   // when the changed nodes includes the focused node.
+   constexpr int kDelayForLocationUpdatesFocused = 75;
+ 
++  // The layout often shifts during the load process.
++  if (!GetDocument().IsLoadCompleted()) {
++    return kDelayForLocationUpdatesNonFocused;
++  }
++
+   // It's important for the user to have access to any changes to the
+   // currently focused object, so schedule serializations (almost )immediately
+   // if that object changes. The root is an exception because it often has focus
+@@ -3493,9 +3498,10 @@
+   // to determine the relevance of the whitespace.
+   // A browser that has asked for the whole tree has none until it comes, and
+   // the rest of the page may never come.
++  // The same goes for a change that has waited for its time.
+   if ((allowed_tree_update_pauses_remaining_ ||
+        node_to_parse_before_more_tree_updates_) &&
+-      !force && !description_owed_) {
++      !force && !description_owed_ && !put_off_update_is_due_) {
+     if (IsParsingMainDocument()) {
+       return false;
+     }
+@@ -3558,20 +3564,13 @@
+     if (delay_until_next_serialization.is_positive()) {
+       // No serialization needed yet, will serialize after a delay.
+       // Set a timer to call this method again, if one isn't already set.
+-      if (!weak_factory_for_serialization_pipeline_.HasWeakCells()) {
+-        document.GetTaskRunner(blink::TaskType::kInternalDefault)
+-            ->PostDelayedTask(
+-                FROM_HERE,
+-                BindOnce(&AXObjectCacheImpl::ScheduleAXUpdate,
+-                         WrapPersistent(weak_factory_for_serialization_pipeline_
+-                                            .GetWeakCell())),
+-                delay_until_next_serialization);
+-      }
++      PutOffAXUpdate(delay_until_next_serialization);
+       return false;
+     }
+   }
+ 
+   weak_factory_for_serialization_pipeline_.Invalidate();
++  put_off_update_is_due_ = false;
+ 
+   if (GetPopupDocumentIfShowing()) {
+     UpdateLifecycleIfNeeded(*GetPopupDocumentIfShowing());
+@@ -4278,10 +4277,49 @@
+   // accessibility action explicitly requires immediate serialization.
+   // That is no help for a browser that waits for the tree: the load can hang,
+   // and a load that is stopped is complete without another visual update.
++  // The same goes for every change: it is put off here, and never left to the
++  // rest of the load.
+   if (!GetDocument().IsLoadCompleted() && !serialize_immediately_for_action_ &&
+-      !description_owed_)
++      !description_owed_) {
++    PutOffAXUpdate(base::Milliseconds(GetDeferredEventsDelay()));
+     return;
++  }
++
++  ScheduleVisualUpdateForAX();
++}
++
++void AXObjectCacheImpl::PutOffAXUpdate(base::TimeDelta delay) const {
++  if (weak_factory_for_serialization_pipeline_.HasWeakCells()) {
++    return;  // The timer that is set already serves this change, too.
++  }
++  GetDocument()
++      .GetTaskRunner(TaskType::kInternalDefault)
++      ->PostDelayedTask(
++          FROM_HERE,
++          BindOnce(&AXObjectCacheImpl::ResumePutOffAXUpdate,
++                   WrapPersistent(
++                       weak_factory_for_serialization_pipeline_.GetWeakCell())),
++          delay);
++}
++
++void AXObjectCacheImpl::ResumePutOffAXUpdate() {
++  // Otherwise no other timer could be set before the next serialization.
++  weak_factory_for_serialization_pipeline_.Invalidate();
++  if (!GetDocument().IsLoadCompleted()) {
++    if (!HasUnsentChanges()) {
++      return;  // A page that does not change is not drawn for this.
++    }
++    put_off_update_is_due_ = true;
++  }
++  ScheduleVisualUpdateForAX();
++}
++
++bool AXObjectCacheImpl::HasUnsentChanges() {
++  return IsDirty() || HasObjectsPendingSerialization() ||
++         !changed_bounds_ids_.empty();
++}
+ 
++void AXObjectCacheImpl::ScheduleVisualUpdateForAX() const {
+   // If there was a document change that doesn't trigger a lifecycle update on
+   // its own, (e.g. because it doesn't make layout dirty), make sure we run
+   // lifecycle phases to update the computed accessibility tree.
+@@ -6280,12 +6318,8 @@
+ }
+ 
+ void AXObjectCacheImpl::SerializeLocationChanges() {
+-  // We wait until the document load is complete because layout often shifts
+-  // during the load process.
+-  if (!GetDocument().IsLoadCompleted()) {
+-    return;
+-  }
+-
++  // This does not wait until the document load is complete, because that may
++  // never be.
+   CHECK(GetDocument().IsActive());
+   TRACE_EVENT0("accessibility", load_sent_ ? "SerializeLocationChanges"
+                                            : "SerializeLocationChangesLoading");
+@@ -6309,7 +6343,7 @@
+           ->PostDelayedTask(
+               FROM_HERE,
+               BindOnce(
+-                  &AXObjectCacheImpl::ScheduleAXUpdate,
++                  &AXObjectCacheImpl::ResumePutOffAXUpdate,
+                   WrapPersistent(
+                       weak_factory_for_loc_updates_pipeline_.GetWeakCell())),
+               delay_until_next_serialization);
+@@ -6318,6 +6352,10 @@
+   }
+ 
+   weak_factory_for_loc_updates_pipeline_.Invalidate();
++  if (!GetDocument().IsLoadCompleted()) {
++    // While a page is loading, all its updates keep the same distance.
++    last_serialization_timestamp_ = now;
++  }
+ 
+   ui::AXLocationAndScrollUpdates changes = TakeLocationChangsForSerialization();
+ 
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
+@@ -408,6 +408,14 @@
+   // deferred in order to more efficiently batch changes.
+   int GetLocationSerializationDelay();
+ 
++  // Has another look at the page after |delay|, unless one is planned already.
++  void PutOffAXUpdate(base::TimeDelta delay) const;
++  void ResumePutOffAXUpdate();
++  // Whether the browser does not have everything that changed in the page.
++  bool HasUnsentChanges();
++  // ScheduleAXUpdate() without its wait for the end of the load.
++  void ScheduleVisualUpdateForAX() const;
++
+   // Called during the accessibility lifecycle to refresh the AX tree.
+   bool CommitAXUpdates(Document&, bool force) override;
+ 
+@@ -1154,6 +1162,10 @@
+   // If true, the browser asked for the whole tree and none was sent since. That
+   // waits neither for more content nor for the end of the load.
+   bool description_owed_ = false;
++
++  // If true, a change has waited for its time while the page was loading. The
++  // next visual update sends it, also when the parser waits for more content.
++  bool put_off_update_is_due_ = false;
+   // If null, then any new connected node will unpause tree updates.
+   // Otherwise, tree updates will unpause once the node is fully parsed.
+   WeakMember<Node> node_to_parse_before_more_tree_updates_;
+@@ -1518,7 +1530,7 @@
+ 
+   // So we can ensure the serialization pipeline never stalls with dirty objects
+   // remaining to be serialized.
+-  blink::WeakCellFactory<AXObjectCacheImpl>
++  mutable blink::WeakCellFactory<AXObjectCacheImpl>
+       weak_factory_for_serialization_pipeline_{this};
+ 
+   // So we can ensure the location changes pipeline never stalls with location

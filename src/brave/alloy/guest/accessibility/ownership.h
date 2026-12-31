@@ -6,6 +6,8 @@
 #include <memory>
 #include <set>
 #include <utility>
+#include "base/timer/timer.h"
+#include "brave/alloy/guest/accessibility/asked_frames.h"
 #include "brave/alloy/guest/accessibility/tree_stream.h"
 #include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -58,6 +60,11 @@ class Connector final : public content::WebContentsObserver {
   // on their open pipes. Other frames keep their trees and their node identity.
   void DescribeAgain(content::RenderFrameHost* frame);
   void DescribePageAgain();
+  // Asks each frame that can answer what it shows now. The trees that are held stay
+  // until the answers come, and an element that is still there stays the same one.
+  // An app that asks all the time gets no more answers than a busy page sends updates.
+  void AskPage();
+  void AskFrame(content::RenderFrameHost* frame);
   void Remove(content::RenderFrameHost* frame);
   void Action(const std::string& payload, ProviderReply reply);
   void Perform(ViewReferee::Ticket ticket, const stream::InteractionData& input);
@@ -70,6 +77,9 @@ class Connector final : public content::WebContentsObserver {
   const InOrder in_order_;
   UnansweredActions unanswered_;
   TreeStream trees_;
+  AskedFrames asked_;
+  OpenQuestion page_asked_;  // Until |ask_again_| has run.
+  base::OneShotTimer ask_again_;
   std::set<content::FrameTreeNodeId> pending_frames_;
   uint64_t sequence_ = 0, last_action_ = 0;
   bool started_ = false, retired_ = false;

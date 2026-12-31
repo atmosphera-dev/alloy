@@ -192,6 +192,30 @@ TEST_F(ProfileAdBlockServiceTest, ColdServiceUsesQualifiedCacheAndChangedInputsR
   EXPECT_TRUE(Blocked(owner->Get(),GURL("https://second-snapshot.invalid/image.png")));
   EXPECT_FALSE(Blocked(owner->Get(),GURL("https://first-snapshot.invalid/image.png")));stop();
 }
+// It would be a second copy of the engine for as long as the engine itself is there.
+TEST_F(ProfileAdBlockServiceTest, OnlyAProfileOnTheDiskKeepsItsCompiledEngines) {
+  base::test::ScopedFeatureList features;features.InitAndEnableFeature(brave_shields::features::kAdblockDATCache);
+  base::ScopedTempDir temp;ASSERT_TRUE(temp.CreateUniqueTempDir());
+  base::test::ScopedCommandLine command_line;
+  command_line.GetProcessCommandLine()->AppendSwitchPath(alloy::kDataDirectorySwitch,temp.GetPath());
+  ObjectId key{};key.fill(0x93);std::shared_ptr<RecordFileSystem> files;std::shared_ptr<ProfileFilterStorage> encrypted;
+  ASSERT_EQ(FileStatus::kOk,RecordFileSystem::Create(temp.GetPath().AppendASCII("profile"),SecretKey(key),{},&files));
+  ASSERT_EQ(FileStatus::kOk,ProfileFilterStorage::Create(files,files->ProfileCapability(StorePurpose::kProfileCustomFilters),&encrypted));
+  auto memory=Memory();
+  for(const auto& [storage,kept]:{std::pair{encrypted,FileStatus::kOk},std::pair{memory->storage,FileStatus::kNotFound}}) {
+    auto input=storage==encrypted?Load(encrypted):memory->input;auto owner=Create(input);ASSERT_TRUE(owner);
+    // Rules changed and changed back: compiled again or found again, they apply.
+    for(const char* host:{"first.invalid","second.invalid","first.invalid"}) {
+      ASSERT_TRUE(owner->Get()->custom_filters_provider()->UpdateCustomFilters("||"+std::string(host)+"^$important"));
+      task_environment()->RunUntilIdle();
+      for(const char* asked:{"first.invalid","second.invalid"})
+        EXPECT_EQ(std::string(asked)==host,Blocked(owner->Get(),GURL("https://"+std::string(asked)+"/image.png")))<<asked;
+    }
+    ProfileFilterStorage::Bytes bytes;
+    for(const char* name:{"dat-snapshot-primary","dat-snapshot-additional"})EXPECT_EQ(kept,storage->Read(name,&bytes))<<name;
+    owner.reset();task_environment()->RunUntilIdle();
+  }
+}
 TEST_F(ProfileAdBlockServiceTest, ReentrantNativeCloseJoinsThePostEngineDestructionFence) {
   auto input=Memory();auto owner=Create(input->input);ASSERT_TRUE(owner);auto* native=owner->Get();
   bool accepted_ran=false,outer=false,reentered=false;

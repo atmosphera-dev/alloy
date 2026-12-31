@@ -1877,6 +1877,11 @@
       "patch": "brave-core/0372-whole-pages-ask-their-own-context.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0373-no-compiled-copy-in-memory.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

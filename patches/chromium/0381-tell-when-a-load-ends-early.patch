@@ -1,0 +1,122 @@
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -4089,6 +4089,7 @@
+           {SchedulingPolicy::DisableBackForwardCache()});
+     }
+   }
++  const bool was_loading = !IsLoadCompleted();
+   DetachParser();
+   SetParsingState(kFinishedParsing);
+   SetReadyState(kComplete);
+@@ -4096,6 +4097,10 @@
+     load_event_progress_ = kLoadEventCompleted;
+   CancelPendingJavaScriptUrls();
+   http_refresh_scheduler_->Cancel();
++  if (was_loading) {
++    // No load event will tell it.
++    DispatchHandleLoadComplete();
++  }
+ }
+ 
+ DocumentParser* Document::OpenForNavigation(
+--- a/third_party/blink/renderer/core/loader/document_loader.cc
++++ b/third_party/blink/renderer/core/loader/document_loader.cc
+@@ -1527,6 +1527,10 @@
+       FrameLoader::NavigationFinishState::kFailure);
+   DCHECK_EQ(kSentDidFinishLoad, state_);
+   params_ = nullptr;
++  if (!error.IsCancellation() && frame_) {
++    // The document never gets complete, so no load event will tell it.
++    frame_->GetDocument()->DispatchHandleLoadComplete();
++  }
+ }
+ 
+ void DocumentLoader::FinishedLoading(base::TimeTicks finish_time) {
+--- a/third_party/blink/renderer/modules/accessibility/ax_node_object.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_node_object.cc
+@@ -3145,8 +3145,9 @@
+   if (!GetDocument())
+     return false;
+ 
+-  if (!GetDocument()->IsLoadCompleted())
++  if (!AXObjectCacheImpl::HasLoadEnded(*GetDocument())) {
+     return false;
++  }
+ 
+   // Check for a navigation API single-page app navigation in progress.
+   if (auto* window = GetDocument()->domWindow()) {
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
+@@ -49,6 +49,7 @@
+ #include "third_party/blink/renderer/core/display_lock/display_lock_utilities.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+ #include "third_party/blink/renderer/core/dom/document_lifecycle.h"
++#include "third_party/blink/renderer/core/dom/document_parser.h"
+ #include "third_party/blink/renderer/core/dom/dom_node_ids.h"
+ #include "third_party/blink/renderer/core/dom/node_traversal.h"
+ #include "third_party/blink/renderer/core/dom/pseudo_element.h"
+@@ -100,6 +101,7 @@
+ #include "third_party/blink/renderer/core/layout/table/layout_table.h"
+ #include "third_party/blink/renderer/core/layout/table/layout_table_cell.h"
+ #include "third_party/blink/renderer/core/layout/table/layout_table_row.h"
++#include "third_party/blink/renderer/core/loader/document_loader.h"
+ #include "third_party/blink/renderer/core/page/chrome_client.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
+@@ -3433,7 +3435,7 @@
+   // Shync with same constant in CrossPlatformAccessibilityBrowserTest.
+   constexpr int kDelayForDeferredUpdatesAfterPageLoad = 150;
+ 
+-  return GetDocument().IsLoadCompleted()
++  return HasLoadEnded(GetDocument())
+              ? kDelayForDeferredUpdatesAfterPageLoad
+              : kDelayForDeferredUpdatesBeforePageLoad;
+ }
+@@ -3448,7 +3450,7 @@
+   constexpr int kDelayForLocationUpdatesFocused = 75;
+ 
+   // The layout often shifts during the load process.
+-  if (!GetDocument().IsLoadCompleted()) {
++  if (!HasLoadEnded(GetDocument())) {
+     return kDelayForLocationUpdatesNonFocused;
+   }
+ 
+@@ -6917,13 +6919,26 @@
+   }
+ }
+ 
++// static
++bool AXObjectCacheImpl::HasLoadEnded(const Document& document) {
++  if (document.IsLoadCompleted()) {
++    return true;
++  }
++  // When the connection breaks in the middle of a page, its parser is stopped
++  // and the browser sees the load end. The document itself never gets complete.
++  const DocumentParser* parser = document.Parser();
++  const DocumentLoader* loader = document.Loader();
++  return parser && parser->IsStopped() && loader && loader->SentDidFinishLoad();
++}
++
+ void AXObjectCacheImpl::HandleLoadComplete(Document* document) {
+   SCOPED_DISALLOW_LIFECYCLE_TRANSITION();
+ 
+   // TODO(accessibility) Change this to a DCHECK, but that would fail right now
+   // in navigation API tests.
+-  if (!document->IsLoadCompleted())
++  if (!HasLoadEnded(*document)) {
+     return;
++  }
+ 
+   // Popups do not need to fire load start or load complete , because ATs do not
+   // regard popups as documents -- that is an implementation detail of the
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
+@@ -368,6 +368,8 @@
+   void DidHideMenuListPopup(Node*) override;
+   void HandleLoadStart(Document*) override;
+   void HandleLoadComplete(Document*) override;
++  // Whether nothing more of |document| will come, also after an error.
++  static bool HasLoadEnded(const Document& document);
+   void HandleClicked(Node*) override;
+ 
+   void HandleAriaNotification(const Node*,

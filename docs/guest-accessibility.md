@@ -49,11 +49,20 @@ relationships before delivery. Semantic updates larger than one control
 envelope travel in checked parts on the existing ordered extension route and
 are delivered atomically. A missing part or sequence gap invalidates the cached
 model and requests a complete snapshot; deltas cannot leave it permanently
-stale. Apps that reset their own bridge can explicitly call `Resync()`.
+stale.
 An update from a page that does not fit the tree held in the guest is refused, and
 the guest asks for the whole tree again. It never ends the session. Every frame
 answers such a request, also when the next one comes before its answer arrived, and
 also while its page is still loading or after `Stop()` ended the load.
+
+`Resync()` brings two things. At once comes a snapshot of what the guest holds, also
+when the page hangs or its process is gone. It also asks every frame what it shows now,
+and each answer comes as a delta with the whole tree of that frame, also when nothing
+has changed. A frame that hangs answers when it goes on, and its tree stays as it was
+until then. A frame whose process is gone has no tree and does not answer. Elements that
+are still there keep their identity; only the lines of a text (`inlineTextBox`) are new.
+Calls do not add up: the page is asked at most once in 350 ms, and a frame that has not
+answered yet only once more, after its answer. The last call always counts.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
@@ -67,6 +76,19 @@ Deleting a node retires its incarnation even if Chromium reuses its numeric
 ID. Navigation, frame retirement, renderer recovery and closure retire the
 original owners before new actions can be admitted. Reentrant handlers may
 close/release endpoints; closing never authorizes a callback to resurrect one.
+
+## Pages that are still loading
+
+The tree of a page follows its changes from the beginning, also when the load never ends
+because one request hangs. While a page is loading, at least 350 ms lie between two
+updates of a frame; after that it is 150 ms. What changed meanwhile comes with the next
+one. Changes of the focused element, actions and `Resync()` do not wait. A page that
+does not change sends nothing.
+
+When the load has ended, one more update has `loaded: true`: when all is there, after
+`Stop()` or `window.stop()`, and when the connection broke in the middle of the page.
+Chromium does not stop frames from another site together with the page. Such a frame goes
+on loading, and its own tree keeps `loaded: false` until it is done.
 
 ## Coordinates and focus
 

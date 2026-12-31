@@ -55,6 +55,8 @@ class TreeStream {
   // also while the tree is still to come. That is no misfit, and the tree will
   // bring the same data.
   bool IsEarly(const ui::AXUpdatesAndEvents& update) const;
+  // Whether it comes from the page.
+  static bool HasNodes(const ui::AXUpdatesAndEvents& update);
   bool Location(const ui::AXTreeID& id, const ui::AXLocationAndScrollUpdates& update);
   void Remove(const ui::AXTreeID& id);
   void Prune(const std::function<bool(const ui::AXTreeID&)>& owns);

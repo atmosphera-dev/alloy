@@ -17,19 +17,27 @@ def rescale(ticks, source, destination):
     return -rounded if value < 0 else rounded
 
 
+def file_time_us(pts_us, previous_us):
+    """The recorder's RecordingFileTime(): the nearest millisecond, at least one after the last picture."""
+    nearest = (pts_us + 500) // 1000 * 1000
+    return nearest if previous_us is None else max(nearest, previous_us + 1000)
+
+
 def check_frames(ids, supplied, timing, encoder_base, video_base_us, audio_base_us):
     """Join decoded IDs, ordered source receipts and integer mux PTS by frame index."""
     mux_base = Fraction(timing['streams'][0]['time_base'])
     encoder_base = Fraction(encoder_base)
     microsecond = Fraction(1, 1_000_000)
     offset = video_base_us - min(video_base_us, audio_base_us)
-    # video.mkv rounds the microsecond source PTS; the stream-copy input
-    # separately rounds -itsoffset into that input's time base before muxing.
+    # The recorder puts the microsecond source PTS on video.mkv's milliseconds;
+    # the stream-copy input separately rounds -itsoffset into that input's time
+    # base before muxing.
     input_offset = rescale(offset, microsecond, encoder_base)
     frames = timing['frames']
     if not ids or len(ids) != len(supplied) or len(ids) != len(frames):
         raise ValueError('Recording picture count changed during encoding/muxing.')
     previous = -1
+    file_time = None
     max_error = Fraction(0)
     for index, (picture_id, row, frame) in enumerate(zip(ids, supplied, frames)):
         relative = row['ready_app_us'] - video_base_us
@@ -37,7 +45,8 @@ def check_frames(ids, supplied, timing, encoder_base, video_base_us, audio_base_
                 relative <= previous or picture_id != (row['number'] if row['numbered'] else None)):
             raise ValueError(f'Recording source picture identity/order changed at frame {index}.')
         previous = relative
-        encoded = rescale(relative, microsecond, encoder_base)
+        file_time = file_time_us(relative, file_time)
+        encoded = rescale(file_time, microsecond, encoder_base)
         expected = rescale(encoded + input_offset, encoder_base, mux_base)
         pts = int(frame['pts'])
         if pts != expected:

@@ -146,6 +146,9 @@ audio file and final muxer. The lossless RGB encoder keeps every picture at
 native dimensions, including odd widths and heights. A geometry change starts
 a new video segment; its millisecond-aligned base preserves each picture's
 app-admission PTS when FFmpeg joins the segments without re-encoding.
+The file counts whole milliseconds: a picture gets the nearest one, and one
+that would share it with the picture before gets the next. `recorded.jsonl`
+keeps the exact microseconds.
 The recorded audio is source PCM, not the playback sink monitor. Only the live
 audio observation uses that monitor. Final muxing stream-copies both encoded
 video and float PCM with their app-admission offsets; it never re-encodes PCM

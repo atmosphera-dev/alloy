@@ -569,6 +569,33 @@ TEST(GuestReferencePicture, RecordingSelectsNativeGeometryAndPreservesSegmentTic
   EXPECT_TRUE(geometry.NeedsSegment(*odd));
 }
 
+TEST(GuestReferencePicture, RecordingFileTimeIsTheNearestMillisecondAndAdvances) {
+  const auto times = [](std::vector<uint64_t> arrivals) {
+    std::vector<uint64_t> result;
+    std::optional<uint64_t> previous;
+    for (const auto pts : arrivals)
+      result.push_back(*(previous = reference::RecordingFileTime(pts, previous)));
+    return result;
+  };
+  using Times = std::vector<uint64_t>;
+  EXPECT_EQ(times({0, 16499, 33500, 50001}), (Times{0, 16000, 34000, 50000}));
+  // Two pictures of one recording that both got 70 ms.
+  EXPECT_EQ(times({69786, 70445, 87575}), (Times{70000, 71000, 88000}));
+  // A burst is spread out, and later pictures have their own time again.
+  EXPECT_EQ(times({100, 120, 140, 160, 3400, 16700}), (Times{0, 1000, 2000, 3000, 4000, 17000}));
+}
+
+TEST(GuestReferencePicture, RecordingFileTimeAdvancesAcrossSegments) {
+  reference::RecordingGeometry geometry;
+  geometry.BeginSegment({640, 480}, 0);
+  const auto last = reference::RecordingFileTime(166600, 150000);
+  const auto next = reference::RecordingFileTime(167100, last);
+  EXPECT_EQ(geometry.SegmentPts(last), 167000u);
+  geometry.BeginSegment({800, 600}, next);
+  EXPECT_EQ(geometry.base_us(), 168000u);
+  EXPECT_EQ(geometry.SegmentPts(next), 0u);
+}
+
 TEST(GuestReferencePulse, ShutdownWakesBlockedWriteWait) {
   reference::PulseWait<> wait;
   std::promise<void> waiting, returned;

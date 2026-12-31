@@ -63,6 +63,54 @@ class SnapshotTest(unittest.TestCase):
                 self.assertFalse(probe.compiled(self.root, identities))
 
 
+class Events:
+    """An app whose events are all there."""
+    def __init__(self, *events):
+        self.events = [dict(name='view', url='http://site/', status=200, **row) for row in events]
+
+    def wait(self, event, name, matches, after):
+        for row in self.events[after:]:
+            if row['event'] == event and row['name'] == name and matches(row):
+                return row
+        raise probe.Missing(event)
+
+
+class OutcomeTest(unittest.TestCase):
+    ends, loaded = dict(event='loading', loading=False), dict(event='loaded')
+    starts = dict(event='loading', loading=True)
+
+    def outcome(self, *events, **options):
+        return probe.outcome(Events(*events), 'view', 'http://site/', 0, **options)
+
+    def test_a_load_is_open_or_blocked(self):
+        self.assertEqual(self.outcome(self.starts, self.loaded, self.ends), 'open')
+        blocked = dict(event='load-error', error=probe.BLOCKED_BY_CLIENT)
+        self.assertEqual(self.outcome(self.starts, blocked, self.loaded, self.ends), 'blocked')
+
+    def test_a_load_that_starts_again_is_not_over(self):
+        ended = dict(event='load-error', error=probe.ABORTED)
+        self.assertEqual(self.outcome(self.starts, ended, self.ends, self.starts, self.loaded, self.ends), 'open')
+        with self.assertRaises(probe.Missing):
+            self.outcome(self.starts, ended, self.ends)
+        self.assertEqual(self.outcome(self.starts, ended, self.ends, ends=True), 'refused')
+
+
+class TimesOpenedTest(unittest.TestCase):
+    def test_every_reader_counts_once(self):
+        with tempfile.NamedTemporaryFile() as file, tempfile.NamedTemporaryFile() as other:
+            path = Path(file.name)
+            path.write_text('words')
+            path.read_text()
+            with probe.times_opened(path) as opened:
+                self.assertEqual(opened(), 0)
+                for _ in range(3):
+                    path.read_text()
+                Path(other.name).read_text()
+                self.assertEqual(opened(), 3)
+                path.read_text()
+                self.assertEqual(opened(), 4)
+
+
 class CasesTest(unittest.TestCase):
     def test_every_limited_case_exists(self):
         self.assertLessEqual(set(probe.ONLY), set(probe.CASES))

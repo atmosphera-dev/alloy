@@ -29,6 +29,7 @@
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
+#include "include/cef_preference.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_response_filter.h"
@@ -677,6 +678,10 @@ void Perform(const std::string& line) {
         contexts[name].request, static_cast<alloy_adblock_mode_t>(command->GetInt("mode"))));
   } else if (verb == "own-rules") {
     EmitResult("own-rules", name, AlloySetAdBlockCustomFilters(contexts[name].request, text("rules")));
+  } else if (verb == "global-preference") {
+    CefString error;
+    EmitResult("global-preference", name, CefPreferenceManager::GetGlobalPreferenceManager()->SetPreference(
+        text("preference"), command->GetValue("value"), error));
   } else if (verb == "protection") {
     auto protection = AlloyGetEffectiveProtection(contexts[name].request, text("url"), nullptr, nullptr);
     auto fields = Event("protection", name);

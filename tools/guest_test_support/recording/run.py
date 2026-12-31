@@ -14,7 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from guest_test_support.media.client import Client
-from guest_test_support.recording.verify_overlay import SCHEMA, gap_time_us, verify
+from guest_test_support.recording.verify_overlay import MARKER, SCHEMA, gap_time_us, verify
 from workspace import validate_output, workspace_path
 
 FIXTURE = Path(__file__).resolve().parent
@@ -46,6 +46,14 @@ def serve_page():
         finally:
             server.shutdown()
             thread.join()
+
+
+def shows_marker(number):
+    """Whether the recorder's receipt is of a picture with the page's marker.
+
+    Bit i of its number is the pixel at (8 * i + 4) / 3 in the marker's row."""
+    cells = {(8 * index + 4) // 3 // 4: number >> index & 1 for index in range(24)}
+    return sum(cells[bit] << bit for bit in range(8)) == MARKER
 
 
 def app_time():
@@ -135,6 +143,12 @@ class Scenario:
         self.client.wait('overlay-audio-gap', lambda row: row['sequence'] == last, after=cursor)
         self.client.wait('pcm', lambda row: row['sequence'] > last and row['peak'] > 0.1, after=cursor)
 
+    def wait_for_page(self):
+        """The page is ready and its marker is in the recording, not only a picture from before its first paint."""
+        self.client.wait('title', lambda row: row['title'] == 'ready')
+        self.client.wait('recorded-picture', lambda row: shows_marker(row['number']),
+                         missing="No recorded picture shows the page's marker: the page stays blank.")
+
     def exercise(self, url, recording_dir):
         prepared = self.client.wait('prepared')
         if not prepared['media'] or prepared['protection'] != 'data-writes-denied':
@@ -146,8 +160,7 @@ class Scenario:
         self.client.command(f'record {recording_dir}', 'recording', lambda row: row['ok'])
         self.client.send(f'navigate {url}')
         self.client.wait('load', lambda row: row['status'] == 200)
-        ready = self.client.wait('title', lambda row: row['title'] == 'ready')
-        self.client.wait('frame', lambda row: row['document'] == ready['document'])
+        self.wait_for_page()
         self.action('focus')
         self.pointer('down', START_AUDIO)
         attempt = self.pointer('up', START_AUDIO)

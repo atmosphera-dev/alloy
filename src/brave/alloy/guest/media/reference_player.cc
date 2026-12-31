@@ -1166,6 +1166,7 @@ class Player::State {
     std::shared_ptr<const alloy::reference::Picture> current;
     std::vector<uint8_t> packed;
     PictureAdmissionTimeline timeline;
+    std::optional<uint64_t> file_time;
     for (;;) {
       uint64_t wanted = 0;
       {
@@ -1186,12 +1187,13 @@ class Player::State {
       const auto encoded_pixels = PackPicture(*current, *size, packed);
       if (encoded_pixels.empty()) { Fail("recorder-video-copy"); break; }
       const auto code = Inspect(*current);
-      if (video_geometry_.NeedsSegment(*size) && !StartVideoSegment(*size, pts)) {
+      file_time = RecordingFileTime(pts, file_time);
+      if (video_geometry_.NeedsSegment(*size) && !StartVideoSegment(*size, *file_time)) {
         Fail("encoder-start"); break;
       }
       auto delay = recorder_delay_.load();
       if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-      const auto prefix = video_pipe::PicturePrefix(video_geometry_.SegmentPts(pts), encoded_pixels.size());
+      const auto prefix = video_pipe::PicturePrefix(video_geometry_.SegmentPts(*file_time), encoded_pixels.size());
       if (!Write(video_pipe_, prefix.data(), prefix.size()) ||
           !Write(video_pipe_, encoded_pixels.data(), encoded_pixels.size())) { Fail("encoder-pipe"); break; }
       std::ostringstream fields;

@@ -48,13 +48,13 @@ class Client:
                 assert value['event'] not in ('unavailable', 'invalid-command', 'player-error'), value
                 self.events.append(value)
 
-    def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
+    def wait(self, kind, predicate=lambda _: True, after=0, timeout=60, missing=None):
         deadline = time.monotonic() + timeout
         while True:
             for value in self.events[after:]:
                 if value['event'] == kind and predicate(value):
                     return value
-            assert time.monotonic() < deadline, (kind, self.events[-10:])
+            assert time.monotonic() < deadline, missing or (kind, self.events[-10:])
             self.pump(0.1)
 
     def run_for(self, seconds):

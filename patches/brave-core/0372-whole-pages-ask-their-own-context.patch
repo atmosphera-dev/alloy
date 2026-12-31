@@ -1,0 +1,398 @@
+--- a/browser/brave_content_browser_client.cc
++++ b/browser/brave_content_browser_client.cc
+@@ -25,6 +25,7 @@
+ #include "brave/browser/brave_browser_features.h"
+ #include "brave/browser/brave_browser_main_extra_parts.h"
+ #include "brave/browser/brave_browser_process.h"
++#include "brave/browser/brave_shields/profile_adblock_service_factory.h"
+ #include "brave/browser/brave_search/backup_results_navigation_throttle.h"
+ #include "brave/browser/brave_search/backup_results_service_factory.h"
+ #include "brave/browser/brave_shields/brave_shields_settings_service_factory.h"
+@@ -1585,8 +1586,7 @@ void BraveContentBrowserClient::CreateThrottlesForNavigation(
+       HostContentSettingsMapFactory::GetForProfile(context);
+   if (host_content_settings_map) {
+     brave_shields::DomainBlockNavigationThrottle::MaybeCreateAndAdd(
+-        registry, g_brave_browser_process->ad_block_service(),
+-        g_brave_browser_process->ad_block_service()->custom_filters_provider(),
++        registry, brave_shields::AdBlockServiceLease(*context).Getter(),
+         EphemeralStorageServiceFactory::GetForContext(context),
+         host_content_settings_map, g_browser_process->GetApplicationLocale());
+   }
+--- a/browser/download/BUILD.gn
++++ b/browser/download/BUILD.gn
+@@ -26,8 +26,9 @@ source_set("chromium_impl") {
+   sources = [ "background_download_service_factory.cc" ]
+   deps = [
+     "//base",
+-    "//brave/browser:browser_process",
++    "//brave/browser/brave_shields",
+     "//brave/components/brave_shields/content/browser",
++    "//content/public/browser",
+   ]
+ }
+ 
+--- a/browser/download/background_download_service_factory.cc
++++ b/browser/download/background_download_service_factory.cc
+@@ -3,14 +3,18 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+  * You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-#include "brave/browser/brave_browser_process.h"
++#include "base/memory/weak_ptr.h"
++#include "brave/browser/brave_shields/profile_adblock_service_factory.h"
+ #include "brave/components/brave_shields/content/browser/ad_block_service.h"
++#include "content/public/browser/browser_context.h"
+ 
+ namespace brave_shields {
+ 
+-AdBlockSubscriptionServiceManager* GetAdBlockSubscriptionServiceManager() {
+-  return g_brave_browser_process->ad_block_service()
+-      ->subscription_service_manager();
++AdBlockSubscriptionServiceManager* GetAdBlockSubscriptionServiceManager(
++    base::WeakPtr<content::BrowserContext> context) {
++  AdBlockService* service =
++      context ? AdBlockServiceForContext(*context) : nullptr;
++  return service ? service->subscription_service_manager() : nullptr;
+ }
+ 
+ }  // namespace brave_shields
+--- a/browser/webcompat_reporter/webcompat_reporter_service_delegate.cc
++++ b/browser/webcompat_reporter/webcompat_reporter_service_delegate.cc
+@@ -28,13 +28,13 @@ WebcompatReporterServiceDelegateImpl::WebcompatReporterServiceDelegateImpl(
+     PrefService& local_state,
+     const std::string& application_locale,
+     component_updater::ComponentUpdateService* component_update_service,
+-    brave_shields::AdBlockService* adblock_service,
++    base::RepeatingCallback<brave_shields::AdBlockService*()> adblock_service,
+     scoped_refptr<HostContentSettingsMap> host_content_settings_map,
+     scoped_refptr<content_settings::CookieSettings> content_settings)
+     : WebcompatReporterServiceDelegateBase(component_update_service),
+       local_state_(local_state),
+       application_locale_(application_locale),
+-      adblock_service_(adblock_service),
++      adblock_service_(std::move(adblock_service)),
+       host_content_settings_map_(std::move(host_content_settings_map)),
+       cookie_settings_(content_settings) {}
+ 
+@@ -43,13 +43,14 @@ WebcompatReporterServiceDelegateImpl::~WebcompatReporterServiceDelegateImpl() =
+ 
+ std::optional<std::vector<std::string>>
+ WebcompatReporterServiceDelegateImpl::GetAdblockFilterListNames() const {
+-  if (!adblock_service_) {
++  brave_shields::AdBlockService* adblock_service = adblock_service_.Run();
++  if (!adblock_service) {
+     return std::nullopt;
+   }
+ 
+   std::vector<std::string> ad_block_list_names;
+   brave_shields::AdBlockComponentServiceManager* service_manager =
+-      adblock_service_->component_service_manager();
++      adblock_service->component_service_manager();
+   CHECK(service_manager);
+   for (const brave_shields::FilterListCatalogEntry& entry :
+        service_manager->GetFilterListCatalog()) {
+--- a/browser/webcompat_reporter/webcompat_reporter_service_delegate.h
++++ b/browser/webcompat_reporter/webcompat_reporter_service_delegate.h
+@@ -9,7 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
+-#include "base/memory/raw_ptr.h"
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "brave/components/webcompat_reporter/browser/webcompat_reporter_service_delegate_base.h"
+@@ -31,7 +31,7 @@ class WebcompatReporterServiceDelegateImpl
+       PrefService& local_state,
+       const std::string& application_locale,
+       component_updater::ComponentUpdateService* component_update_service,
+-      brave_shields::AdBlockService* adblock_service,
++      base::RepeatingCallback<brave_shields::AdBlockService*()> adblock_service,
+       scoped_refptr<HostContentSettingsMap> host_content_settings_map,
+       scoped_refptr<content_settings::CookieSettings> content_settings);
+   WebcompatReporterServiceDelegateImpl(
+@@ -52,7 +52,9 @@ class WebcompatReporterServiceDelegateImpl
+  private:
+   const raw_ref<PrefService> local_state_;
+   const std::string application_locale_;
+-  const raw_ptr<brave_shields::AdBlockService> adblock_service_;
++  // The service of the profile, null once that is gone.
++  const base::RepeatingCallback<brave_shields::AdBlockService*()>
++      adblock_service_;
+   scoped_refptr<HostContentSettingsMap> host_content_settings_map_;
+   scoped_refptr<content_settings::CookieSettings> cookie_settings_;
+ };
+--- a/browser/webcompat_reporter/webcompat_reporter_service_factory.cc
++++ b/browser/webcompat_reporter/webcompat_reporter_service_factory.cc
+@@ -10,7 +10,7 @@
+ 
+ #include "base/check.h"
+ #include "base/no_destructor.h"
+-#include "brave/browser/brave_browser_process.h"
++#include "brave/browser/brave_shields/profile_adblock_service_factory.h"
+ #include "brave/browser/webcompat_reporter/webcompat_reporter_service_delegate.h"
+ #include "brave/components/webcompat_reporter/browser/webcompat_reporter_service.h"
+ #include "chrome/browser/browser_process.h"
+@@ -78,7 +78,7 @@ WebcompatReporterServiceFactory::BuildServiceInstanceForBrowserContext(
+       std::make_unique<WebcompatReporterServiceDelegateImpl>(
+           *local_state, g_browser_process->GetApplicationLocale(),
+           g_browser_process->component_updater(),
+-          g_brave_browser_process->ad_block_service(),
++          brave_shields::AdBlockServiceLease(*context).Getter(),
+           HostContentSettingsMapFactory::GetForProfile(context),
+           CookieSettingsFactory::GetForProfile(
+               Profile::FromBrowserContext(context))),
+--- a/chromium_src/chrome/browser/download/background_download_service_factory.cc
++++ b/chromium_src/chrome/browser/download/background_download_service_factory.cc
+@@ -6,16 +6,20 @@
+ #include "chrome/browser/download/background_download_service_factory.h"
+ 
+ #include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
+ #include "brave/components/brave_shields/content/browser/ad_block_subscription_download_client.h"
+ #include "chrome/browser/download/deferred_client_wrapper.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "components/download/content/factory/download_service_factory_helper.h"
+ #include "components/download/public/background_service/background_download_service.h"
+ #include "components/download/public/task/task_scheduler.h"
++#include "content/public/browser/browser_context.h"
+ 
+ namespace brave_shields {
+ class AdBlockSubscriptionServiceManager;
+ // Defined in //brave/browser/download:chromium_impl.
+-AdBlockSubscriptionServiceManager* GetAdBlockSubscriptionServiceManager();
++AdBlockSubscriptionServiceManager* GetAdBlockSubscriptionServiceManager(
++    base::WeakPtr<content::BrowserContext> context);
+ }  // namespace brave_shields
+ 
+ namespace {
+@@ -24,7 +28,8 @@ std::unique_ptr<download::Client> CreateAdBlockSubscriptionDownloadClient(
+     Profile* profile) {
+   return std::make_unique<brave_shields::AdBlockSubscriptionDownloadClient>(
+       base::BindRepeating(
+-          &brave_shields::GetAdBlockSubscriptionServiceManager));
++          &brave_shields::GetAdBlockSubscriptionServiceManager,
++          static_cast<content::BrowserContext*>(profile)->GetWeakPtr()));
+ }
+ 
+ }  // namespace
+--- a/components/brave_shields/content/browser/domain_block_controller_client.cc
++++ b/components/brave_shields/content/browser/domain_block_controller_client.cc
+@@ -5,7 +5,10 @@
+ 
+ #include "brave/components/brave_shields/content/browser/domain_block_controller_client.h"
+ 
++#include <utility>
++
+ #include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
++#include "brave/components/brave_shields/content/browser/ad_block_service.h"
+ #include "brave/components/brave_shields/content/browser/domain_block_tab_storage.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/security_interstitials/content/settings_page_helper.h"
+@@ -29,7 +32,7 @@ DomainBlockControllerClient::GetMetricsHelper(const GURL& url) {
+ DomainBlockControllerClient::DomainBlockControllerClient(
+     content::WebContents* web_contents,
+     const GURL& request_url,
+-    AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++    base::RepeatingCallback<AdBlockService*()> ad_block_service,
+     ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+     PrefService* prefs,
+     const std::string& locale)
+@@ -41,7 +44,7 @@ DomainBlockControllerClient::DomainBlockControllerClient(
+           GURL("about:blank") /* default_safe_page */,
+           nullptr /* settings_page_helper */),
+       request_url_(request_url),
+-      ad_block_custom_filters_provider_(ad_block_custom_filters_provider),
++      ad_block_service_(std::move(ad_block_service)),
+       ephemeral_storage_service_(ephemeral_storage_service),
+       dont_warn_again_(false) {}
+ 
+@@ -56,7 +59,10 @@ void DomainBlockControllerClient::Proceed() {
+       DomainBlockTabStorage::GetOrCreate(web_contents());
+   tab_storage->SetIsProceeding(true);
+   if (dont_warn_again_) {
+-    ad_block_custom_filters_provider_->CreateSiteExemption(request_url_.host());
++    if (AdBlockService* ad_block_service = ad_block_service_.Run()) {
++      ad_block_service->custom_filters_provider()->CreateSiteExemption(
++          request_url_.host());
++    }
+   }
+ 
+   if (!dont_warn_again_ && ephemeral_storage_service_) {
+--- a/components/brave_shields/content/browser/domain_block_controller_client.h
++++ b/components/brave_shields/content/browser/domain_block_controller_client.h
+@@ -9,6 +9,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "components/security_interstitials/content/security_interstitial_controller_client.h"
+@@ -28,7 +29,7 @@ class EphemeralStorageService;
+ 
+ namespace brave_shields {
+ 
+-class AdBlockCustomFiltersProvider;
++class AdBlockService;
+ 
+ class DomainBlockControllerClient
+     : public security_interstitials::SecurityInterstitialControllerClient {
+@@ -39,7 +40,7 @@ class DomainBlockControllerClient
+   DomainBlockControllerClient(
+       content::WebContents* web_contents,
+       const GURL& request_url,
+-      AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++      base::RepeatingCallback<AdBlockService*()> ad_block_service,
+       ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+       PrefService* prefs,
+       const std::string& locale);
+@@ -60,8 +61,8 @@ class DomainBlockControllerClient
+   void On1PESState(bool can_enable_1pes);
+ 
+   const GURL request_url_;
+-  raw_ptr<AdBlockCustomFiltersProvider> ad_block_custom_filters_provider_ =
+-      nullptr;
++  // The page can stay open longer than the service of its context.
++  const base::RepeatingCallback<AdBlockService*()> ad_block_service_;
+   raw_ptr<ephemeral_storage::EphemeralStorageService>
+       ephemeral_storage_service_ = nullptr;
+   bool dont_warn_again_;
+--- a/components/brave_shields/content/browser/domain_block_navigation_throttle.cc
++++ b/components/brave_shields/content/browser/domain_block_navigation_throttle.cc
+@@ -116,14 +116,10 @@ namespace brave_shields {
+ // static
+ void DomainBlockNavigationThrottle::MaybeCreateAndAdd(
+     content::NavigationThrottleRegistry& registry,
+-    AdBlockService* ad_block_service,
+-    AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++    AdBlockServiceGetter ad_block_service,
+     ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+     HostContentSettingsMap* content_settings,
+     const std::string& locale) {
+-  if (!ad_block_service || !ad_block_custom_filters_provider) {
+-    return;
+-  }
+   if (!base::FeatureList::IsEnabled(
+           brave_shields::features::kBraveDomainBlock)) {
+     return;
+@@ -133,20 +129,18 @@ void DomainBlockNavigationThrottle::MaybeCreateAndAdd(
+     return;
+   }
+   registry.AddThrottle(std::make_unique<DomainBlockNavigationThrottle>(
+-      registry, ad_block_service, ad_block_custom_filters_provider,
++      registry, std::move(ad_block_service),
+       ephemeral_storage_service, content_settings, locale));
+ }
+ 
+ DomainBlockNavigationThrottle::DomainBlockNavigationThrottle(
+     content::NavigationThrottleRegistry& registry,
+-    AdBlockService* ad_block_service,
+-    AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++    AdBlockServiceGetter ad_block_service,
+     ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+     HostContentSettingsMap* content_settings,
+     const std::string& locale)
+     : content::NavigationThrottle(registry),
+-      ad_block_service_(ad_block_service),
+-      ad_block_custom_filters_provider_(ad_block_custom_filters_provider),
++      ad_block_service_(std::move(ad_block_service)),
+       ephemeral_storage_service_(ephemeral_storage_service),
+       content_settings_(content_settings),
+       locale_(locale) {
+@@ -187,11 +181,17 @@ DomainBlockNavigationThrottle::WillStartRequest() {
+   }
+ 
+   // Otherwise, call the ad block service on a task runner to determine whether
+-  // this domain should be blocked.
+-  ad_block_service_->AsyncCallAndReplyWithResult<BlockResult>(
+-      base::BindOnce(&ShouldBlockDomainOnTaskRunner, request_url),
+-      base::BindOnce(&DomainBlockNavigationThrottle::OnShouldBlockDomain,
+-                     weak_ptr_factory_.GetWeakPtr(), domain_blocking_type));
++  // this domain should be blocked. A context without its service is closing, and
++  // its requests are refused, too. Nobody else's rules decide for it.
++  AdBlockService* ad_block_service = ad_block_service_.Run();
++  if (!ad_block_service ||
++      !ad_block_service->AsyncCallAndReplyWithResult<BlockResult>(
++          base::BindOnce(&ShouldBlockDomainOnTaskRunner, request_url),
++          base::BindOnce(&DomainBlockNavigationThrottle::OnShouldBlockDomain,
++                         weak_ptr_factory_.GetWeakPtr(),
++                         domain_blocking_type))) {
++    return {content::NavigationThrottle::CANCEL, net::ERR_ABORTED};
++  }
+ 
+   // Since the call to the ad block service is asynchronous, we defer the final
+   // decision of whether to allow or block this navigation. The callback from
+@@ -219,6 +219,13 @@ DomainBlockNavigationThrottle::WillProcessResponse() {
+ void DomainBlockNavigationThrottle::OnShouldBlockDomain(
+     DomainBlockingType domain_blocking_type,
+     BlockResult block_result) {
++  // A service that closed meanwhile answers without its lists.
++  if (!ad_block_service_.Run()) {
++    CancelDeferredNavigation(
++        {content::NavigationThrottle::CANCEL, net::ERR_ABORTED});
++    return;
++  }
++
+   const bool should_block = block_result.should_block;
+   const GURL new_url(block_result.new_url);
+ 
+@@ -264,7 +271,7 @@ void DomainBlockNavigationThrottle::ShowInterstitial() {
+   // The controller client implements the actual logic to "go back" or "proceed"
+   // from the interstitial.
+   auto controller_client = std::make_unique<DomainBlockControllerClient>(
+-      web_contents, request_url, ad_block_custom_filters_provider_,
++      web_contents, request_url, ad_block_service_,
+       ephemeral_storage_service_, pref_service, locale_);
+ 
+   // This handles populating the HTML template of the interstitial page with
+--- a/components/brave_shields/content/browser/domain_block_navigation_throttle.h
++++ b/components/brave_shields/content/browser/domain_block_navigation_throttle.h
+@@ -8,6 +8,7 @@
+ 
+ #include <string>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "brave/components/brave_shields/core/browser/brave_shields_utils.h"
+@@ -23,15 +24,15 @@ class EphemeralStorageService;
+ namespace brave_shields {
+ 
+ class AdBlockService;
+-class AdBlockCustomFiltersProvider;
+ 
+ class DomainBlockNavigationThrottle : public content::NavigationThrottle {
+  public:
+   struct BlockResult;
++  // The service of the page's own context, null once that is gone.
++  using AdBlockServiceGetter = base::RepeatingCallback<AdBlockService*()>;
+   explicit DomainBlockNavigationThrottle(
+       content::NavigationThrottleRegistry& registry,
+-      AdBlockService* ad_block_service,
+-      AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++      AdBlockServiceGetter ad_block_service,
+       ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+       HostContentSettingsMap* content_settings,
+       const std::string& locale);
+@@ -43,8 +44,7 @@ class DomainBlockNavigationThrottle : public content::NavigationThrottle {
+ 
+   static void MaybeCreateAndAdd(
+       content::NavigationThrottleRegistry& registry,
+-      AdBlockService* ad_block_service,
+-      AdBlockCustomFiltersProvider* ad_block_custom_filters_provider,
++      AdBlockServiceGetter ad_block_service,
+       ephemeral_storage::EphemeralStorageService* ephemeral_storage_service,
+       HostContentSettingsMap* content_settings,
+       const std::string& locale);
+@@ -65,9 +65,7 @@ class DomainBlockNavigationThrottle : public content::NavigationThrottle {
+   void On1PESState(bool is_1pes_enabled);
+   void RestartNavigation(const GURL& url);
+ 
+-  const raw_ptr<AdBlockService> ad_block_service_ = nullptr;
+-  const raw_ptr<AdBlockCustomFiltersProvider>
+-      ad_block_custom_filters_provider_ = nullptr;
++  const AdBlockServiceGetter ad_block_service_;
+   const raw_ptr<ephemeral_storage::EphemeralStorageService>
+       ephemeral_storage_service_ = nullptr;
+   const raw_ptr<HostContentSettingsMap> content_settings_ = nullptr;

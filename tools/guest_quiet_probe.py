@@ -254,8 +254,12 @@ def sound(app, base, seconds, rounds):
     app.must('leave')
 
     def held():
-        return (sum(len(list((Path('/proc') / str(pid) / 'fd').iterdir())) for pid in [root, *descendants(root)]
-                    if (Path('/proc') / str(pid)).exists()), len(threads(root)))
+        """Handles of all processes, and threads but for those of the page and of
+        Chromium's pools, which grow with their work up to a limit and stay."""
+        handles = sum(len(list((Path('/proc') / str(pid) / 'fd').iterdir()))
+                      for pid in [root, *descendants(root)] if (Path('/proc') / str(pid)).exists())
+        return handles, sum(role != 'renderer' and not name.startswith('ThreadPool')
+                            for role, name, *_ in threads(root).values())
     counts = []
     for number in range(rounds):
         app.must('listen')

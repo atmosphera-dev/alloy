@@ -6,19 +6,12 @@
 #include <limits>
 #include "base/check.h"
 #include "base/check_op.h"
-#include "base/feature_list.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/notreached.h"
 #include "base/task/sequenced_task_runner.h"
-#include "brave/components/brave_shields/core/common/features.h"
 namespace brave_shields {
-AdBlockFiltersProviderManager::AdBlockFiltersProviderManager()
-    : AdBlockFiltersProviderManager(base::FeatureList::IsEnabled(features::kAdblockDATCache)) {}
-AdBlockFiltersProviderManager::AdBlockFiltersProviderManager(bool use_dat_cache) {
-  suppress_default_engine_startup_change_notification_=use_dat_cache;
-  suppress_additional_engine_startup_change_notification_=suppress_default_engine_startup_change_notification_;
-}
+AdBlockFiltersProviderManager::AdBlockFiltersProviderManager()=default;
 AdBlockFiltersProviderManager::~AdBlockFiltersProviderManager()=default;
 void AdBlockFiltersProviderManager::InvalidateLoads(bool which) {
   for(auto it=pending_.begin();it!=pending_.end();) {
@@ -39,8 +32,7 @@ void AdBlockFiltersProviderManager::MaybeNotifyObserver(AdBlockFiltersProvider::
   if(AreAllProvidersInitialized(which))observer.OnChanged(which);
 }
 void AdBlockFiltersProviderManager::ForceNotifyObserver(AdBlockFiltersProvider::Observer& observer,bool which) {
-  if(MaybeConsumeEngineStartupChangeNotification(which))return;
-  if(AreAllProvidersInitialized(which))observer.OnChanged(which);
+  MaybeNotifyObserver(observer,which);
 }
 std::string AdBlockFiltersProviderManager::GetNameForDebugging(){return "AdBlockFiltersProviderManager";}
 const base::flat_set<raw_ptr<AdBlockFiltersProvider>>& AdBlockFiltersProviderManager::GetProviders(bool which) const {
@@ -48,13 +40,9 @@ const base::flat_set<raw_ptr<AdBlockFiltersProvider>>& AdBlockFiltersProviderMan
 }
 void AdBlockFiltersProviderManager::OnChanged(bool which) {
   InvalidateLoads(which);
-  if(!AreAllProvidersInitialized(which))return;
-  if(MaybeConsumeEngineStartupChangeNotification(which))return;
-  NotifyObservers(which);
-}
-bool AdBlockFiltersProviderManager::MaybeConsumeEngineStartupChangeNotification(bool which) {
-  auto& suppressed=which ? suppress_default_engine_startup_change_notification_ : suppress_additional_engine_startup_change_notification_;
-  if(suppressed){suppressed=false;return true;}return false;
+  // Every load before is revoked now. So this must never be swallowed, or
+  // nothing loads again.
+  if(AreAllProvidersInitialized(which))NotifyObservers(which);
 }
 bool AdBlockFiltersProviderManager::AreAllProvidersInitialized(bool which) const {
   const auto& providers=GetProviders(which);if(providers.empty())return false;

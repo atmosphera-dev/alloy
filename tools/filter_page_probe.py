@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """What filter lists do to real pages of regular views: advertisements that are in the
 page from its beginning or come later stay hidden, on the first page of a view as on
-every other one, and a redirect through a tracker goes straight to its target."""
+every other one, on every start of the app, and a redirect through a tracker goes
+straight to its target."""
 import argparse
 from contextlib import contextmanager, suppress
 import fcntl
+from functools import partial
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -27,7 +30,8 @@ REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
 SUPPORT = REPO / 'tools/guest_test_support'
 DATA = REPO / 'tools/testdata/alloy-data'
-MODES = ('default', 'stateless', 'memory', 'encrypted')
+# Without a folder for its profile the default context keeps nothing on the disk.
+MODES = ('default', 'disk', 'stateless', 'memory', 'encrypted')
 SITE, OTHER, ADS = 'news.localhost', 'shop.localhost', 'adserver.localhost'
 WRAPPER, TARGET = 'wrapper.localhost', 'target.localhost'
 AGGRESSIVE, STANDARD, ALLOW = range(3)
@@ -197,6 +201,180 @@ def early_page(mode, root, start, port, asked, data):
     app.quit()
 
 
+def open_page(app, mode, root, port, before_view=lambda: None):
+    app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
+    before_view()
+    app.send('view', 'view', context='context', url=f'http://{SITE}:{port}/first', folder='/nowhere')
+
+
+def opened(app, what):
+    try:
+        app.wait('loaded', 'view')
+    except Missing:
+        raise AssertionError(f'{what}: the page waits forever') from None
+
+
+def blocked(app, port, path):
+    after = len(app.events)
+    app.send('script', 'view', code=f"fetch('http://{ADS}:{port}/x{path}', {{mode: 'no-cors'}}).then("
+             f"() => console.log('{path} no'), () => console.log('{path} yes'))")
+    return app.wait('console', 'view', lambda row: row['text'].startswith(f'{path} '), after)['text'].endswith('yes')
+
+
+# A compiled engine in a file: what it is, what it was made from, the sum of the engine, the engine.
+MAGIC, IDENTITY, SUM = b'AlloyDATSnapshot1', 64, 32
+
+
+def snapshot_identity(body):
+    """The identity of a whole snapshot, None for anything else."""
+    start = len(MAGIC) + IDENTITY
+    whole = body.startswith(MAGIC) and len(body) > start + SUM and (
+        hashlib.sha256(body[start + SUM:]).digest() == body[start:start + SUM])
+    return body[len(MAGIC):start] if whole else None
+
+
+def snapshots(root):
+    """Every compiled engine below the folder. A file that was written again is another one."""
+    found = {}
+    for path in root.rglob('engine[01].snapshot'):
+        with suppress(FileNotFoundError):
+            found[path] = (path.stat().st_ino, path.stat().st_mtime_ns, snapshot_identity(path.read_bytes()))
+    return found
+
+
+def compiled(root, identities=None):
+    found = {path: identity for path, (_, _, identity) in snapshots(root).items()}
+    return len(found) == 2 and all(found.values()) and identities in (None, found)
+
+
+def every_start(mode, root, start, port, asked, data, cached=True):
+    """Each start of an app with the same profile and the same lists shows the same clean page.
+    A profile on the disk compiles its lists only once."""
+    kept = None
+    for number in (1, 2, 3):
+        app = start()
+        open_page(app, mode, root, port)
+        opened(app, f'start {number}')
+        left = shown(app, 'view', list(ADVERTS))
+        assert not left, (number, left)
+        assert blocked(app, port, '/blocked') and not blocked(app, port, '/allowed'), number
+        if mode == 'disk' and cached:
+            if kept is None:
+                until(lambda: compiled(root), 'the compiled lists were never stored')
+                kept = snapshots(root)
+            time.sleep(1)  # Whoever writes began before the page was answered.
+        app.quit()
+        assert snapshots(root) == (kept or {}), (number, kept, snapshots(root))
+
+
+def changed_lists(mode, root, start, port, asked, data):
+    """An app that ships other lists than at its last start gets what these say, and nothing of the old ones."""
+    text, = (data / 'lists/components').glob('*/list.txt')
+    for number, new in enumerate((False, True, True), 1):
+        if new:
+            text.write_text(RULES.replace('###IdAd\n', '').replace('/blocked', '/later'))
+        app = start()
+        open_page(app, mode, root, port)
+        opened(app, f'start {number}')
+        left = shown(app, 'view', [name for name in ADVERTS if name != 'id' or not new])
+        assert not left, (number, left)
+        assert not new or ask(app, 'view', 'shown(document)')['id'], number
+        found = [path for path in ('/blocked', '/later') if blocked(app, port, path)]
+        assert found == ['/later' if new else '/blocked'], (number, found)
+        if mode == 'disk':
+            until(lambda: compiled(root), 'the compiled lists were never stored')
+        app.quit()
+
+
+def change_byte(place):
+    def change(path):
+        body = bytearray(path.read_bytes())
+        body[place] ^= 1
+        path.write_bytes(body)
+    return change
+
+
+def leave_old_cache(path):
+    """What Alloy up to 0.3.5 left there."""
+    path.with_suffix('.dat').write_bytes(b'compiled from other lists')
+    path.unlink()
+
+
+DAMAGED = {
+    'cut': lambda path: path.write_bytes(path.read_bytes()[:-1]),
+    'a flipped byte': change_byte(-1),
+    'another identity': change_byte(len(MAGIC)),
+    'empty': lambda path: path.write_bytes(b''),
+    'gone': Path.unlink,
+    'an old cache': leave_old_cache,
+}
+
+
+def damaged_cache(mode, root, start, port, asked, data):
+    """Whatever is wrong with the compiled lists: they are compiled again, and the page is clean."""
+    def look(name):
+        app = start()
+        open_page(app, mode, root, port)
+        opened(app, name)
+        left = shown(app, 'view', list(ADVERTS))
+        assert not left and blocked(app, port, '/blocked'), (name, left)
+        return app
+    app = look('good')
+    until(lambda: compiled(root), 'the compiled lists were never stored')
+    app.quit()
+    identities = {path: identity for path, (_, _, identity) in snapshots(root).items()}
+    for name, damage in DAMAGED.items():
+        for path in identities:
+            damage(path)
+        assert not compiled(root, identities), name
+        app = look(name)
+        until(lambda: compiled(root, identities), f'{name}: the lists were not stored again')
+        app.quit()
+        assert not list(root.rglob('engine[01].dat')), name
+    folder, = {path.parent for path in identities}
+    for path in identities:
+        path.unlink()
+    folder.chmod(0o500)
+    try:
+        look('folder not writable').quit()
+        assert not snapshots(root)
+    finally:
+        folder.chmod(0o700)
+
+
+def own_rules(mode, root, start, port, asked, data):
+    """The last rules of the user apply, also if they change before and while the lists are read for the first time."""
+    def choose(app, path):
+        app.ask('own-rules', 'context', 'own-rules', rules=f'||{ADS}^*{path}')
+
+    def only(app, path):
+        until(lambda: blocked(app, port, path), f'{path} never applied')
+        found = [each for each in ('/one', '/two', '/three', '/four') if blocked(app, port, each)]
+        assert found == [path], found
+    text, = (data / 'lists/components').glob('*/list.txt')
+    with held_back(text) as awaited:
+        app = start()
+        open_page(app, mode, root, port, lambda: choose(app, '/one'))
+        until(awaited, 'nobody reads the lists')
+        choose(app, '/two')
+        choose(app, '/three')
+    opened(app, 'first start')
+    only(app, '/three')
+    app.quit()
+    if mode != 'encrypted':
+        return
+    app = start()
+    open_page(app, mode, root, port)
+    opened(app, 'second start')
+    assert blocked(app, port, '/three'), 'the first page of the next start goes without the rules'
+    app.quit()
+    app = start()
+    open_page(app, mode, root, port, lambda: choose(app, '/four'))
+    opened(app, 'third start')
+    only(app, '/four')
+    app.quit()
+
+
 BROKEN = {
     'no list': lambda lists: next(lists.glob('components/*/list.txt')).unlink(),
     'no catalog': lambda lists: (lists / 'catalog/list_catalog.json').unlink(),
@@ -292,8 +470,15 @@ def judge(case, mode, root, app, port, asked, restart):
     return result
 
 
-STARTS = {'early-page': early_page, 'broken-lists': broken_lists}  # They start the app themselves.
-CASES = ('adverts', 'mode', 'redirect', *(name + cache for name in STARTS for cache in ('', '-uncached')))
+# They start the app themselves.
+STARTS = {'early-page': early_page, 'broken-lists': broken_lists, 'every-start': every_start,
+          'changed-lists': changed_lists, 'damaged-cache': damaged_cache, 'own-rules': own_rules}
+# An app can switch off the copy of the lists that the engine keeps in a profile.
+UNCACHED = {'early-page-uncached': early_page, 'broken-lists-uncached': broken_lists,
+            'every-start-uncached': partial(every_start, cached=False)}
+CASES = ('adverts', 'mode', 'redirect', *STARTS, *UNCACHED)
+# Only these contexts have compiled lists in plain files, and rules that the app can change.
+ONLY = {'damaged-cache': ('disk',), 'own-rules': ('memory', 'encrypted')}
 
 
 def run_case(context, mode, case):
@@ -306,12 +491,12 @@ def run_case(context, mode, case):
         with site_server() as (port, asked):
             def start():
                 nonlocal app
-                # An app can switch off the copy of the lists that the engine keeps in a profile.
-                switches = ['--disable-features=AdblockDATCache'] if case.endswith('-uncached') else []
+                switches = ['--disable-features=AdblockDATCache'] if case in UNCACHED else []
                 app = App(context['binary'], context['library'], root,
-                          switches=[f'--alloy-data-dir={data}', *switches])
+                          switches=[f'--alloy-data-dir={data}', *switches],
+                          extra={'PROBE_PROFILE_ON_DISK': str(root / 'app/regular')} if mode == 'disk' else None)
                 return app
-            run = STARTS.get(case.removesuffix('-uncached'))
+            run = {**STARTS, **UNCACHED}.get(case)
             row.update(pass_=True, detail=run(mode, root, start, port, asked, data) if run
                        else judge(case, mode, root, start(), port, asked, start))
     except Exception as error:
@@ -352,7 +537,9 @@ def main():
         validate_output(WORK, library, REPO)
         compile_consumer(source, library / 'alloy_filter_page_probe', library, evidence)
     context = dict(binary=library / 'alloy_filter_page_probe', library=library, evidence=evidence)
-    rows = [run_case(context, mode, case) for case in args.case or CASES for mode in args.mode or MODES]
+    rows = [run_case(context, mode, case) for case in args.case or CASES for mode in args.mode or MODES
+            if mode in ONLY.get(case, MODES)]
+    assert rows, 'no such case in this mode'
     (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
     failed = [row for row in rows if not row['pass_']]
     print(f'{len(rows) - len(failed)} passed, {len(failed)} failed', flush=True)

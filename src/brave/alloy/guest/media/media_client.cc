@@ -244,7 +244,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return CurrentLocked(capture);
   }
   void CompleteStart(uint64_t capture, ProviderResult result) {
-    if (result != ProviderResult::kOk && Current(capture)) Unavailable();
+    if (result != ProviderResult::kOk) Unavailable(capture);
   }
   // The guest has ended the native capture. A start since then has taken over.
   void CompleteStop(uint64_t capture, uint64_t dropped) {
@@ -266,14 +266,23 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   void TakeHandlerLocked() {
     if (next_handler_) handler_ = std::exchange(next_handler_, nullptr);
   }
-  void Unavailable() {
+  // A fault of |capture| is told only while that is the capture of now, also after
+  // it has waited. Without one it is a fault of the connection.
+  void Unavailable(std::optional<uint64_t> capture = std::nullopt) {
     std::lock_guard lock(mutex_);
-    if (retired_) return;
-    if (unavailable_queued_) return;
-    unavailable_queued_ = true;
+    if (retired_ || (capture && !CurrentLocked(*capture))) return;
+    const bool queued = connection_fault_ || capture_fault_;
+    if (capture) capture_fault_ = capture;
+    else connection_fault_ = true;
+    if (queued) return;
     tasks_.push_back([this] {
-      { std::lock_guard guard(mutex_); unavailable_queued_ = false; }
-      handler_->OnUnavailable();
+      bool tell;
+      {
+        std::lock_guard guard(mutex_);
+        const auto fault = std::exchange(capture_fault_, std::nullopt);
+        tell = std::exchange(connection_fault_, false) || (fault && CurrentLocked(*fault));
+      }
+      if (tell) handler_->OnUnavailable();
     });
     cv_.notify_one();
   }
@@ -287,7 +296,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   // A fault of a capture that has ended is for nobody.
   void Refuse(const PcmInfo& info) {
     Released(info);
-    if (Current(PcmCapture(info.token))) Unavailable();
+    Unavailable(PcmCapture(info.token));
   }
   void Accept(Owner owner, const std::string& description, stream::Resource* resource) {
     PcmInfo info;
@@ -392,7 +401,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   uint64_t capture_ = 0, next_capture_ = 0;
   bool capturing_ = false;  // From Start() to Stop(), whatever the guest does yet.
   bool attached_ = false, retired_ = false, done_ = false;
-  bool unavailable_queued_ = false;
+  bool connection_fault_ = false;
+  std::optional<uint64_t> capture_fault_;
   std::optional<CaptureState> latest_state_, error_state_;
   uint32_t slots_ = 0;
   uint64_t budget_ = 0, last_resource_ = 0, last_announcement_ = 0;

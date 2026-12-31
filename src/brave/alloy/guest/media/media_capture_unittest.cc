@@ -404,6 +404,41 @@ TEST(GuestMediaCapture, AReplacedHandlerDoesNotHearWhatWaited) {
   EXPECT_EQ(0, first->samples);
   EXPECT_EQ(1, first->packets);
 }
+// The guest refuses a rate of 1. Its answer waits behind the handler until the
+// capture that it is about has been replaced.
+TEST(GuestMediaCapture, AFaultIsToldOnlyForTheCaptureOfNow) {
+  for (bool fault : {false, true}) {
+    SCOPED_TRACE(fault);
+    Guest guest;
+    CefRefPtr<Listener> listener = new Listener;
+    listener->busy = true;
+    base::ScopedClosureRunner ready(base::BindOnce([](Listener* listener) {
+      { std::lock_guard lock(listener->mutex); listener->busy = false; }
+      listener->changed.notify_all();
+    }, base::Unretained(listener.get())));
+    auto refused = [&] {
+      EXPECT_TRUE(guest.client->Start(listener, 1, ::media::CHANNEL_LAYOUT_STEREO, kFrames, kSlots,
+                                      kBudget));
+      guest.tasks.RunUntilIdle();
+    };
+    guest.Play(true);
+    ASSERT_TRUE(guest.Start(listener));
+    ASSERT_TRUE(guest.UntilPackets(listener, 1));
+    ASSERT_TRUE(guest.client->Stop());
+    refused();
+    ASSERT_TRUE(guest.client->Stop());
+    if (fault) refused();
+    else ASSERT_TRUE(guest.Start(listener));
+    ready.RunAndReset();
+    if (fault) {
+      EXPECT_TRUE(guest.Until(listener, [&] { return listener->unavailable > 0; }));
+    } else {
+      EXPECT_TRUE(guest.UntilPackets(listener, 3));
+    }
+    std::lock_guard lock(listener->mutex);
+    EXPECT_EQ(fault ? 1 : 0, listener->unavailable);
+  }
+}
 TEST(GuestMediaCapture, AnotherThreadCanChangeThePacketSizeAtAnyMoment) {
   Guest guest;
   CefRefPtr<Listener> listener = new Listener;

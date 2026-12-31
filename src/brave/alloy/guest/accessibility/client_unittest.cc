@@ -28,6 +28,9 @@ class Handler final : public AlloyGuestAccessibilityHandler {
     std::lock_guard lock(mutex_); ++unavailable_; cv_.notify_all();
   }
   void OnClosed() override {}
+  bool AcceptsPartialTrees() override { ++asked_; return partial_; }
+  bool partial_ = false;  // Set it before the start.
+  int asked_ = 0;
   bool WaitUnavailable() {
     std::unique_lock lock(mutex_);
     return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return unavailable_ != 0; });
@@ -73,8 +76,14 @@ class GuestAccessibilityClientBase : public testing::Test {
       std::lock_guard lock(mutex_);
       ++requests_; complete_ = std::move(completion); cv_.notify_all(); return true;
     };
-    client_ = MakeClient(std::move(endpoint)); handler_ = new Handler;
+    client_ = MakeClient(std::move(endpoint)); handler_ = new Handler; handler_->partial_ = partial_;
     ASSERT_TRUE(client_->Start(handler_));
+  }
+  // An update with a tree in which nothing changed but what |removed| says.
+  void PartialUpdate(int sequence, const std::string& removed) {
+    auto json = Json(sequence, false);
+    json.insert(json.find(R"("nodes":[{)"), R"("partial":true,"moved":[],"removed_nodes":[)" + removed + "],");
+    Part(std::to_string(sequence), std::to_string(json.size()), "0", json);
   }
   void TearDown() override {
     if (handler_) handler_->Hold(false);
@@ -138,6 +147,11 @@ class GuestAccessibilityClientBase : public testing::Test {
   std::shared_ptr<ExtensionSink> sink_;
   ExtensionCompletion complete_;
   int requests_ = 0;
+  bool partial_ = false;
+};
+class GuestAccessibilityClientOfChanges : public GuestAccessibilityClientBase {
+ protected:
+  GuestAccessibilityClientOfChanges() { partial_ = true; }
 };
 
 class GuestAccessibilityClient : public GuestAccessibilityClientBase,
@@ -235,22 +249,16 @@ TEST_F(GuestAccessibilityClientBase, AnUnreadableSnapshotDoesNotLeaveTheGuestWai
 
 // A guest that sends broken partial trees, again and again.
 TEST_F(GuestAccessibilityClientBase, ABrokenPartialTreeAsksForOneSnapshot) {
-  const auto partial = [this](int sequence, const std::string& removed) {
-    auto json = Json(sequence, false);
-    const std::string whole = R"("nodes":[{)";
-    json.insert(json.find(whole), R"("partial":true,"moved":[],"removed_nodes":[)" + removed + "],");
-    Part(std::to_string(sequence), std::to_string(json.size()), "0", json);
-  };
   Update(1, true);
   ASSERT_TRUE(handler_->WaitUpdates(1));
   int sequence = 1;
   for (int round = 1; round <= 5; ++round) {
     SCOPED_TRACE(round);
-    partial(++sequence, "");  // A good one.
+    PartialUpdate(++sequence, "");  // A good one.
     ASSERT_TRUE(handler_->WaitUpdates(2 * round));
-    partial(++sequence, "99");
+    PartialUpdate(++sequence, "99");
     ASSERT_TRUE(WaitRequests(round));
-    partial(++sequence, "99"); partial(++sequence, "");  // They were on their way.
+    PartialUpdate(++sequence, "99"); PartialUpdate(++sequence, "");  // They were on their way.
     Update(++sequence, true);
     Complete(ProviderResult::kOk);
     auto healed = handler_->WaitUpdates(2 * round + 1); ASSERT_TRUE(healed);
@@ -258,6 +266,35 @@ TEST_F(GuestAccessibilityClientBase, ABrokenPartialTreeAsksForOneSnapshot) {
     EXPECT_EQ(requests(), round);
   }
   EXPECT_EQ(handler_->updates(), 11); EXPECT_EQ(handler_->unavailable(), 0);
+}
+
+TEST_F(GuestAccessibilityClientBase, AnAppThatDoesNotAskGetsWholeTrees) {
+  Update(1, true);
+  ASSERT_TRUE(handler_->WaitUpdates(1));
+  PartialUpdate(2, "");
+  auto update = handler_->WaitUpdates(2); ASSERT_TRUE(update);
+  auto tree = update->GetList("trees")->GetDictionary(0);
+  for (const char* field : {"partial", "removed_nodes", "moved"}) EXPECT_FALSE(tree->HasKey(field)) << field;
+  EXPECT_EQ(1u, tree->GetList("nodes")->GetSize());
+  EXPECT_EQ(1, handler_->asked_);
+}
+TEST_F(GuestAccessibilityClientOfChanges, GetsPartialTreesAlsoWhenItIsSlow) {
+  Update(1, true);
+  auto update = handler_->WaitUpdates(1); ASSERT_TRUE(update);
+  EXPECT_FALSE(update->GetList("trees")->GetDictionary(0)->HasKey("partial"));
+  handler_->Hold(true);
+  PartialUpdate(2, "");
+  ASSERT_TRUE(update = handler_->WaitUpdates(2));
+  EXPECT_TRUE(update->GetList("trees")->GetDictionary(0)->GetBool("partial"));
+  PartialUpdate(3, ""); PartialUpdate(4, "");
+  ASSERT_TRUE(WaitCalls({"start", "taken 1", "taken 2", "taken 3", "taken 4"}));
+  handler_->Hold(false);
+  ASSERT_TRUE(update = handler_->WaitUpdates(3));
+  EXPECT_FALSE(update->GetBool("snapshot"));
+  EXPECT_EQ("1", update->GetString("coalesced_updates").ToString());
+  EXPECT_TRUE(update->GetList("trees")->GetDictionary(0)->GetBool("partial"));
+  EXPECT_FALSE(client_->Start(handler_));  // Refused, and so not asked again.
+  EXPECT_EQ(1, handler_->asked_);
 }
 
 TEST_F(GuestAccessibilityClientBase, APauseIsNoFailureOfTheRecovery) {

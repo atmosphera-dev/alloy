@@ -15,6 +15,8 @@ inline constexpr char kPausedReply[] = "paused";
 class Projection {
  public:
   enum class Result { kQueued, kIgnored, kResync, kUnavailable };
+  // Before the first update: the app takes partial trees. Otherwise it gets whole ones.
+  void GivePartialTrees() { partial_trees_ = true; }
   Result Receive(const base::DictValue& update) { return Adopt(update.Clone()); }
   Result Adopt(base::DictValue update);
   bool RequestResync();
@@ -36,9 +38,16 @@ class Projection {
   // The latest update without its trees; the model has them. An app that is slow
   // costs nothing for an update that it never gets.
   struct Pending { base::DictValue context; std::vector<std::string> trees; };
+  // The app has seen nothing of what the model has.
+  void Forget();
+  base::DictValue TakeWhole(const Pending& pending, bool joined) const;
+  base::DictValue TakePartial(const Pending& pending);
   Model model_;
   std::optional<Pending> pending_;
   uint64_t coalesced_ = 0;
+  // Of an app that takes partial trees. After a snapshot there is nothing to add up.
+  bool partial_trees_ = false, unseen_snapshot_ = false;
+  UnseenChanges unseen_;
   bool resync_pending_ = false, unavailable_ = false;
   std::optional<Owner> owner_;
 };

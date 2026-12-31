@@ -4,7 +4,7 @@
 // accessibility tree and the page itself. Uses the translated SDK only.
 //
 // adverts_probe <memory|stateless> <data directory or -> <ad blocking mode>
-// Commands, one a line: view <name> <pictures> <tree> | go <view> <url> |
+// Commands, one a line: view <name> <pictures> <tree, 2: partial ones> | go <view> <url> |
 // control <view> <back|forward|reload|stop> | resync <view> | read <view> |
 // nap <view> <ms> | open <view> <path> | close <view> | quit. Each event is a line of JSON.
 #include <atomic>
@@ -55,8 +55,8 @@ class View final : public AlloyGuestViewHandler,
                    public AlloyGuestAccessibilityHandler,
                    public AlloyGuestDevToolsHandler {
  public:
-  View(std::string name, bool pictures, bool tree)
-      : name_(std::move(name)), pictures_(pictures), tree_(tree) {}
+  View(std::string name, bool pictures, bool tree, bool partial_trees = false)
+      : name_(std::move(name)), pictures_(pictures), tree_(tree), partial_trees_(partial_trees) {}
   CefRefPtr<AlloyGuestView> view() {
     std::lock_guard lock(mutex_);
     return view_;
@@ -145,6 +145,7 @@ class View final : public AlloyGuestViewHandler,
   void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
   void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
 
+  bool AcceptsPartialTrees() override { return partial_trees_; }
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
     std::this_thread::sleep_for(std::chrono::milliseconds(nap_));
     const bool snapshot = update->GetBool("snapshot");
@@ -157,10 +158,15 @@ class View final : public AlloyGuestViewHandler,
     for (size_t i = 0; trees && i < trees->GetSize(); ++i) {
       auto tree = trees->GetDictionary(i);
       auto nodes = tree->GetList("nodes");
-      bool advert = false;
-      for (size_t j = 0; nodes && j < nodes->GetSize(); ++j)
-        advert |= nodes->GetDictionary(j)->GetString("name").ToString().find("ADVERT") != std::string::npos;
-      adverts_[tree->GetString("id")] = advert;
+      auto& adverts = adverts_[tree->GetString("id")];
+      if (!tree->HasKey("partial")) adverts.clear();
+      auto gone = tree->GetList("removed_nodes");
+      for (size_t j = 0; gone && j < gone->GetSize(); ++j) adverts.erase(gone->GetInt(j));
+      for (size_t j = 0; nodes && j < nodes->GetSize(); ++j) {
+        auto node = nodes->GetDictionary(j);
+        if (node->GetString("name").ToString().find("ADVERT") != std::string::npos) adverts.insert(node->GetInt("id"));
+        else adverts.erase(node->GetInt("id"));
+      }
       if (tree->GetString("id") == update->GetString("root_tree")) {
         fields->SetBool("page", true);  // The update has the tree of the page itself.
         fields->SetBool("loaded", tree->GetBool("loaded"));
@@ -170,7 +176,7 @@ class View final : public AlloyGuestViewHandler,
     fields->SetBool("snapshot", snapshot);
     fields->SetBool("coalesced", update->HasKey("coalesced_updates"));
     bool advert = false;
-    for (const auto& [id, has] : adverts_) advert |= has;
+    for (const auto& [id, adverts] : adverts_) advert |= !adverts.empty();
     fields->SetBool("advert", advert);
     fields->SetInt("trees", static_cast<int>(adverts_.size()));
     Emit("tree", name_, fields);
@@ -194,13 +200,13 @@ class View final : public AlloyGuestViewHandler,
 
  private:
   const std::string name_;
-  const bool pictures_, tree_;
+  const bool pictures_, tree_, partial_trees_;
   std::atomic<int> nap_ = 0;
   std::mutex mutex_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestAccessibility> ax_;
   CefRefPtr<AlloyGuestDevTools> devtools_;
-  std::map<std::string, bool> adverts_;
+  std::map<std::string, std::set<int>> adverts_;  // The elements of each tree that show one.
   IMPLEMENT_REFCOUNTING(View);
 };
 
@@ -250,9 +256,9 @@ int main(int argc, char** argv) {
     words >> verb >> name >> text;
     if (verb == "quit") break;
     if (verb == "view") {
-      bool tree = false;
+      int tree = 0;
       words >> tree;
-      views[name] = new View(name, text == "1", tree);
+      views[name] = new View(name, text == "1", tree != 0, tree == 2);
       session->CreateView(640, 480, views[name]);
       continue;
     }

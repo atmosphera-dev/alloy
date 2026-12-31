@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_CHANGES</title>
+<style>
+  body { margin: 0; width: 1200px; }
+  #area { position: relative; width: 420px; height: 160px; overflow: scroll; }
+  #area > div { position: absolute; } #end { top: 1500px; left: 900px; width: 10px; height: 10px; }
+</style>
+<!-- Changes at random when its button is pressed, and so do the frames in it, down to ?depth=. The same ?seed= makes the
+     same changes. When all of them are done the heading has the next number. -->
+<h1 id="round">Round 0</h1>
+<button id="next">Next round</button>
+<div id="area"><div id="end">End</div></div>
+<ul id="list"></ul>
+<div id="places"></div>
+<script>
+const asked = new URLSearchParams(location.search), depth = Number(asked.get('depth'));
+let state = Number(asked.get('seed')) >>> 0, count = 0, rounds = 0;
+const random = limit => {  // mulberry32
+  let t = state += 0x6D2B79F5;
+  t = Math.imul(t ^ t >>> 15, t | 1);
+  t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+  return ((t ^ t >>> 14) >>> 0) % limit;
+};
+const any = nodes => nodes[random(nodes.length)];
+const buttons = act => { const all = list.querySelectorAll('button'); if (all.length) act(any(all)); };
+const make = (name, text) => { const node = document.createElement(name); if (text) node.textContent = text; return node; };
+const word = () => 'Word ' + ++count;
+const item = () => { const node = make('li'); node.append(make('b', word()), ' and ', make('button', word())); return node; };
+const box = () => { const node = make('div'); node.append(make('span', word()), make('i', word())); area.append(node); place(node); return node; };
+const place = node => { node.style.left = random(600) + 'px'; node.style.top = random(900) + 'px'; };
+const changes = [
+  () => list.append(item()),
+  () => list.insertBefore(item(), any(list.children)),
+  () => list.children.length > 3 && any(list.children).remove(),
+  () => list.append(any(list.children)),  // Another order.
+  () => any(list.querySelectorAll('b')).textContent = word(),
+  () => buttons(button => button.ariaLabel = word()),
+  () => buttons(button => button.disabled ^= true),
+  () => any(list.children).hidden ^= true,
+  () => { const inner = make('ul'); inner.append(item()); any(list.children).append(inner); },
+  () => buttons(button => any(list.querySelectorAll('b')).append(button)),  // Another parent.
+  box,
+  () => place(any(area.children)),
+  () => area.scrollTo(random(500), random(900)),
+  () => scrollTo(random(100), random(200)),
+  () => list.style.paddingLeft = random(80) + 'px',
+  () => any(area.children).style.transform = any(['none', 'scale(2)', 'translate(5px, 7px)']),
+];
+// The next time that a frame says |word|. It is ready only when the frames in it are.
+const says = (frame, word) => new Promise(heard => addEventListener('message', function listen(event) {
+  if (event.source !== frame.contentWindow || event.data !== word) return;
+  removeEventListener('message', listen); heard();
+}));
+const addFrame = () => {
+  const frame = make('iframe');
+  frame.width = 200 + random(100); frame.height = 100 + random(50); frame.title = word();
+  // Every second one is of another site, and so of another process.
+  const origin = places.children.length % 2 ? location.origin : `http://localhost:${location.port}`;
+  frame.src = `${origin}/changes.html?${new URLSearchParams({seed: random(1e6), depth: depth - 1})}`;
+  places.append(frame);
+  return says(frame, 'ready');
+};
+async function round() {
+  if (depth && rounds) {
+    if (random(3) === 0 && places.children.length > 1) any(places.children).remove();
+    if (random(3) === 0 && places.children.length < 4) await addFrame();
+    any(places.children).style.marginLeft = random(90) + 'px';
+  }
+  const inner = [...places.children].map(frame => { const end = says(frame, 'done'); frame.contentWindow.postMessage('go', '*'); return end; });
+  for (let i = 0; i < 12; ++i) {
+    any(changes)();
+    if (random(3) === 0) await new Promise(next => setTimeout(next, random(120)));
+  }
+  await Promise.all(inner);
+  document.getElementById('round').textContent = (parent === window ? 'Round ' : 'Frame round ') + ++rounds;
+}
+// What goes wrong here or in a frame is told in the title.
+const fail = text => parent === window ? document.title = 'AX_CHANGES_FAILED ' + text : parent.postMessage({failed: text}, '*');
+addEventListener('unhandledrejection', event => fail(String(event.reason?.stack ?? event.reason)));
+addEventListener('message', event => { if (event.data.failed) fail(event.data.failed); });
+next.onclick = round;
+addEventListener('message', event => { if (event.data === 'go') round().then(() => parent.postMessage('done', '*')); });
+(async () => {
+  for (let i = 0; i < 5; ++i) { list.append(item()); box(); }
+  if (parent !== window) next.textContent = 'Frame button';  // The app presses that of the page.
+  if (depth) { await addFrame(); await addFrame(); }
+  document.title = 'AX_CHANGES_READY';
+  if (parent !== window) parent.postMessage('ready', '*');
+})();
+</script>

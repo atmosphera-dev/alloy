@@ -24,6 +24,7 @@ the frames inside a frame that moved, because their bounds changed with it. All
 other trees stay as they are: **keep what a delta does not name.** When bounds
 become available or unavailable, it lists every tree. A snapshot comes after
 `Start` and `Resync()`, for a new document or geometry, and when updates coalesced.
+An app can ask for the changed elements only, see "Only what changed".
 
 | # | Update field | Meaning |
 |---|---|---|
@@ -58,7 +59,7 @@ also while its page is still loading or after `Stop()` ended the load.
 `Resync()` brings two things. At once comes a snapshot of what the guest holds, also
 when the page hangs or its process is gone. It also asks every frame what it shows now,
 and each answer comes as a delta with the whole tree of that frame, also when nothing
-has changed. A frame that hangs answers when it goes on, and its tree stays as it was
+has changed (an app that takes partial trees gets the difference, which can be empty). A frame that hangs answers when it goes on, and its tree stays as it was
 until then. A frame whose process is gone has no tree and does not answer. Elements that
 are still there keep their identity; only the lines of a text (`inlineTextBox`) are new.
 Calls do not add up: the page is asked at most once in 350 ms, and a frame that has not
@@ -69,6 +70,12 @@ process has the last one, with everything that changed until then: so a large pa
 written more often than it can be read. Events of the same kind for the same element are
 joined, and those of elements that are gone are left out. A new document, new geometry and
 `Resync()` do not wait. Neither does the guest wait for a slow handler, see below.
+
+Between the guest and Alloy in the app's process a tree in a delta has its changed elements
+only, for every app. The guest computes all bounds. It compares each element with what it
+sent last, bounds included, so it does not matter what changed it. It does so by 64 bits for
+the bounds and 64 for the rest: a change that gives the same bits by chance, one in 2^64, is
+not sent before the element changes again or a snapshot comes, which compares nothing.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
@@ -82,6 +89,42 @@ Deleting a node retires its incarnation even if Chromium reuses its numeric
 ID. Navigation, frame retirement, renderer recovery and closure retire the
 original owners before new actions can be admitted. Reentrant handlers may
 close/release endpoints; closing never authorizes a callback to resurrect one.
+
+## Only what changed
+
+A changed number in a page of 20,000 elements gives the app all of them. An app that keeps a
+copy of each tree can do with the difference. Its handler returns true from
+`AcceptsPartialTrees()`, which is asked once, during `Start`. For all other apps everything
+is as described above.
+
+In a delta a tree can then have `partial: true` and three lists. `nodes` has the new and the
+changed elements, each with all its fields. `removed_nodes` has the IDs of those that are
+gone. `moved` has those of which only the bounds changed, five numbers each:
+`[id, x, y, width, height, id, x, ...]`. The app takes an update in this order:
+
+1. If `snapshot` is true, forget all trees.
+2. Drop each tree in `removed`.
+3. For each tree in `trees` **without** `partial`: put it in the place of the copy with its
+   `id`, or add it. All of the old copy is gone, also when its `generation` is the same.
+4. For each tree **with** `partial`, in the copy with its `id`:
+   1. drop each element in `removed_nodes`, but not what is in it: that has its own entry, or
+      is somewhere else now;
+   2. put each element in `nodes` in the place of the one with its `id`, or add it. If its
+      `generation` is another one, it is another element that got the number;
+   3. give each element in `moved` its new bounds;
+   4. take over every other field of the tree, like `root`, `focus`, `loaded` and the selection.
+5. Look at `children`, `child_tree` and `focus` only now. In between they can name elements and
+   trees that are still to come, and the lists have no order to rely on.
+6. Take `events`, `root_tree` and `view_focused`.
+
+A tree is named also when nothing in it changed, for example as the answer to `Resync()`.
+All three lists are empty then. The first update of a tree is never partial, nor is one with
+which its bounds become available or unavailable, nor any tree in a snapshot.
+
+While the handler is slow, waiting updates become one: a delta from what the app got last to
+what is there now, with `coalesced_updates`. An element that came and went meanwhile is not in
+it. If a snapshot is among them, it is a snapshot. After a gap Alloy asks the guest for a
+snapshot by itself, and the app gets nothing in between. It never has to check for one.
 
 ## While nobody reads
 

@@ -28,6 +28,16 @@ WORK = workspace_path(REPO)
 SUPPORT = REPO / 'tools/guest_test_support/accessibility'
 
 
+PARTIAL_TREES = False  # Whether the app of every case takes them.
+
+
+def app_command(out, partial_trees=None):
+    """How to start the app."""
+    if partial_trees is None:
+        partial_trees = PARTIAL_TREES
+    return [str(out / 'alloy_guest_accessibility_consumer'), *(['--partial-trees'] if partial_trees else [])]
+
+
 class Fixture(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -105,14 +115,32 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
 
 
+def changed_tree(copy, tree):
+    """The whole tree that a partial one makes of the app's copy, in the order that docs/guest-accessibility.md gives."""
+    assert copy['generation'] == tree['generation'], 'a partial tree of another generation'
+    nodes = {node['id']: node for node in copy['nodes']}
+    for node in tree['removed_nodes']:
+        del nodes[node]
+    nodes.update({node['id']: node for node in tree['nodes']})
+    for node, *bounds in zip(*[iter(tree['moved'])] * 5, strict=True):
+        nodes[node] = {**nodes[node], 'bounds': bounds}
+    children = [child for node in nodes.values() for child in node['children']]
+    assert sorted([tree['root'], *children]) == sorted(nodes), 'the elements are no tree'
+    return {**{key: value for key, value in tree.items() if key not in ('partial', 'removed_nodes', 'moved')},
+            'nodes': list(nodes.values())}
+
+
 def take_update(trees, update):
-    """What an app does with an update: a snapshot is everything, a delta is the difference."""
+    """What an app does with an update: a snapshot is everything, a delta is the difference.
+
+    Afterwards the update has the whole trees, and |sent| has them as they came."""
     if update['snapshot']:
         trees.clear()
     for tree in update.get('removed', []):
         trees.pop(tree, None)
-    for tree in update['trees']:
-        trees[tree['id']] = tree
+    update['sent'] = update['trees']
+    update['trees'] = [changed_tree(trees[tree['id']], tree) if 'partial' in tree else tree for tree in update['sent']]
+    trees.update({tree['id']: tree for tree in update['trees']})
 
 
 def lines_of(tree):
@@ -272,7 +300,7 @@ def wait_receipt(server, path, client, query=None):
 def native(out, evidence, base, server):
     evidence.mkdir()
     env = environment(evidence / 'runtime', out)
-    client = Process([str(out / 'alloy_guest_accessibility_consumer')], env, evidence, 'GUEST_AX_EVENT ')
+    client = Process(app_command(out), env, evidence, 'GUEST_AX_EVENT ')
     results = {}
     try:
         assert client.wait('prepared')['accessibility']
@@ -398,7 +426,7 @@ def native(out, evidence, base, server):
 def starts(out, evidence, url, views):
     """Endpoints started right behind a navigation all serve the page it leads to."""
     evidence.mkdir()
-    client = Process([str(out / 'alloy_guest_accessibility_consumer'), '--navigate-first', url],
+    client = Process([*app_command(out), '--navigate-first', url],
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
     results = {}
     try:
@@ -423,7 +451,7 @@ def starts(out, evidence, url, views):
 def scroll_visible(out, evidence, base, server):
     """The element ends inside the visible area; one that is visible already does not move."""
     evidence.mkdir()
-    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+    client = Process(app_command(out),
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
     results = {}
     try:
@@ -449,7 +477,7 @@ def scroll_visible(out, evidence, base, server):
 def many_frames(out, evidence, base, server):
     """Every frame describes itself, also after two changes of geometry that a busy page sees at once."""
     evidence.mkdir()
-    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+    client = Process(app_command(out),
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
     names = ['Hold page'] + [f'Frame button {i}' for i in range(1, 61)]
     try:
@@ -481,7 +509,7 @@ def many_frames(out, evidence, base, server):
 def one_frame(out, evidence, base):
     """A frame that navigates describes itself again. The others stay known, and what the app knows of them stays valid."""
     evidence.mkdir()
-    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+    client = Process(app_command(out),
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
     names = ['Hold page', 'Change frame'] + [f'Frame button {i}' for i in range(2, 61)]
     try:
@@ -573,7 +601,7 @@ def loading_page(out, evidence, base, server, rounds=3):
     for part in (arrives, changes, configured_and_stopped, without_white_space, half_a_page, started_late):
         directory = evidence / part.__name__
         directory.mkdir()
-        client = Process([str(out / 'alloy_guest_accessibility_consumer'),
+        client = Process([*app_command(out),
                           *(['--start-late'] if part is started_late else [])],
                          environment(directory / 'runtime', out), directory, 'GUEST_AX_EVENT ')
         try:
@@ -600,7 +628,7 @@ class LatePage:
         self.server, self.base, self.count = server, base, 0
         for event in (server.page_held, server.page_release, server.hold_page):
             event.clear()
-        self.client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+        self.client = Process(app_command(out),
                               environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
         self.client.wait('ready')
 
@@ -1091,6 +1119,78 @@ def resync(out, evidence, base, server):
     return results
 
 
+def partial_trees(out, evidence, base, server, rounds=8):
+    """Pages that change at random, for both kinds of app, quick and slow: after each round the copy that the app made
+    of the updates is what a snapshot says. Every part runs."""
+    evidence.mkdir()
+    results, failures = {}, {}
+
+    def in_order(trees):
+        return {tree['id']: {**tree, 'nodes': {node['id']: node for node in tree['nodes']}} for tree in trees}
+
+    def difference(copy, snapshot):
+        """Names one, as the whole of it is too long to read."""
+        if set(copy) != set(snapshot):
+            return 'other trees', sorted(copy), sorted(snapshot)
+        for name, tree in snapshot.items():
+            fields = {key for key in tree if key != 'nodes' and tree[key] != copy[name].get(key)}
+            nodes = [key for key in set(tree['nodes']) | set(copy[name]['nodes'])
+                     if tree['nodes'].get(key) != copy[name]['nodes'].get(key)]
+            if fields or nodes:
+                return name, fields, len(nodes), [(copy[name]['nodes'].get(key), tree['nodes'].get(key)) for key in nodes[:1]]
+        return None
+
+    def run(partial, nap, seed, directory):
+        directory.mkdir()
+        client = Process(app_command(out, partial), environment(directory / 'runtime', out), directory, 'GUEST_AX_EVENT ')
+        try:
+            client.wait('ready')
+            assert client.command({'op': 'navigate', 'url': f'{base}/changes.html?seed={seed}&depth=2'})['ok']
+            client.wait('title', lambda v: v['title'] == 'AX_CHANGES_READY')
+            assert client.command({'op': 'nap', 'ms': nap})['ok']
+            start = len(client.events)
+            for number in range(1, rounds + 1):
+                assert client.action(client.node('Next round')[0])['outcome'] == 'accepted'
+                client.node(f'Round {number}')
+                client.settled(0.8 + nap / 1000)
+                copy = in_order(client.trees.values())
+                before = len(client.events)
+                assert client.command({'op': 'resume'})['ok']  # Brings a snapshot, and does not ask the page.
+                snapshot = client.wait('update', after=before)
+                assert snapshot['snapshot'], 'something changed after all'
+                wrong = difference(copy, in_order(snapshot['trees']))
+                assert not wrong, (f'seed {seed}, round {number}', wrong)
+            updates = [event for event in client.events[start:] if event['event'] == 'update' and not event['snapshot']]
+            trees = [tree for update in updates for tree in update['sent']]
+            assert all(('partial' in tree) == ('moved' in tree) == ('removed_nodes' in tree) for tree in trees)
+            numbers = {'deltas': len(updates), 'joined': sum('coalesced_updates' in update for update in updates),
+                       'trees': len(trees), 'partial': sum('partial' in tree for tree in trees),
+                       'elements': sum(len(tree['nodes']) for update in updates for tree in update['trees']),
+                       'sent': sum(len(tree['nodes']) for tree in trees),
+                       'moved': sum(len(tree.get('moved', [])) // 5 for tree in trees),
+                       'removed': sum(len(tree.get('removed_nodes', [])) for tree in trees),
+                       'most frames': max(len(update['trees']) for update in client.events if update['event'] == 'update')}
+            if partial:
+                assert numbers['partial'] and numbers['sent'] * 2 < numbers['elements'], numbers
+                assert numbers['joined'] or not nap, numbers
+            else:
+                assert not numbers['partial'] and not numbers['joined'], numbers
+            client.close()
+            return numbers
+        finally:
+            client.dispose()
+
+    for name, partial, nap, seed in (('changes', True, 0, 1), ('changes-slow', True, 400, 2),
+                                     ('whole', False, 0, 3), ('whole-slow', False, 400, 4)):
+        try:
+            results[name] = run(partial, nap, seed, evidence / name)
+        except AssertionError as error:
+            failures[name] = str(error)[:1500]
+        print('PARTIAL', name, failures.get(name, results.get(name)), flush=True)
+    assert not failures, failures
+    return results
+
+
 def processor_seconds(pids):
     """The time that these processes have used so far, in user mode and in the kernel."""
     ticks = 0
@@ -1103,7 +1203,7 @@ def processor_seconds(pids):
 def busy_frames(out, evidence, base, server):
     """An update carries the trees that changed, and those in a frame that moved. The other numbers are only reported."""
     evidence.mkdir()
-    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+    client = Process(app_command(out),
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
     processes = None
     try:
@@ -1182,7 +1282,7 @@ class OrderPage:
             event.clear()
         with server.lock:
             server.receipts.clear()
-        self.client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+        self.client = Process(app_command(out),
                               environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
         self.client.wait('ready')
         assert self.client.command({'op': 'start-edits'})['ok']
@@ -1532,11 +1632,14 @@ def main():
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
-                                           'updates-while-loading', 'ended-loads', 'resync', 'paused-updates', 'busy-frames', 'starts', 'popup-starts',
+                                           'updates-while-loading', 'ended-loads', 'resync', 'paused-updates', 'partial-trees', 'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
+    parser.add_argument('--partial-trees', action='store_true', help='with an app that takes partial trees')
     args = parser.parse_args()
+    global PARTIAL_TREES
+    PARTIAL_TREES = args.partial_trees
     out = args.out.resolve()
     validate_output(WORK, out)
     evidence = args.evidence.resolve()
@@ -1559,6 +1662,7 @@ def main():
         'updates-while-loading': lambda: updates_while_loading(out, evidence / 'updates-while-loading', base, server),
         'ended-loads': lambda: ended_loads(out, evidence / 'ended-loads', base, server),
         'paused-updates': lambda: paused_updates(out, evidence / 'paused-updates', base, server),
+        'partial-trees': lambda: partial_trees(out, evidence / 'partial-trees', base, server),
         'resync': lambda: resync(out, evidence / 'resync', base, server),
         'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',

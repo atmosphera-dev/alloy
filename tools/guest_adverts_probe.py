@@ -273,8 +273,12 @@ def read_tree(start, port, _data, counts):
     none. Before that, or when the load never ends, the app calls Resync() after the event: a snapshot comes at once,
     which can be older, and then the page's own answer. In an app that is slow to take updates the answer can be in
     that snapshot already. It says so, and the app asks again."""
+    return {name: read_tree_as(start, port, counts, tree) for name, tree in (('whole trees', 1), ('partial trees', 2))}
+
+
+def read_tree_as(start, port, counts, tree):
     guest, stale, again = start(), 0, 0
-    guest.view(tree=True)
+    guest.view(tree=tree)
     paths = ['/small', '/busy', '/painted-busy', '/moving'] * (counts // 4) + ['/picture'] * (counts // 2)
     for number, path in enumerate(paths * 2):
         if number == len(paths):

@@ -43,5 +43,39 @@ class DescriptionsTest(unittest.TestCase):
         self.assertEqual(self.answered(update(tree('new', -1))), {'new': 1})
 
 
+def element(number, *children, name='', bounds=(0, 0, 1, 1)):
+    return {'id': number, 'name': name, 'children': list(children), 'bounds': list(bounds)}
+
+
+class PartialTreesTest(unittest.TestCase):
+    def setUp(self):
+        self.trees = {}
+        self.take(True, {'id': 'page', 'generation': '1', 'root': 1, 'focus': 0,
+                         'nodes': [element(1, 2, 3), element(2), element(3, 4), element(4)]})
+
+    def take(self, snapshot, *trees, removed=()):
+        change = {'snapshot': snapshot, 'removed': list(removed), 'trees': list(trees)}
+        probe.take_update(self.trees, change)
+        return change
+
+    def partial(self, nodes=(), removed=(), moved=(), **fields):
+        return self.take(False, {'id': 'page', 'generation': '1', 'root': 1, 'focus': 0, 'partial': True,
+                                 'nodes': list(nodes), 'removed_nodes': list(removed), 'moved': list(moved), **fields})
+
+    def test_a_partial_tree_changes_the_copy(self):
+        change = self.partial([element(1, 3, 5), element(5, name='new')], [2], [4, 5, 6, 7, 8], focus=5)
+        expected = {'id': 'page', 'generation': '1', 'root': 1, 'focus': 5, 'nodes': [
+            element(1, 3, 5), element(3, 4), element(4, bounds=(5, 6, 7, 8)), element(5, name='new')]}
+        self.assertEqual(self.trees, {'page': expected})
+        self.assertEqual(change['trees'], [expected])
+        self.assertEqual(change['sent'][0]['removed_nodes'], [2])
+
+    def test_what_does_not_fit_is_seen(self):
+        for wrong in ({'removed': [9]}, {'removed': [2]}, {'moved': [9, 1, 1, 1, 1]}, {'nodes': [element(9)]},
+                      {'moved': [2, 1, 1]}, {'generation': '2'}):
+            with self.subTest(wrong), self.assertRaises((AssertionError, KeyError, ValueError)):
+                self.partial(**wrong)
+
+
 if __name__ == '__main__':
     unittest.main()

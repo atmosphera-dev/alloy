@@ -26,7 +26,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(mutex_);
       if (!handler || started_ || retired_) return false;
-      started_ = true; handler_ = std::move(handler);
+      started_ = true; handler_ = handler;
+    }
+    if (handler->AcceptsPartialTrees()) {
+      std::lock_guard lock(model_mutex_);
+      projection_.GivePartialTrees();
     }
     if (!endpoint_.attach(Feature::kAccessibility, shared_from_this())) {
       std::lock_guard lock(mutex_);

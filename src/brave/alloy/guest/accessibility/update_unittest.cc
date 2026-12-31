@@ -625,9 +625,13 @@ class App {
   void Take(const base::DictValue& delivery) {
     if (*delivery.FindBool("snapshot")) trees_.clear();
     if (const auto* removed = delivery.FindList("removed"))
-      for (const auto& id : *removed) trees_.erase(id.GetString());
-    for (const auto& tree : *delivery.FindList("trees"))
-      trees_.insert_or_assign(*tree.GetDict().FindString("id"), tree.GetDict().Clone());
+      for (const auto& id : *removed) EXPECT_TRUE(trees_.erase(id.GetString())) << "it never had this tree";
+    for (const auto& item : *delivery.FindList("trees")) {
+      const auto& tree = item.GetDict();
+      const auto id = *tree.FindString("id");
+      if (tree.contains("partial")) TakePartial(tree, trees_.at(id));
+      else trees_.insert_or_assign(id, tree.Clone());
+    }
   }
   base::ListValue Trees() const {
     base::ListValue trees;
@@ -636,16 +640,43 @@ class App {
   }
 
  private:
+  static void TakePartial(const base::DictValue& tree, base::DictValue& copy) {
+    EXPECT_EQ(*copy.FindString("generation"), *tree.FindString("generation"));
+    std::map<int, base::DictValue> elements;
+    for (const auto& node : *copy.FindList("nodes")) elements.emplace(*node.GetDict().FindInt("id"), node.GetDict().Clone());
+    for (const auto& id : *tree.FindList("removed_nodes")) EXPECT_TRUE(elements.erase(id.GetInt())) << "it never had this element";
+    for (const auto& node : *tree.FindList("nodes")) elements.insert_or_assign(*node.GetDict().FindInt("id"), node.GetDict().Clone());
+    const auto& moved = *tree.FindList("moved");
+    for (size_t i = 0; i < moved.size(); i += 5) {
+      base::ListValue bounds;
+      for (size_t j = 1; j <= 4; ++j) bounds.Append(moved[i + j].Clone());
+      elements.at(moved[i].GetInt()).Set("bounds", std::move(bounds));
+    }
+    copy = tree.Clone();
+    for (const char* field : {"partial", "removed_nodes", "moved"}) copy.Remove(field);
+    // In the order of a whole tree, to compare them. What hangs nowhere is missing then.
+    base::ListValue nodes;
+    std::vector<int> work{*copy.FindInt("root")};
+    while (!work.empty()) {
+      const auto& node = elements.at(work.back()); work.pop_back();
+      for (const auto& child : *node.FindList("children")) work.push_back(child.GetInt());
+      nodes.Append(node.Clone());
+    }
+    EXPECT_EQ(elements.size(), nodes.size());
+    copy.Set("nodes", std::move(nodes));
+  }
   std::map<std::string, base::DictValue> trees_;
 };
-struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0, sent = 0, elements = 0; };
+struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0, sent = 0, elements = 0, joined = 0; };
 void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
   TreeStream sender, reference;
   RandomPage page(seed, sender, reference);
   Model app;
   Numbers numbers;
-  Projection projection;
-  App slow;  // It does not take every update.
+  // Two kinds of app, and one of each that does not take every update.
+  Projection projection, for_changes, for_slow_changes;
+  for_changes.GivePartialTrees(); for_slow_changes.GivePartialTrees();
+  App slow, changes, slow_changes;
   uint64_t sequence = 0;
   for (int step = 0; step < 60; ++step) {
     SCOPED_TRACE(testing::Message() << "step " << step);
@@ -659,7 +690,7 @@ void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
     const auto everything = Framed(reference.Snapshot(page.scale(), page.ready()), sequence, true);
     const auto expected = fresh.Apply(everything);
     ASSERT_EQ(expected, app.Apply(update));
-    projection.Receive(update);
+    for (auto* each : {&projection, &for_changes, &for_slow_changes}) each->Receive(update);
     if (expected != Model::Result::kApplied) { ++totals.refused; continue; }
     for (const auto& tree : *update.FindList("trees")) totals.sent += tree.GetDict().FindList("nodes")->size();
     for (const auto& tree : *everything.FindList("trees")) totals.elements += tree.GetDict().FindList("nodes")->size();
@@ -668,7 +699,17 @@ void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
     auto got = app.Snapshot(everything);
     got.Set("trees", numbers.AsIn(trees, got.FindList("trees")->Clone()));
     ASSERT_EQ(wanted, got);
+    changes.Take(*for_changes.Take());
+    ASSERT_EQ(trees, numbers.AsIn(trees, changes.Trees()));
     if ((seed + step) % 3) continue;
+    const auto joined = for_slow_changes.Take();
+    ASSERT_TRUE(joined);
+    // A slow app does not get everything because it is slow.
+    if (step >= 3 && joined->contains("coalesced_updates")) {
+      EXPECT_FALSE(*joined->FindBool("snapshot")); ++totals.joined;
+    }
+    slow_changes.Take(*joined);
+    ASSERT_EQ(trees, numbers.AsIn(trees, slow_changes.Trees()));
     const auto delivery = projection.Take();
     ASSERT_TRUE(delivery);
     slow.Take(*delivery);
@@ -709,12 +750,13 @@ TEST(GuestAccessibilityUpdates, DeltasSayTheSameAsSnapshotsForRandomPages) {
     DeltasSayTheSameAsSnapshots(seed, totals);
     if (HasFatalFailure()) break;
   }
-  std::printf("GUEST_AX_RANDOM %u seeds from %u: %zu updates listed %zu trees of %zu, %zu elements of %zu, %zu updates not usable\n",
-              count, first, totals.updates, totals.listed, totals.held, totals.sent, totals.elements, totals.refused);
+  std::printf("GUEST_AX_RANDOM %u seeds from %u: %zu updates listed %zu trees of %zu, %zu elements of %zu, %zu joined, %zu updates not usable\n",
+              count, first, totals.updates, totals.listed, totals.held, totals.sent, totals.elements, totals.joined, totals.refused);
   if (chosen) return;
   // It has to be a test of partial updates that the app can use.
   EXPECT_LT(totals.listed * 2, totals.held);
   EXPECT_LT(totals.sent * 4, totals.elements);
+  EXPECT_GT(totals.joined * 5, totals.updates);
   EXPECT_LT(totals.refused * 10, totals.updates);
 }
 }  // namespace

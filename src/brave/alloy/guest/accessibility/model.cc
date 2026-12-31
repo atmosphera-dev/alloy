@@ -114,7 +114,8 @@ bool Model::Replace(base::DictValue tree, Tree* into) {
   return IsComplete(into);
 }
 // In the order in which the documentation tells an app to do it.
-bool Model::Change(base::DictValue tree, Tree* into) {
+bool Model::Change(base::DictValue tree, Tree* into, UnseenChanges* unseen) {
+  const auto name = *tree.FindString("id");
   const auto* removed = tree.FindList("removed_nodes");
   const auto* moved = tree.FindList("moved");
   if (!removed || !Numbers(*removed) || !moved || moved->size() % 5 ||
@@ -124,12 +125,14 @@ bool Model::Change(base::DictValue tree, Tree* into) {
   for (const auto& id : *removed) {
     if (!into->elements.erase(id.GetInt())) return false;
     into->hosted.erase(id.GetInt());
+    if (unseen) unseen->ElementChanged(name, id.GetInt(), /*had=*/true, /*content=*/true);
   }
   std::set<int> changed;
   for (auto& node : *tree.FindList("nodes")) {
     const auto placed = Put(std::move(node), into);
     if (!placed || !changed.insert(placed->id).second) return false;
     restructured |= !placed->same_children;
+    if (unseen) unseen->ElementChanged(name, placed->id, placed->had, /*content=*/true);
   }
   for (size_t i = 0; i < moved->size(); i += 5) {
     const auto& id = (*moved)[i];
@@ -138,6 +141,7 @@ bool Model::Change(base::DictValue tree, Tree* into) {
     base::ListValue bounds;
     for (size_t j = 1; j <= 4; ++j) bounds.Append((*moved)[i + j].Clone());
     found->second.value.Set("bounds", std::move(bounds));
+    if (unseen) unseen->ElementChanged(name, found->first, /*had=*/true, /*content=*/false);
   }
   for (const char* field : {"partial", "removed_nodes", "moved", "nodes"}) tree.Remove(field);
   into->data = std::move(tree);
@@ -158,7 +162,7 @@ Model::Result Model::Apply(const base::DictValue& update) {
   auto copy = update.Clone();
   return Adopt(copy);
 }
-Model::Result Model::Adopt(base::DictValue& update) {
+Model::Result Model::Adopt(base::DictValue& update, UnseenChanges* unseen) {
   uint64_t sequence = 0, geometry = 0, document = 0, time = 0;
   auto snapshot = update.FindBool("snapshot");
   auto* changed = update.FindList("trees");
@@ -177,7 +181,7 @@ Model::Result Model::Adopt(base::DictValue& update) {
   if (*snapshot) trees_.clear();
   if (const auto* removed = update.FindList("removed")) for (const auto& id : *removed) {
     if (!id.is_string()) return Refuse();
-    trees_.erase(id.GetString());
+    if (trees_.erase(id.GetString()) && unseen) unseen->TreeReplaced(id.GetString(), /*had=*/true);
   }
   std::set<std::string> ids;
   for (auto& item : *changed) {
@@ -188,8 +192,10 @@ Model::Result Model::Adopt(base::DictValue& update) {
     const auto* partial = tree.Find("partial");
     const auto held = trees_.find(id);
     if (partial && (!partial->is_bool() || !partial->GetBool() || *snapshot || held == trees_.end())) return Refuse();
+    if (unseen && partial) unseen->TreeChanged(id);
+    else if (unseen) unseen->TreeReplaced(id, held != trees_.end());
     auto& into = partial ? held->second : trees_[id];
-    if (!(partial ? Change(std::move(tree), &into) : Replace(std::move(tree), &into))) return Refuse();
+    if (!(partial ? Change(std::move(tree), &into, unseen) : Replace(std::move(tree), &into))) return Refuse();
     if (const int focus = *into.data.FindInt("focus"); focus && !into.elements.contains(focus)) return Refuse();
   }
   // An unchanged tree can contradict a changed one, so all relations count.
@@ -226,6 +232,38 @@ base::DictValue Model::Delta(const base::DictValue& context, const std::vector<s
   base::ListValue trees;
   for (const auto& id : ids) trees.Append(Whole(trees_.at(id)));
   result.Set("trees", std::move(trees));
+  return result;
+}
+base::DictValue Model::Difference(const base::DictValue& context, const UnseenChanges& unseen) const {
+  auto result = Delta(context, {});
+  base::ListValue removed, trees;
+  for (const auto& [id, changes] : unseen.trees()) {
+    const auto tree = trees_.find(id);
+    if (tree != trees_.end()) trees.Append(changes.whole ? Whole(tree->second) : Partial(tree->second, changes.elements));
+    else if (changes.had) removed.Append(id);
+  }
+  result.Set("removed", std::move(removed));
+  result.Set("trees", std::move(trees));
+  return result;
+}
+base::DictValue Model::Partial(const Tree& tree, const std::map<int, UnseenChanges::Element>& elements) {
+  base::ListValue nodes, removed, moved;
+  for (const auto& [id, change] : elements) {
+    const auto element = tree.elements.find(id);
+    if (element == tree.elements.end()) {
+      if (change.had) removed.Append(id);
+    } else if (change.content) {
+      nodes.Append(element->second.value.Clone());
+    } else {
+      moved.Append(id);
+      for (const auto& number : *element->second.value.FindList("bounds")) moved.Append(number.Clone());
+    }
+  }
+  auto result = tree.data.Clone();
+  result.Set("partial", true);
+  result.Set("removed_nodes", std::move(removed));
+  result.Set("nodes", std::move(nodes));
+  result.Set("moved", std::move(moved));
   return result;
 }
 // In the order in which the guest writes a whole tree.

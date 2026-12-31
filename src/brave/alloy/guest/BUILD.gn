@@ -42,6 +42,7 @@ _implementation = [
   "accessibility/element.h", "accessibility/element.cc",
   "accessibility/tree_stream.h", "accessibility/tree_stream.cc",
   "accessibility/model.h", "accessibility/model.cc",
+  "accessibility/unseen_changes.h", "accessibility/unseen_changes.cc",
   "accessibility/projection.h", "accessibility/projection.cc",
   "accessibility/ax_actions.h", "accessibility/ax_actions.cc",
   "accessibility/ownership.h", "accessibility/ownership.cc",

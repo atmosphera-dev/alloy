@@ -184,5 +184,87 @@ TEST(GuestAccessibilityPartialTree, AnAppOfWholeTreesGetsTheWholeTree) {
   EXPECT_EQ(Update(2, false, Tree("page", Nodes(Element(1, {2, 3}), Element(3, {4}, "area"), Element(4, {}, "inner"),
                                                   Element(2, {}, "other")))), *update);
 }
+
+// An app that takes partial trees.
+class GuestAccessibilityPartialApp : public testing::Test {
+ protected:
+  void SetUp() override {
+    projection_.GivePartialTrees();
+    Receive(Update(1, true, Page(), Tree("other", Nodes(Element(1, {})))));
+    EXPECT_EQ(Update(1, true, Tree("other", Nodes(Element(1, {}))), Page()), Take());
+  }
+  void Receive(base::DictValue update) {
+    ASSERT_EQ(Projection::Result::kQueued, projection_.Receive(update));
+  }
+  base::DictValue Take() {
+    auto update = projection_.Take();
+    EXPECT_TRUE(update);
+    return update ? std::move(*update) : base::DictValue();
+  }
+  static base::DictValue Joined(base::DictValue update, int count) {
+    update.Set("coalesced_updates", base::NumberToString(count));
+    return update;
+  }
+  Projection projection_;
+};
+TEST_F(GuestAccessibilityPartialApp, GetsAnUpdateAsItWasSent) {
+  const auto update = Update(2, false, Partial(Nodes(Element(1, {3, 5}), Element(5, {}, "new")), {2}, Moved(4, {5, 6, 7, 8}), 5));
+  Receive(update.Clone());
+  EXPECT_EQ(update, Take());
+  Receive(Update(3, false, Partial({}, {}, {}, 5)));  // Named, with nothing in it.
+  EXPECT_EQ(Update(3, false, Partial({}, {}, {}, 5)), Take());
+}
+TEST_F(GuestAccessibilityPartialApp, ASlowOneGetsTheDifferenceToWhatItHas) {
+  // 2 goes and another element gets its number. 4 moves and changes. 5 comes and goes.
+  // 3 moves twice.
+  Receive(Update(2, false, Partial(Nodes(Element(1, {3, 5}), Element(5, {}, "short")), {2}, Moved(4, {5, 6, 7, 8}))));
+  Receive(Update(3, false, Partial(Nodes(Element(1, {3}), Element(4, {}, "changed", {5, 6, 7, 8})), {5}, Moved(3, {1, 1, 1, 1}))));
+  Receive(Update(4, false, Partial(Nodes(Element(1, {3, 2}), Element(2, {}, "again", {0, 0, 1, 1}, 9)), {}, Moved(3, {2, 2, 2, 2}))));
+  EXPECT_EQ(Joined(Update(4, false, Partial(Nodes(Element(1, {3, 2}), Element(2, {}, "again", {0, 0, 1, 1}, 9),
+                                                 Element(4, {}, "changed", {5, 6, 7, 8})), {}, Moved(3, {2, 2, 2, 2}))), 2), Take());
+  // Changed, moved, and then gone.
+  Receive(Update(5, false, Partial(Nodes(Element(2, {}, "last", {0, 0, 1, 1}, 9)))));
+  Receive(Update(6, false, Partial({}, {}, Moved(2, {3, 3, 3, 3}))));
+  Receive(Update(7, false, Partial(Nodes(Element(1, {3})), {2})));
+  EXPECT_EQ(Joined(Update(7, false, Partial(Nodes(Element(1, {3})), {2})), 2), Take());
+  EXPECT_FALSE(projection_.Take());
+}
+TEST_F(GuestAccessibilityPartialApp, ASlowOneHearsOfTreesThatItHasOnly) {
+  const auto without = [](int sequence, const char* id) {
+    auto update = Update(sequence, false);
+    update.FindList("removed")->Append(id);
+    return update;
+  };
+  // One comes and goes, another goes, and the page is made anew with a change after that.
+  Receive(Update(2, false, Tree("short", Nodes(Element(1, {})))));
+  Receive(without(3, "short")); Receive(without(4, "other"));
+  Receive(without(5, "page"));
+  auto anew = Page(); anew.Set("generation", "8");
+  Receive(Update(6, false, anew.Clone()));
+  auto change = Partial(Nodes(Element(2, {}, "changed"))); change.Set("generation", "8");
+  Receive(Update(7, false, std::move(change)));
+  (*anew.FindList("nodes"))[3] = base::Value(Element(2, {}, "changed"));
+  auto expected = Joined(Update(7, false, std::move(anew)), 5);
+  expected.FindList("removed")->Append("other");
+  EXPECT_EQ(expected, Take());
+}
+TEST_F(GuestAccessibilityPartialApp, ASnapshotAmongThemIsASnapshot) {
+  Receive(Update(2, false, Partial(Nodes(Element(2, {}, "before")))));
+  Receive(Update(3, true, Page()));
+  Receive(Update(4, false, Partial(Nodes(Element(2, {}, "after")))));
+  auto page = Page(); (*page.FindList("nodes"))[3] = base::Value(Element(2, {}, "after"));
+  EXPECT_EQ(Joined(Update(4, true, std::move(page)), 2), Take());
+  Receive(Update(5, false, Partial(Nodes(Element(2, {}, "next")))));  // And then goes on.
+  EXPECT_EQ(Update(5, false, Partial(Nodes(Element(2, {}, "next")))), Take());
+}
+TEST_F(GuestAccessibilityPartialApp, NothingOfBeforeAGapIsLeft) {
+  Receive(Update(2, false, Partial(Nodes(Element(2, {}, "waits")))));
+  EXPECT_EQ(Projection::Result::kResync, projection_.Receive(Update(4, false, Partial({}))));
+  EXPECT_FALSE(projection_.Take());
+  Receive(Update(5, true, Page()));
+  EXPECT_EQ(Update(5, true, Page()), Take());
+  Receive(Update(6, false, Partial({})));
+  EXPECT_EQ(Update(6, false, Partial({})), Take());
+}
 }  // namespace
 }  // namespace alloy::guest::accessibility

@@ -10,6 +10,7 @@
 #include <vector>
 #include "base/functional/function_ref.h"
 #include "base/values.h"
+#include "brave/alloy/guest/accessibility/unseen_changes.h"
 namespace alloy::guest::accessibility {
 // Portable app-side validation. A gap invalidates action admission until a new
 // complete snapshot arrives. Apply is transactional, including relationships: what cannot
@@ -19,11 +20,14 @@ class Model {
  public:
   enum class Result { kApplied, kOld, kResync };
   Result Apply(const base::DictValue& update);
-  // The same without a copy: takes the trees out of |update|.
-  Result Adopt(base::DictValue& update);
+  // The same without a copy: takes the trees out of |update|. Adds what a delta changes to
+  // |unseen|, which is of no use if it cannot be applied.
+  Result Adopt(base::DictValue& update, UnseenChanges* unseen = nullptr);
   // |context| with every tree, or with the named ones only.
   base::DictValue Snapshot(const base::DictValue& context) const;
   base::DictValue Delta(const base::DictValue& context, const std::vector<std::string>& ids) const;
+  // |context| with what |unseen| names, as it is now. The trees are partial where they can be.
+  base::DictValue Difference(const base::DictValue& context, const UnseenChanges& unseen) const;
   void Clear();
   bool ready() const { return ready_; }
   uint64_t sequence() const { return sequence_; }
@@ -43,10 +47,11 @@ class Model {
   struct Placed { int id; bool had, same_children; };
   Result Refuse();
   static bool Replace(base::DictValue tree, Tree* into);
-  static bool Change(base::DictValue tree, Tree* into);
+  static bool Change(base::DictValue tree, Tree* into, UnseenChanges* unseen);
   static std::optional<Placed> Put(base::Value element, Tree* into);
   static bool IsComplete(Tree* tree);
   static base::DictValue Whole(const Tree& tree);
+  static base::DictValue Partial(const Tree& tree, const std::map<int, UnseenChanges::Element>& elements);
   bool ready_ = false;
   uint64_t sequence_ = 0;
   std::map<std::string, Tree> trees_;

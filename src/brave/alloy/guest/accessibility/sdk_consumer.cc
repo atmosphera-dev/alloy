@@ -11,6 +11,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -177,8 +178,8 @@ class Edits final : public AlloyGuestIntegrationHandler {
 class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                   public AlloyGuestAccessibilityHandler, public AlloyGuestStreamHandler {
  public:
-  App(std::string navigate_first, bool start_late)
-      : navigate_first_(std::move(navigate_first)), start_late_(start_late) {}
+  App(std::string navigate_first, bool start_late, bool partial_trees)
+      : navigate_first_(std::move(navigate_first)), start_late_(start_late), partial_trees_(partial_trees) {}
   bool Start() {
     auto settings = AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "");
     auto session = AlloyStartGuestSession(settings, this);
@@ -224,10 +225,12 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override { Event("view-closed"); }
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
     ++updates_;
+    std::this_thread::sleep_for(std::chrono::milliseconds(nap_));
     if (only_count_) return;
     if (summarize_) Event("update-summary", Summary(update));
     else Event("update", update);
   }
+  bool AcceptsPartialTrees() override { return partial_trees_; }
   void OnUnavailable() override { Event("unavailable"); }
   void OnClosed() override { Event("endpoint-closed"); }
   void OnConfigured(uint64_t generation, int width, int height, double scale) override {
@@ -287,6 +290,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     else if (operation == "start-accessibility" && ax) ok = ax->Start(this);
     else if (operation == "count") { only_count_ = data->GetBool("on"); ok = true; }
     else if (operation == "summarize") { summarize_ = data->GetBool("on"); ok = true; }
+    else if (operation == "nap") { nap_ = data->GetInt("ms"); ok = true; }
     else if (operation == "resync" && ax) ok = ax->Resync();
     else if (operation == "pause" && ax) ok = ax->Pause();
     else if (operation == "resume" && ax) ok = ax->Resume();
@@ -360,10 +364,12 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   }
   const std::string navigate_first_;
   const bool start_late_;  // Accessibility starts by command, not in OnReady.
+  const bool partial_trees_;
   std::mutex mutex_; std::condition_variable cv_;
   bool closed_ = false;
   std::atomic<bool> summarize_ = false, only_count_ = false;
   std::atomic<int> updates_ = 0, pictures_ = 0;
+  std::atomic<int> nap_ = 0;  // How long the app takes for each update, in ms.
   int pixel_ = 0;  // Used by the stream's sequence only.
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
@@ -378,9 +384,16 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
 int main(int argc, char** argv) {
   const char* hash = cef_api_hash(CEF_API_VERSION, 0);
   if (!hash || std::string(hash) != CEF_API_HASH_PLATFORM) return 2;
-  const bool start_late = argc == 2 && std::string(argv[1]) == "--start-late";
-  if (argc != 1 && !start_late && (argc != 3 || std::string(argv[1]) != "--navigate-first")) return 2;
-  CefRefPtr<App> app = new App(argc == 3 ? argv[2] : "", start_late);
+  bool start_late = false, partial_trees = false;
+  std::string navigate_first;
+  for (int i = 1; i < argc; ++i) {
+    const std::string option = argv[i];
+    if (option == "--start-late") start_late = true;
+    else if (option == "--partial-trees") partial_trees = true;
+    else if (option == "--navigate-first" && i + 1 < argc) navigate_first = argv[++i];
+    else return 2;
+  }
+  CefRefPtr<App> app = new App(navigate_first, start_late, partial_trees);
   if (!app->Start()) return 3;
   std::string line;
   while (std::getline(std::cin, line)) {

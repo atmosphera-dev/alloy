@@ -23,9 +23,24 @@ class AlloyGuestAccessibilityHandler : public virtual CefBaseRefCounted {
   /// While a handler is slow, pending updates coalesce into a complete current
   /// snapshot with an explicit coalesced_updates count; intermediate semantic
   /// events may be omitted. The separate interaction feed does not coalesce.
+  /// See AcceptsPartialTrees() for an app that takes changed elements only.
   ///
   /*--cef()--*/
   virtual void OnUpdate(CefRefPtr<CefDictionaryValue> update) = 0;
+  ///
+  /// Return true to get only the changed elements of a tree in a delta. Asked
+  /// once, during Start() and on its thread. A tree that has "partial" is then
+  /// the difference to the app's own copy, which takes it in this order:
+  /// drop each element in "removed_nodes"; put each element in "nodes" in the
+  /// place of the one with its "id", or add it; give each element in "moved",
+  /// a list of "id, x, y, width, height, id, ...", these bounds; take over all
+  /// other fields of the tree. Children are complete only after all of this. A
+  /// tree without "partial" replaces the app's copy, as always. While a handler
+  /// is slow, pending updates become one delta with coalesced_updates, and no
+  /// snapshot. The default is false: each listed tree is whole.
+  ///
+  /*--cef()--*/
+  virtual bool AcceptsPartialTrees() { return false; }
   ///
   /// Explicit AX connector unavailability on the serialized client sequence,
   /// never native accessibility objects in the guest.

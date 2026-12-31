@@ -13,10 +13,14 @@ namespace alloy::guest::accessibility {
 class Projection {
  public:
   enum class Result { kQueued, kIgnored, kResync, kUnavailable };
-  Result Receive(const base::DictValue& update);
+  Result Receive(const base::DictValue& update) { return Adopt(update.Clone()); }
+  Result Adopt(base::DictValue update);
   bool RequestResync();
   bool CompleteResync();
   bool SetOwner(Owner owner);
+  // Whether |next| takes the place of |now|. Word of an owner can come late or twice.
+  static bool Follows(const std::optional<Owner>& now, const Owner& next);
+  const std::optional<Owner>& owner() const { return owner_; }
   void Fail();
   void Clear();
   bool ready() const { return model_.ready(); }

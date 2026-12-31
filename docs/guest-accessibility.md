@@ -64,6 +64,12 @@ are still there keep their identity; only the lines of a text (`inlineTextBox`) 
 Calls do not add up: the page is asked at most once in 350 ms, and a frame that has not
 answered yet only once more, after its answer. The last call always counts.
 
+One update is on its way at a time. The guest sends the next one when Alloy in the app's
+process has the last one, with everything that changed until then: so a large page is not
+written more often than it can be read. Events of the same kind for the same element are
+joined, and those of elements that are gone are left out. A new document, new geometry and
+`Resync()` do not wait. Neither does the guest wait for a slow handler, see below.
+
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
 `coalesced_updates` describing skipped pending updates. Intermediate semantic

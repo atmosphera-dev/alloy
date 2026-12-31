@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/accessibility/accessibility_client.h"
 #include <condition_variable>
+#include <deque>
+#include <functional>
 #include <optional>
 #include <mutex>
 #include <thread>
@@ -14,6 +16,9 @@
 #include "cef/libcef/common/values_impl.h"
 namespace alloy::guest::accessibility {
 namespace {
+// Three threads: the session's delivers events and never waits for a tree. The reader takes
+// them in their order, reads and checks updates and holds the model. The app's own sequence
+// gets what the model has when the handler is ready for it.
 class State final : public ExtensionSink, public std::enable_shared_from_this<State> {
  public:
   explicit State(ExtensionEndpoint endpoint) : endpoint_(std::move(endpoint)) {}
@@ -40,7 +45,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return endpoint_.call(Feature::kAccessibility, std::move(operation), {},
         [weak](ProviderResult result, uint64_t, std::string) {
       if (result != ProviderResult::kOk && result != ProviderResult::kCancelled)
-        if (auto state = weak.lock()) state->Unavailable();
+        if (auto state = weak.lock()) state->Later([state = state.get()] { state->Fail(); });
     });
   }
   uint64_t Send(const CefString& source, uint64_t document, uint64_t geometry,
@@ -59,13 +64,12 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     stream::InteractionData input{0, document, geometry, 0, capture, 0,
         source.ToString(), "ax", {}, stream::WriteDetails(details)};
     std::lock_guard lock(mutex_);
-    if (!started_ || retired_ || !projection_.ready()) return 0;
-    Owner original = owner_; original.document = document;
+    if (!started_ || retired_ || !owner_ || !known_) return 0;
+    Owner original = *owner_; original.document = document;
     return endpoint_.interact(Feature::kAccessibility, original, "action", std::move(input));
   }
   void Event(Owner owner, std::string operation, std::string payload) override {
-    if (operation == "unavailable") { Unavailable(); return; }
-    if (operation != "update-part") { Unavailable(); return; }
+    if (operation != "update-part") { Later([this] { Fail(); }); return; }
     std::vector<std::string> fields;
     uint64_t sequence = 0, total = 0, offset = 0;
     bool invalid = !UnpackFields(payload, 4, &fields) ||
@@ -80,10 +84,65 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (assembled == UpdateParts::Result::kResync) { parts_.Clear(); }
     }
     if (assembled == UpdateParts::Result::kPending) return;
-    if (assembled == UpdateParts::Result::kResync) { RequestResync(); return; }
-    ReceiveUpdate(owner, std::move(payload), sequence);
+    if (assembled == UpdateParts::Result::kResync) { Later([this] { RequestResync(); }); return; }
+    // std::function copies, a tree should not.
+    Later([this, payload = std::make_shared<const std::string>(std::move(payload)), sequence] {
+      ReadUpdate(*payload, sequence);
+    });
   }
-  void ReceiveUpdate(Owner owner, std::string payload, uint64_t sequence) {
+  void Resource(stream::Resource) override { Later([this] { Fail(); }); }
+  void OwnerChanged(Owner owner) override {
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_ || !Projection::Follows(owner_, owner)) return;
+      // Whatever still waits belongs to the one before.
+      owner_ = owner; known_ = false; parts_.Clear(); work_.clear();
+    }
+    Later([this, owner] {
+      recovery_.reset();
+      std::lock_guard lock(model_mutex_);
+      projection_.SetOwner(owner);
+    });
+  }
+  void ViewRetired(uint64_t) override {}
+  void Retire() override {
+    std::lock_guard lock(mutex_);
+    retired_ = true; known_ = false; parts_.Clear(); work_.clear();
+    work_ready_.notify_all(); Wake();
+  }
+  void Wait() override {
+    std::unique_lock lock(mutex_); ended_.wait(lock, [this] { return done_; });
+  }
+ private:
+  // ---- The session's thread, or that of a reply.
+  void Later(std::function<void()> work) {
+    std::lock_guard lock(mutex_);
+    if (retired_) return;
+    work_.push_back(std::move(work)); work_ready_.notify_one();
+  }
+  // ---- The reader.
+  void Read() {
+    for (;;) {
+      std::function<void()> work;
+      {
+        std::unique_lock lock(mutex_);
+        work_ready_.wait(lock, [this] { return retired_ || !work_.empty(); });
+        if (retired_) return;
+        work = std::move(work_.front()); work_.pop_front();
+      }
+      work();
+      std::optional<Owner> owner;
+      bool ready;
+      { std::lock_guard lock(model_mutex_); owner = projection_.owner(); ready = projection_.ready(); }
+      { std::lock_guard lock(mutex_); known_ = ready && owner == owner_; }
+      Wake();
+    }
+  }
+  bool Current(const Owner& owner) {
+    std::lock_guard lock(mutex_);
+    return !retired_ && owner_ == owner;
+  }
+  void ReadUpdate(const std::string& payload, uint64_t sequence) {
     auto data = base::JSONReader::ReadDict(payload, base::JSON_PARSE_RFC);
     uint64_t declared_sequence = 0;
     const auto* declared = data ? data->FindString("sequence") : nullptr;
@@ -92,100 +151,117 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     }
     Projection::Result result;
     {
-      std::lock_guard lock(mutex_);
-      if (retired_ || owner != owner_) return;
-      result = projection_.Receive(*data);
-      if (result == Projection::Result::kUnavailable) recovery_.reset();
-      cv_.notify_one();
+      std::lock_guard lock(model_mutex_);
+      result = projection_.Adopt(std::move(*data));
     }
-    if (result == Projection::Result::kResync) SendResync(owner);
+    if (result == Projection::Result::kUnavailable) recovery_.reset();
+    // A slow handler does not hold the guest up: the model has the update now, and what comes
+    // before the handler is ready joins there. After a resync the snapshot counts instead.
+    if (result == Projection::Result::kResync) SendResync();
+    else Taken(sequence);
   }
-  void Resource(stream::Resource) override { Unavailable(); }
-  void OwnerChanged(Owner owner) override {
-    std::lock_guard lock(mutex_);
-    if (retired_ || !projection_.SetOwner(owner)) return;
-    owner_ = owner; parts_.Clear(); recovery_.reset();
-  }
-  void ViewRetired(uint64_t) override {}
-  void Retire() override {
-    std::lock_guard lock(mutex_);
-    retired_ = true; projection_.Clear(); parts_.Clear(); recovery_.reset(); cv_.notify_all();
-  }
-  void Wait() override {
-    std::unique_lock lock(mutex_); cv_.wait(lock, [this] { return done_; });
-  }
- private:
   void RequestResync() {
-    Owner owner;
     {
-      std::lock_guard lock(mutex_);
-      if (retired_ || !projection_.RequestResync()) return;
-      owner = owner_;
+      std::lock_guard lock(model_mutex_);
+      if (!projection_.RequestResync()) return;
     }
-    SendResync(owner);
+    SendResync();
+  }
+  // Zero: nothing is on its way any more, whatever became of it.
+  void Taken(uint64_t sequence) {
+    endpoint_.call(Feature::kAccessibility, "taken", std::to_string(sequence),
+                   [](ProviderResult, uint64_t, std::string) {});
   }
   struct Recovery {};
-  void SendResync(Owner owner) {
-    auto recovery = std::make_shared<Recovery>();
+  void SendResync() {
+    Owner owner;
     {
-      std::lock_guard lock(mutex_);
-      if (retired_ || owner != owner_) return;
-      recovery_ = recovery;
+      std::lock_guard lock(model_mutex_);
+      if (!projection_.owner()) return;
+      owner = *projection_.owner();
     }
+    if (!Current(owner)) return;
+    auto recovery = std::make_shared<Recovery>();
+    recovery_ = recovery;
     std::weak_ptr<State> weak = shared_from_this();
-    auto complete = [weak, recovery, owner](ProviderResult result, uint64_t, std::string) {
-      auto state = weak.lock();
-      if (!state) return;
-      std::lock_guard lock(state->mutex_);
-      if (state->retired_ || owner != state->owner_ || state->recovery_ != recovery) return;
-      state->recovery_.reset();
-      // The native host orders its complete snapshot before this owned reply.
-      // An unready model here means assembly/JSON/sequence validation rejected
-      // that response, not a reason to wait forever on a latched request.
-      if (result != ProviderResult::kOk || !state->projection_.CompleteResync()) {
-        state->projection_.Fail(); state->parts_.Clear(); state->cv_.notify_one();
-      }
+    // The guest orders its complete snapshot before this reply, and the reader keeps that order.
+    auto complete = [weak, recovery](ProviderResult result, uint64_t, std::string) {
+      if (auto state = weak.lock())
+        state->Later([state = state.get(), recovery, result] {
+          state->CompleteResync(recovery, result);
+        });
     };
     if (!endpoint_.owned_call || !endpoint_.owned_call(Feature::kAccessibility, owner,
         "resync", {}, complete)) complete(ProviderResult::kUnavailable, 0, {});
   }
-  void Unavailable() {
-    std::lock_guard lock(mutex_);
-    if (!retired_) { projection_.Fail(); parts_.Clear(); recovery_.reset(); cv_.notify_one(); }
+  void CompleteResync(const std::shared_ptr<Recovery>& recovery, ProviderResult result) {
+    if (recovery_ != recovery) return;
+    recovery_.reset();
+    {
+      std::lock_guard lock(model_mutex_);
+      // An unready model here means assembly/JSON/sequence validation rejected
+      // that response, not a reason to wait forever on a latched request.
+      if (result == ProviderResult::kOk && projection_.CompleteResync()) return;
+    }
+    Fail();
+    // The guest waits for word of a snapshot that nobody could read. Its next update asks
+    // for another one.
+    Taken(0);
+  }
+  void Fail() {
+    recovery_.reset();
+    { std::lock_guard lock(mutex_); parts_.Clear(); }
+    std::lock_guard lock(model_mutex_); projection_.Fail();
+  }
+  // ---- The app's sequence.
+  void Wake() {
+    std::lock_guard lock(delivery_mutex_);
+    delivery_due_ = true; delivery_ready_.notify_one();
   }
   void Run() {
-    for (;;) {
+    std::thread reader([this] { Read(); });
+    for (bool more = false;;) {
+      if (!more) {
+        std::unique_lock lock(delivery_mutex_);
+        delivery_ready_.wait(lock, [this] { return std::exchange(delivery_due_, false); });
+      }
+      { std::lock_guard lock(mutex_); if (retired_) break; }
       std::optional<base::DictValue> delivery;
-      Owner owner;
+      std::optional<Owner> owner;
       bool unavailable = false;
       {
-        std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return retired_ || projection_.pending() || projection_.unavailable(); });
-        if (retired_) break;
-        owner = owner_;
+        std::lock_guard lock(model_mutex_);
+        owner = projection_.owner();
         unavailable = projection_.TakeUnavailable();
         if (!unavailable) delivery = projection_.Take();
       }
+      more = unavailable || delivery;
       if (unavailable) handler_->OnUnavailable();
-      else if (delivery) {
+      else if (delivery && owner && Current(*owner)) {
         // The app gets the only copy, and may change it.
         CefRefPtr<CefDictionaryValue> update =
             new CefDictionaryValueImpl(std::move(*delivery), /*read_only=*/false);
-        { std::lock_guard lock(mutex_); if (retired_ || owner != owner_) continue; }
         handler_->OnUpdate(update);
       }
     }
+    reader.join();
     handler_->OnClosed(); handler_ = nullptr;
-    std::lock_guard lock(mutex_); done_ = true; cv_.notify_all();
+    std::lock_guard lock(mutex_); done_ = true; ended_.notify_all();
   }
   const ExtensionEndpoint endpoint_;
-  std::mutex mutex_;
-  std::condition_variable cv_;
-  Projection projection_;
+  std::mutex mutex_;        // Held for moments only: the session's thread takes it.
+  std::condition_variable work_ready_, ended_;
+  std::deque<std::function<void()>> work_;
   UpdateParts parts_;
-  std::shared_ptr<Recovery> recovery_;
-  Owner owner_;
+  std::optional<Owner> owner_;
+  bool known_ = false;  // The model has the trees of |owner_|.
   bool started_ = false, retired_ = false, done_ = false;
+  std::mutex model_mutex_;  // Held while a tree is checked or copied. Never with |mutex_|.
+  Projection projection_;
+  std::mutex delivery_mutex_;
+  std::condition_variable delivery_ready_;
+  bool delivery_due_ = false;
+  std::shared_ptr<Recovery> recovery_;  // Used by the reader only.
   CefRefPtr<AlloyGuestAccessibilityHandler> handler_;
 };
 class Client final : public AlloyGuestAccessibility {

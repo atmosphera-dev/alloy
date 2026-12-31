@@ -8,7 +8,9 @@
 #include <utility>
 #include "base/timer/timer.h"
 #include "brave/alloy/guest/accessibility/asked_frames.h"
+#include "brave/alloy/guest/accessibility/pending_events.h"
 #include "brave/alloy/guest/accessibility/tree_stream.h"
+#include "brave/alloy/guest/accessibility/update_gate.h"
 #include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/session/view_referee.h"
@@ -54,6 +56,8 @@ class Connector final : public content::WebContentsObserver {
   // else tells the difference, also when a frame or the focus comes or goes.
   void Publish(bool snapshot, const ui::AXTreeID& id = ui::AXTreeIDUnknown(),
                const ui::AXUpdatesAndEvents* events = nullptr);
+  // Everything, or what is different from what was sent last. Only the gate decides when.
+  void Send(bool snapshot);
   // Makes the page describe itself for the first time.
   void Start();
   // Forgets the trees of |frame| and the frames in it, and asks for them again
@@ -78,6 +82,9 @@ class Connector final : public content::WebContentsObserver {
   UnansweredActions unanswered_;
   TreeStream trees_;
   AskedFrames asked_;
+  UpdateGate gate_;
+  PendingEvents events_;
+  const PendingEvents::Alive alive_;
   OpenQuestion page_asked_;  // Until |ask_again_| has run.
   base::OneShotTimer ask_again_;
   std::set<content::FrameTreeNodeId> pending_frames_;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <charconv>
+#include <chrono>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -222,6 +223,8 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                                 bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override { Event("view-closed"); }
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    ++updates_;
+    if (only_count_) return;
     if (summarize_) Event("update-summary", Summary(update));
     else Event("update", update);
   }
@@ -232,7 +235,15 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     data->SetString("geometry", std::to_string(generation)); data->SetDouble("scale", scale);
     data->SetInt("width", width); data->SetInt("height", height); Event("configured", data);
   }
-  void OnFrame(CefRefPtr<AlloyGuestFrame>) override {}
+  // Pictures are only counted. In counting mode a new color of the first pixel is told, too.
+  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
+    ++pictures_;
+    int pixel = 0;
+    if (!only_count_ || frame->ReadPixels(&pixel, sizeof(pixel), 0) != sizeof(pixel) ||
+        std::exchange(pixel_, pixel) == pixel) return;
+    auto data = CefDictionaryValue::Create(); data->SetInt("pixel", pixel);
+    data->SetString("at_us", Now()); Event("pixel", data);
+  }
   void OnInteraction(CefRefPtr<AlloyGuestInteraction> receipt) override {
     auto data = receipt->GetDetails();
     data->SetString("id", std::to_string(receipt->GetId()));
@@ -259,6 +270,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     CefRefPtr<AlloyGuestAccessibility> ax; CefRefPtr<AlloyGuestSession> session;
     { std::lock_guard guard(mutex_); view = view_; stream = stream_; ax = ax_; session = session_; }
     std::string operation = data->GetString("op").ToString();
+    const std::string asked = Now();
     bool ok = false;
     uint64_t id = 0;
     if (operation == "quit") {
@@ -272,6 +284,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     }
     else if (operation == "stop" && view) { view->Stop(); ok = true; }
     else if (operation == "start-accessibility" && ax) ok = ax->Start(this);
+    else if (operation == "count") { only_count_ = data->GetBool("on"); ok = true; }
     else if (operation == "summarize") { summarize_ = data->GetBool("on"); ok = true; }
     else if (operation == "resync" && ax) ok = ax->Resync();
     else if (operation == "configure" && stream)
@@ -310,10 +323,17 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
           data->GetInt("x"), data->GetInt("y"), data->GetString("action"), 0, 1, 0, 12); ok = id != 0;
     }
     auto result = CefDictionaryValue::Create(); result->SetString("op", operation);
-    result->SetBool("ok", ok); result->SetString("id", std::to_string(id)); Event("queued", result);
+    result->SetBool("ok", ok); result->SetString("id", std::to_string(id));
+    result->SetString("at_us", asked);
+    result->SetInt("updates", updates_); result->SetInt("pictures", pictures_);
+    Event("queued", result);
     return true;
   }
  private:
+  static std::string Now() {
+    return std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+  }
   // What an update carries, without its content: for a page with many updates.
   static CefRefPtr<CefDictionaryValue> Summary(CefRefPtr<CefDictionaryValue> update) {
     auto value = CefValue::Create(); value->SetDictionary(update);
@@ -339,7 +359,9 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   const bool start_late_;  // Accessibility starts by command, not in OnReady.
   std::mutex mutex_; std::condition_variable cv_;
   bool closed_ = false;
-  std::atomic<bool> summarize_ = false;
+  std::atomic<bool> summarize_ = false, only_count_ = false;
+  std::atomic<int> updates_ = 0, pictures_ = 0;
+  int pixel_ = 0;  // Used by the stream's sequence only.
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;

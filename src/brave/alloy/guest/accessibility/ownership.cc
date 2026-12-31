@@ -13,8 +13,6 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
-#include "ui/accessibility/ax_enum_util.h"
-#include "ui/accessibility/ax_event_intent.h"
 #include "ui/accessibility/ax_node.h"
 
 namespace alloy::guest::accessibility {
@@ -29,13 +27,17 @@ Connector::Connector(Owner owner, CefRefPtr<CefBrowser> browser,
     : content::WebContentsObserver(CefBrowserHostBase::FromBrowser(browser)->GetWebContents()),
       owner_(owner), browser_(browser), geometry_(std::move(geometry)),
       clock_(std::move(clock)), event_(std::move(event)),
-      referee_(std::move(referee)), in_order_(std::move(in_order)) {}
+      referee_(std::move(referee)), in_order_(std::move(in_order)),
+      alive_([this](const ui::AXTreeID& id, int node) {
+        const auto* tree = trees_.Find(id);
+        return tree && tree->GetFromId(node);
+      }) {}
 Connector::~Connector() = default;
 void Connector::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
   owner_ = owner;
   unanswered_.Reset();
-  trees_.Clear(); pending_frames_.clear();
+  trees_.Clear(); pending_frames_.clear(); events_.Clear();
   if (started_) DescribePageAgain();
 }
 void Connector::GeometryChanged() {
@@ -108,6 +110,10 @@ void Connector::Call(Owner owner, const std::string& operation,
     if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
     // At once what is known here: the page can hang, or its process can be gone.
     Publish(true); AskPage();
+  } else if (operation == "taken") {
+    uint64_t sequence = 0;
+    if (!started_ || !base::StringToUint64(payload, &sequence)) { reply(ProviderResult::kFailed, {}); return; }
+    if (gate_.Taken(sequence)) Publish(false);
   } else if (operation == "action") {
     if (!started_) { reply(ProviderResult::kFailed, {}); return; }
     Action(payload, std::move(reply));
@@ -123,6 +129,10 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   // hidden by a pending ancestor navigation.
   const auto owns = [this](const ui::AXTreeID& tree) { return Frame(tree) != nullptr; };
   trees_.Prune(owns); asked_.Prune(owns);
+  if (events) for (const auto& event : events->events) events_.Add(id, event, alive_);
+  if (snapshot ? gate_.StartOver() : gate_.Changed()) Send(snapshot);
+}
+void Connector::Send(bool snapshot) {
   auto geometry = geometry_();
   auto* main_frame = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
   const auto root_tree = main_frame ? main_frame->GetAXTreeID() : ui::AXTreeIDUnknown();
@@ -147,27 +157,8 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   body.Set("sequence", base::NumberToString(++sequence_));
   body.Set("snapshot", snapshot);
   body.Set("capture_us", base::NumberToString(clock_()));
-  base::ListValue notifications;
-  if (events) for (const auto& event : events->events) {
-    base::DictValue notification;
-    notification.Set("tree", id.ToString()); notification.Set("node", event.id);
-    notification.Set("kind", ui::ToString(event.event_type));
-    notification.Set("action_request", event.action_request_id);
-    notification.Set("from", ui::ToString(event.event_from));
-    notification.Set("from_action", ui::ToString(event.event_from_action));
-    base::ListValue intents;
-    for (const auto& intent : event.event_intents) {
-      base::DictValue details;
-      details.Set("command", ui::ToString(intent.command));
-      details.Set("input_type", ui::ToString(intent.input_event_type));
-      details.Set("boundary", ui::ToString(intent.text_boundary));
-      details.Set("direction", ui::ToString(intent.move_direction));
-      intents.Append(std::move(details));
-    }
-    notification.Set("intents", std::move(intents));
-    notifications.Append(std::move(notification));
-  }
-  body.Set("events", std::move(notifications));
+  body.Set("events", events_.Take(alive_));
+  gate_.Sent(0);  // Nobody can take it before it is complete.
   auto json = base::WriteJson(body);
   if (!json) { event_(owner_, "unavailable", "invalid accessibility values"); return; }
   // Frame trees are not limited to the envelope's URL-sized field. Transfer one
@@ -182,6 +173,7 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
     event_(owner_, "update-part", std::move(part));
     offset += count;
   }
+  gate_.Sent(sequence_);
 }
 void Connector::AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details) {
   auto* frame = started_ ? Frame(details.ax_tree_id) : nullptr;

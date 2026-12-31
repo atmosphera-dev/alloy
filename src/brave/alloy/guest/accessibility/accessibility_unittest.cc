@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/accessibility/tree_stream.h"
 #include "brave/alloy/guest/accessibility/asked_frames.h"
+#include "brave/alloy/guest/accessibility/pending_events.h"
+#include "brave/alloy/guest/accessibility/update_gate.h"
 #include "brave/alloy/guest/accessibility/model.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/protocol/session.h"
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,6 +127,64 @@ TEST(GuestAccessibility, TreeDataAloneIsNoMisfitWhileTheTreeIsAwaited) {
   EXPECT_EQ(trees.Find(id)->data().focus_id, 2);
   trees.Clear();
   EXPECT_TRUE(trees.IsEarly(focus));
+}
+TEST(GuestAccessibility, OneUpdateIsOnItsWayAtATime) {
+  UpdateGate gate;
+  EXPECT_TRUE(gate.StartOver()); gate.Sent(1);
+  for (int i = 0; i < 20; ++i) EXPECT_FALSE(gate.Changed());
+  EXPECT_TRUE(gate.Taken(1)) << "what changed meanwhile was forgotten"; gate.Sent(2);
+  EXPECT_FALSE(gate.Taken(2)) << "nothing has changed";
+  EXPECT_TRUE(gate.Changed()); gate.Sent(3);
+  EXPECT_FALSE(gate.Changed());
+  EXPECT_FALSE(gate.Taken(2)) << "word of an earlier one";
+  EXPECT_TRUE(gate.Taken(3));
+}
+TEST(GuestAccessibility, ANewStartDoesNotWaitAndNoLostWordStopsTheUpdates) {
+  UpdateGate gate;
+  EXPECT_TRUE(gate.Changed()); gate.Sent(1);
+  EXPECT_TRUE(gate.StartOver()); gate.Sent(2);  // The word for 1 never comes, or late.
+  EXPECT_FALSE(gate.Changed());
+  EXPECT_FALSE(gate.Taken(1));
+  EXPECT_TRUE(gate.Taken(2)); gate.Sent(3);
+  EXPECT_FALSE(gate.Changed());
+  EXPECT_TRUE(gate.Taken(0)) << "the app's side has lost track";
+  gate.Sent(0);  // It could not be written, so nobody will take it.
+  EXPECT_TRUE(gate.Changed());
+}
+TEST(GuestAccessibility, EventsThatWaitAreJoined) {
+  const auto page = ui::AXTreeID::CreateNewAXTreeID(), frame = ui::AXTreeID::CreateNewAXTreeID();
+  const auto event = [](int node, ax::mojom::Event kind, int request = 0) {
+    ui::AXEvent value; value.id = node; value.event_type = kind; value.action_request_id = request;
+    return value;
+  };
+  std::set<int> gone;
+  const PendingEvents::Alive alive = [&](const ui::AXTreeID&, int node) { return !gone.contains(node); };
+  PendingEvents events;
+  using Kind = ax::mojom::Event;
+  events.Add(page, event(1, Kind::kFocus), alive);
+  events.Add(page, event(2, Kind::kFocus), alive);
+  events.Add(page, event(3, Kind::kFocus), alive);
+  events.Add(frame, event(1, Kind::kFocus), alive);
+  events.Add(page, event(1, Kind::kFocus), alive);  // Again, and now the last one.
+  events.Add(page, event(1, Kind::kClicked, 7), alive);
+  events.Add(page, event(1, Kind::kClicked, 8), alive);
+  gone = {3};
+  const auto list = events.Take(alive);
+  std::vector<std::string> seen;
+  for (const auto& item : list) {
+    const auto& value = item.GetDict();
+    seen.push_back((*value.FindString("tree") == page.ToString() ? "page " : "frame ") +
+        std::to_string(*value.FindInt("node")) + " " + *value.FindString("kind") + " " +
+        std::to_string(*value.FindInt("action_request")));
+  }
+  EXPECT_EQ((std::vector<std::string>{"page 2 focus 0", "frame 1 focus 0", "page 1 focus 0",
+                                      "page 1 clicked 7", "page 1 clicked 8"}), seen);
+  EXPECT_TRUE(events.Take(alive).empty());
+  // A page that makes and drops elements all the time does not fill the memory.
+  for (int node = 10; node < 10000; ++node) {
+    events.Add(page, event(node, Kind::kFocus), alive); gone.insert(node);
+  }
+  EXPECT_LE(events.size(), 256u);
 }
 // An app that asks again and again, and a frame that answers late or never.
 TEST(GuestAccessibility, QuestionsToAFrameDoNotAddUp) {

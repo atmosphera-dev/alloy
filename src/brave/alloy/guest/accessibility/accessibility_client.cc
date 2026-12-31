@@ -6,12 +6,12 @@
 #include <mutex>
 #include <thread>
 #include "base/json/json_reader.h"
-#include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/accessibility/model.h"
 #include "brave/alloy/guest/accessibility/projection.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/stream/input.h"
+#include "cef/libcef/common/values_impl.h"
 namespace alloy::guest::accessibility {
 namespace {
 class State final : public ExtensionSink, public std::enable_shared_from_this<State> {
@@ -168,11 +168,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       }
       if (unavailable) handler_->OnUnavailable();
       else if (delivery) {
-        auto json = base::WriteJson(*delivery);
-        auto copied = json ? stream::ParseDetails(*json) : nullptr;
+        // The app gets the only copy, and may change it.
+        CefRefPtr<CefDictionaryValue> update =
+            new CefDictionaryValueImpl(std::move(*delivery), /*read_only=*/false);
         { std::lock_guard lock(mutex_); if (retired_ || owner != owner_) continue; }
-        if (copied) handler_->OnUpdate(copied);
-        else Unavailable();
+        handler_->OnUpdate(update);
       }
     }
     handler_->OnClosed(); handler_ = nullptr;

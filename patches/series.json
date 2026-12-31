@@ -1892,6 +1892,11 @@
       "patch": "chromium/0381-tell-when-a-load-ends-early.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0382-links-to-media-files-are-loaded.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

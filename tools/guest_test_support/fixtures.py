@@ -3,14 +3,17 @@
 """Loopback consumer fixtures; observations contain only synthetic test data."""
 from contextlib import contextmanager
 import array
+import functools
 import http.server
 import json
 from pathlib import Path
+import re
 import subprocess
 import ssl
 import socket
+import tempfile
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from probe_blocking import TRACKERS
 
@@ -75,6 +78,31 @@ class Gate:
     def __init__(self):
         self.reached = threading.Event()
         self.release = threading.Event()
+
+
+MEDIA = {  # What ffmpeg makes each file of, and the type that the server gives it.
+    'film.webm': ('video/webm', ('-c:v', 'libvpx', '-c:a', 'libopus')),
+    'film.mp4': ('video/mp4', ('-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-movflags', '+faststart')),
+    'sound.mp3': ('audio/mpeg', ('-vn', '-c:a', 'libmp3lame')),
+    'picture.png': ('image/png', ('-an', '-frames:v', '1')),
+    'paper.pdf': ('application/pdf', None),
+}
+PDF = (b'%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n'
+       b'3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n')
+
+
+@functools.cache
+def media_file(name):
+    """Two seconds of a test picture and a tone, or a paper."""
+    if name == 'paper.pdf':
+        return PDF
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / name
+        subprocess.run(['ffmpeg', '-hide_banner', '-v', 'error', '-nostdin',
+                        '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25:duration=2',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', *MEDIA[name][1], str(path)],
+                       check=True, timeout=60)
+        return path.read_bytes()
 
 
 def history_page(name):
@@ -163,6 +191,39 @@ class Fixtures:
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # The page stopped loading, which is what these fixtures test.
 
+            def reply_media(self, name, asked, gate):
+                """A file that is opened directly. Chromium asks for it once for the page and once more for the player.
+
+                ?ranges: the server can send parts. ?attachment: it is a download. ?status: the server's error.
+                ?player=hold|break: the answer to the player waits for the gate, or its connection breaks."""
+                kind, body = MEDIA[name][0], media_file(name)
+                asked_part = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get('Range', ''))
+                of_player = asked_part is not None
+                status = int(asked.get('status', ['200'])[0])
+                self.close_connection = True
+                if of_player and asked.get('player') == ['hold']:
+                    gate.reached.set()
+                    gate.release.wait()
+                first, end = 0, len(body)
+                if of_player and 'ranges' in asked and status == 200:
+                    first, end = int(asked_part[1]), int(asked_part[2] or end - 1) + 1
+                    status = 206
+                try:
+                    self.send_response(status)
+                    self.send_header('Content-Type', kind)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Content-Length', str(end - first))
+                    self.send_header('Accept-Ranges', 'bytes' if 'ranges' in asked else 'none')
+                    if status == 206:
+                        self.send_header('Content-Range', f'bytes {first}-{end - 1}/{len(body)}')
+                    if 'attachment' in asked:
+                        self.send_header('Content-Disposition', f'attachment; filename="{name}"')
+                    self.end_headers()
+                    broken = of_player and asked.get('player') == ['break']
+                    self.wfile.write(body[first:first + 100 if broken else end])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # Chromium drops the request of the page, and the player asks for parts as it needs them.
+
             def do_GET(self):
                 with outer.lock:
                     outer.requests.append({'host': self.headers.get('Host'),
@@ -178,6 +239,8 @@ class Fixtures:
                 if path.startswith('/stop-self/'):
                     return self.reply_in_two_parts(
                         b'<!doctype html><title>STOP_SELF</title><script>window.stop()</script>', gate)
+                if path.startswith('/media/'):
+                    return self.reply_media(path.removeprefix('/media/'), parse_qs(urlsplit(self.path).query, keep_blank_values=True), gate)
                 if gate is not None:
                     gate.reached.set()
                     gate.release.wait()
@@ -197,6 +260,8 @@ class Fixtures:
                     content_type = 'application/javascript'
                     body = b'window.assetLoaded=true;'
                     cache = 'max-age=600'
+                elif path == '/media-frame':
+                    body = b'<!doctype html><title>MEDIA_FRAME</title><iframe src="/media/film.webm"></iframe>'
                 elif path == '/frame-page':
                     body = FRAME_PAGE
                 elif path == '/hash-page':

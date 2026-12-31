@@ -20,6 +20,9 @@ class QuietProbeTest(unittest.TestCase):
         self.assertEqual(quiet.still_heard(before, heard, heard), ['app', 'browser', 'audio'])
         self.assertEqual(quiet.still_heard(before, heard, wakes(app=10, browser=1, audio=215, renderer=100)),
                          ['audio'])
+        busy = wakes(app=10, browser=1, audio=115, renderer=100)
+        busy['browser']['cpu'] = 100  # A loop that never sleeps does not wake.
+        self.assertEqual(quiet.still_heard(before, heard, busy), ['browser'])
 
     def test_only_the_thread_of_the_host_counts(self):
         rows = [dict(role='browser', thread='main', wakes=2, cpu=1), dict(role='browser', thread='Chrome_IOThread',

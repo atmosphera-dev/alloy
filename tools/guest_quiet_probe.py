@@ -217,9 +217,13 @@ def has_audio_service(app):
 
 def still_heard(before, heard, after):
     """The processes that wake more often than before anybody listened, by more than
-    a quarter of what a listener adds."""
-    return [role for role in heard if heard[role]['wakes'] > before[role]['wakes'] + 20 and
-            after[role]['wakes'] > before[role]['wakes'] + (heard[role]['wakes'] - before[role]['wakes']) / 4]
+    a quarter of what a listener adds, or that are busy without waking."""
+    def more(role):
+        first = before[role]
+        added = heard[role]['wakes'] - first['wakes']
+        return (added > 20 and after[role]['wakes'] > first['wakes'] + added / 4 or
+                after[role]['cpu'] > first['cpu'] + MOST_CPU_PERCENT)
+    return [role for role in heard if more(role)]
 
 
 def sound(app, base, seconds, rounds):
@@ -305,7 +309,7 @@ def main():
     parser.add_argument('--seconds', type=float, help='how long a guest is left alone or watched')
     parser.add_argument('--rounds', type=int)
     args = parser.parse_args()
-    if (args.rounds or 1) < 1 or (args.seconds or 1) <= 0:
+    if any(value is not None and value <= 0 for value in (args.rounds, args.seconds)):
         parser.error('--rounds and --seconds have to be positive')
     out, evidence = args.out.resolve(), args.evidence.resolve()
     evidence.mkdir(parents=True)

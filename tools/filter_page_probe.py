@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import signal
 import tempfile
@@ -23,6 +24,7 @@ import time
 import traceback
 from urllib.parse import quote
 
+from guest_test_support.file_watch import times_opened
 from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
 from regular_download_probe import App, Missing, crash_stack
 from workspace import temp_path, validate_output, workspace_path
@@ -35,6 +37,7 @@ DATA = REPO / 'tools/testdata/alloy-data'
 MODES = ('default', 'disk', 'stateless', 'memory', 'encrypted')
 SITE, OTHER, ADS = 'news.localhost', 'shop.localhost', 'adserver.localhost'
 WRAPPER, TARGET = 'wrapper.localhost', 'target.localhost'
+LISTED, OWN, PLAIN = 'listed.localhost', 'own.localhost', 'plain.localhost'  # Whole sites that a rule blocks.
 AGGRESSIVE, STANDARD, ALLOW = range(3)
 WAIT = 60  # Only ends a stuck case; no result depends on how long something takes.
 RULES = f"""! Rules of the filter page probe
@@ -46,6 +49,7 @@ RULES = f"""! Rules of the filter page probe
 ##.LateAd
 ##.BesideAd
 ||{ADS}^*/blocked
+||{LISTED}^
 """
 DEBOUNCE = [{'include': [f'*://{WRAPPER}/*'], 'exclude': [], 'action': 'redirect', 'param': 'url'}]
 # Each holds something from another site, and nothing of the page's own comes after it: Brave shows
@@ -414,6 +418,166 @@ def own_rules(mode, root, start, port, asked, data):
     app.quit()
 
 
+def outcome(app, view, url, after, ends=False):
+    """What became of the load: 'open' or 'blocked', or 'refused' if its context ends."""
+    while True:
+        app.wait('loading', view, lambda row: not row['loading'], after)
+        found = {row['error']: row for row in app.events[after:]
+                 if row['event'] == 'load-error' and row['name'] == view and row['url'] == url}
+        if BLOCKED_BY_CLIENT in found:
+            return 'blocked'
+        if [row for row in app.events[after:] if row['event'] == 'loaded' and row['name'] == view
+                and row['url'] == url and row['status'] == 200]:
+            return 'open'
+        if ABORTED in found and ends:
+            return 'refused'
+        # The standard mode ends the load of a listed site and starts it again with a storage of its own.
+        after = 1 + next(at for at, row in enumerate(app.events) if at >= after and row['event'] == 'loading'
+                         and row['name'] == view and not row['loading'])
+
+
+BLOCKED_BY_CLIENT, ABORTED = -20, -3
+
+
+def whole_site(app, view, host, port, asked, path):
+    """Loads a page of the site, and compares what the app hears with what its server hears."""
+    url, after = f'http://{host}:{port}/{path}', len(app.events)
+    app.send('load', view, url=url)
+    said = outcome(app, view, url, after)
+    assert ((host, f'/{path}') in asked) == (said == 'open'), (said, asked)
+    return said
+
+
+def new_context(app, name, mode, root, strict=True):
+    app.ask('context', name, 'context', mode=mode, path=str(root / f'profile-{name}'))
+    if strict:
+        app.ask('adblock-mode', name, 'adblock-mode', mode=AGGRESSIVE)
+
+
+def new_view(app, context, name, port):
+    app.send('view', name, context=context, url=f'http://{SITE}:{port}/{name}', folder='/nowhere')
+    app.wait('loaded', name)
+
+
+def whole_page(mode, root, start, port, asked, data):
+    """A list blocks a whole site: in the strict mode from the very first page of the app on, which waits for the
+    lists; in the standard mode and without blocking it opens."""
+    text, = (data / 'lists/components').glob('*/list.txt')
+    with held_back(text) as awaited:
+        app = start()
+        new_context(app, 'context', mode, root)
+        url = f'http://{LISTED}:{port}/first'
+        app.send('view', 'view', context='context', url=url, folder='/nowhere')
+        until(awaited, 'nobody reads the lists')
+        with suppress(Missing):  # Time enough for a page that does not wait.
+            raise AssertionError(app.wait('loading', 'view', lambda row: not row['loading'], limit=4))
+        assert not asked, asked
+    assert outcome(app, 'view', url, 0) == 'blocked' and not asked, asked
+    for number, (chosen, wanted) in enumerate(((STANDARD, 'open'), (AGGRESSIVE, 'blocked'), (ALLOW, 'open'),
+                                               (AGGRESSIVE, 'blocked'))):
+        app.ask('adblock-mode', 'context', 'adblock-mode', mode=chosen)
+        said = whole_site(app, 'view', LISTED, port, asked, f'mode-{number}')
+        assert said == wanted, (number, chosen, said)
+        assert whole_site(app, 'view', OTHER, port, asked, f'other-{number}') == 'open'
+    app.quit()
+
+
+def own_whole_page(mode, root, start, port, asked, data):
+    """The user's own rules, and what the user lets pass, count for the pages of their own context only."""
+    app = start(disk=True)
+    # The plain profile's rules are a setting of the process.
+    app.ask('global-preference', 'app', 'global-preference', preference='brave.ad_block.custom_filters',
+            value=f'||{PLAIN}^')
+    kinds = {'plain': 'default', 'a': mode, 'b': mode}
+    for name, kind in kinds.items():
+        new_context(app, name, kind, root)
+    if mode != 'stateless':  # It takes no rules of its own.
+        app.ask('own-rules', 'a', 'own-rules', rules=f'||{OWN}^')
+    for name in kinds:
+        new_view(app, name, f'view-{name}', port)
+    if mode != 'stateless':
+        until(lambda: whole_site(app, 'view-a', OWN, port, asked, f'{time.monotonic_ns()}') == 'blocked',
+              'the own rule never applied to a whole page')
+
+    def said(path):
+        return {name: tuple(whole_site(app, f'view-{name}', host, port, asked, f'{path}-{name}')
+                            for host in (LISTED, OWN, PLAIN)) for name in kinds}
+    own = 'open' if mode == 'stateless' else 'blocked'
+    wanted = {'plain': ('blocked', 'open', 'blocked'), 'a': ('blocked', own, 'open'), 'b': ('blocked', 'open', 'open')}
+    assert said('rules') == wanted, said('again')
+
+    def go_on(name, path, always):
+        assert whole_site(app, f'view-{name}', LISTED, port, asked, path) == 'blocked'
+        after = len(app.events)
+        app.send('script', f'view-{name}', code=f"""if ({json.dumps(always)}) document.querySelector(
+            '#dont-warn-again-checkbox').click(); document.querySelector('#primary-button').click()""")
+        assert outcome(app, f'view-{name}', f'http://{LISTED}:{port}/{path}', after) == 'open'
+    go_on('a', 'once', always=False)
+    new_view(app, 'a', 'later-a', port)
+    assert [whole_site(app, view, LISTED, port, asked, f'after-once-{view}')
+            for view in ('later-a', 'view-b', 'view-plain')] == ['blocked'] * 3
+    go_on('plain', 'plain-always', always=True)
+    until(lambda: whole_site(app, 'view-plain', LISTED, port, asked, f'{time.monotonic_ns()}') == 'open',
+          'the choice for the plain profile was not kept')
+    assert [whole_site(app, view, LISTED, port, asked, f'after-plain-{view}')
+            for view in ('later-a', 'view-b')] == ['blocked'] * 2, 'the choice for the plain profile reached another'
+    go_on('a', 'always', always=True)
+    if mode != 'stateless':
+        until(lambda: whole_site(app, 'later-a', LISTED, port, asked, f'{time.monotonic_ns()}') == 'open',
+              'the choice for this context was not kept')
+    assert whole_site(app, 'view-b', LISTED, port, asked, 'after-always') == 'blocked', 'the choice reached another'
+    app.quit()
+
+
+def services(mode, root, start, port, asked, data):
+    """Every context reads the lists once, and nobody else does: not the process, which has no page of its own."""
+    text, = (data / 'lists/components').glob('*/list.txt')
+    names = ['one'] if mode in ('default', 'disk') else ['one', 'two', 'three']
+    with times_opened(text) as opened:
+        app = start()
+        for name in names:
+            new_context(app, name, mode, root)
+            new_view(app, name, f'view-{name}', port)
+            assert whole_site(app, f'view-{name}', LISTED, port, asked, name) == 'blocked'
+        app.quit()
+        assert opened() == len(names), f'{opened()} services read the lists for {len(names)} contexts'
+
+
+def gone(mode, root, start, port, asked, data):
+    """Contexts that are closed, locked or lose the site while a page of theirs is being checked."""
+    app, chance = start(), random.Random(1)
+    said = {}
+    for number in range(ROUNDS):
+        name, view, url = f'c{number}', f'v{number}', f'http://{LISTED}:{port}/{number}'
+        path = root / ('profile' if mode == 'encrypted' else f'profile{number}')
+        app.ask('context', name, 'context', mode=mode, path=str(path))
+        app.ask('adblock-mode', name, 'adblock-mode', mode=AGGRESSIVE)
+        after = len(app.events)
+        app.send('view', view, context=name, url=url, folder='/nowhere')
+        app.wait('created', view)
+        time.sleep(chance.choice((0, 0, 0.005, 0.02, 0.1)))
+        how = 'lock' if mode == 'encrypted' and number % 2 else 'delete' if mode == 'encrypted' else 'close'
+        if how == 'delete':
+            app.send('delete', name, url=url)
+            app.wait('deleted', name)
+            became = outcome(app, view, url, after, ends=True)
+            said[became] = said.get(became, 0) + 1
+        if how != 'close':
+            app.ask('lock', name, 'locked')
+        else:
+            app.send('close', view)
+        app.wait('closed', view)
+        app.ask('release', name, 'released')
+    assert not asked, asked
+    assert set(said) <= {'blocked', 'refused'}, said
+    new_context(app, 'last', mode, root)
+    new_view(app, 'last', 'last-view', port)
+    assert whole_site(app, 'last-view', LISTED, port, asked, 'last') == 'blocked'
+    app.quit()
+    return said
+
+
+ROUNDS = 40
 BROKEN = {
     'no list': lambda lists: next(lists.glob('components/*/list.txt')).unlink(),
     'no catalog': lambda lists: (lists / 'catalog/list_catalog.json').unlink(),
@@ -512,13 +676,15 @@ def judge(case, mode, root, app, port, asked, restart):
 # They start the app themselves.
 STARTS = {'early-page': early_page, 'broken-lists': broken_lists, 'every-start': every_start,
           'changed-lists': changed_lists, 'many-lists': many_lists, 'damaged-cache': damaged_cache,
-          'own-rules': own_rules}
+          'own-rules': own_rules, 'whole-page': whole_page, 'own-whole-page': own_whole_page, 'services': services,
+          'gone': gone}
 # An app can switch off the copy of the lists that the engine keeps in a profile.
 UNCACHED = {'early-page-uncached': early_page, 'broken-lists-uncached': broken_lists,
             'every-start-uncached': partial(every_start, cached=False)}
 CASES = ('adverts', 'mode', 'redirect', *STARTS, *UNCACHED)
 # Only these contexts have compiled lists in plain files, and rules that the app can change.
-ONLY = {'damaged-cache': ('disk',), 'many-lists': ('disk',), 'own-rules': ('memory', 'encrypted')}
+ONLY = {'damaged-cache': ('disk',), 'many-lists': ('disk',), 'own-rules': ('memory', 'encrypted'),
+        'own-whole-page': ('stateless', 'memory', 'encrypted'), 'gone': ('stateless', 'memory', 'encrypted')}
 
 
 def run_case(context, mode, case):
@@ -529,12 +695,12 @@ def run_case(context, mode, case):
     try:
         data = data_directory(root)
         with site_server() as (port, asked):
-            def start():
+            def start(disk=mode == 'disk'):
                 nonlocal app
                 switches = ['--disable-features=AdblockDATCache'] if case in UNCACHED else []
                 app = App(context['binary'], context['library'], root,
                           switches=[f'--alloy-data-dir={data}', *switches],
-                          extra={'PROBE_PROFILE_ON_DISK': str(root / 'app/regular')} if mode == 'disk' else None)
+                          extra={'PROBE_PROFILE_ON_DISK': str(root / 'app/regular')} if disk else None)
                 return app
             run = {**STARTS, **UNCACHED}.get(case)
             row.update(pass_=True, detail=run(mode, root, start, port, asked, data) if run
@@ -564,7 +730,9 @@ def main():
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--mode', action='append', choices=MODES)
+    parser.add_argument('--rounds', type=int, default=ROUNDS, help='how often the case "gone" ends a context')
     args = parser.parse_args()
+    globals()['ROUNDS'] = args.rounds
     evidence = args.evidence.resolve()
     assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
     evidence.mkdir(parents=True)

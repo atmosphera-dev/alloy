@@ -24,6 +24,7 @@ std::unique_ptr<ProfileAdBlockService> ProfileAdBlockService::Create(
   brave_shields::AdBlockService::ProfileBackends backends;
   backends.resources=original->ResourceBackend();
   backends.dat=original->DATBackend();
+  backends.keeps_compiled_engines=original->mode()==StorageMode::kEncrypted;
   backends.subscriptions=original->SubscriptionBackend(std::move(fetch));
   backends.observe_close=base::BindRepeating(&ProfileFilterPreferences::ObserveClose,original);
   backends.close_failed=base::BindRepeating(&ProfileFilterPreferences::ConsumerFailed,original,FileStatus::kCancelled);

@@ -497,7 +497,10 @@ blocking modes and that a redirect through a tracker goes straight to its target
 that a page opened at once waits for the lists, and that no page waits forever for
 lists that are missing or damaged. Several starts with one profile show that each of
 them loads pages, that other lists or rules of the user apply at once, and that the
-compiled lists on the disk are used, and made again when they are damaged.
+compiled lists on the disk are used, and made again when they are damaged. Sites that
+a rule blocks as a whole are checked in every mode and in contexts beside each other,
+also while a context ends (`--rounds` sets how often), and the lists must be opened
+once for each context.
 It takes `--out` or `--sdk`, too.
 
 ```sh

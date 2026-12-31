@@ -13,9 +13,11 @@ import socket
 import struct
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 from workspace import validate_output, workspace_path
 from guest_test_support.display import environment
+from guest_test_support.file_watch import times_opened
 from guest_test_support.fixtures import Fixtures, tracker_loopback_aliases
 from guest_test_support import navigation
 from guest_test_support.native_consumer import native_consumer_executable
@@ -486,6 +488,8 @@ def smoke(out, evidence, fixtures):
 
 
 HIDING_RULES = '\n##.alloy-probe-ad\n##.alloy-probe-ad-beside\n'
+LISTED_SITE = 'listed.localhost'
+BLOCKED_BY_CLIENT = -20
 
 
 def hiding(client, fixtures):
@@ -517,16 +521,32 @@ def hiding(client, fixtures):
     return [dict(case='hiding-' + mode, title=row['title']) for row, _, mode in rows]
 
 
+def whole_page(client, fixtures):
+    """In the aggressive mode a site that the lists name does not open at all, and other sites still do."""
+    after = len(client.events)
+    client.send('adblock-mode guest 0')
+    assert client.wait('guest', 'adblock-mode', after=after)['ok']
+    said = []
+    for site in (urlsplit(fixtures.base)._replace(netloc=LISTED_SITE).geturl(), fixtures.base):
+        after = len(client.events)
+        client.send(f'create guest {site}/smoke')
+        said.append(client.wait('guest', 'load', after=after)['status'])
+    assert said == [BLOCKED_BY_CLIENT, 200], said
+    return [dict(case='whole-page', statuses=said)]
+
+
 def blocking(out, evidence, fixtures, data):
     rows = []
     shutil.copytree(data, evidence / 'lists')
     data = evidence / 'lists'
-    with next(data.glob('lists/components/*/list.txt')).open('a') as rules:
-        rules.write(HIDING_RULES)
+    text = next(data.glob('lists/components/*/list.txt'))
+    with text.open('a') as rules:
+        rules.write(HIDING_RULES + f'||{LISTED_SITE}^\n')
     with tracker_loopback_aliases():
         for with_data in (False, True):
             label = 'with-data' if with_data else 'without-data'
-            with Client(out, evidence / label, trusted_certificate=fixtures.certificate) as client:
+            with times_opened(text) as opened, Client(
+                    out, evidence / label, trusted_certificate=fixtures.certificate) as client:
                 client.start(data=data if with_data else None)
                 client.active()
                 deadline = time.monotonic() + 40
@@ -554,7 +574,9 @@ def blocking(out, evidence, fixtures, data):
                 assert observed['trackerExecuted'] is (not with_data), observed
                 if with_data:
                     rows.extend(hiding(client, fixtures))
+                    rows.extend(whole_page(client, fixtures))
                 close_and_observe(client, out)
+                assert opened() == with_data, f'the guest read the lists {opened()} times'
                 rows.append({'case': label, 'query_consumer': query, 'script_consumer': observed})
     return rows
 

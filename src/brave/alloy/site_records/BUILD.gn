@@ -770,6 +770,7 @@ test("alloy_native_grants_unittests") {
     "profile_settings_lifecycle_unittest.cc",
     "visited_link_salts_unittest.cc",
     "whole_page_rules_unittest.cc",
+    "page_hiding_unittest.cc",
     "producer_composition_unittest.cc",
     "record_buckets_unittest.cc",
     "record_local_storage_unittest.cc",

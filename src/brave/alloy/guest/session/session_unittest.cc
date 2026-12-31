@@ -501,6 +501,15 @@ TEST(GuestRendererGone, MessageIsPartOfTheProtocol) {
   EXPECT_EQ((Owner{1, 2, 3, 4}), received.owner);
   EXPECT_EQ(2u, UnpackLostDocument(received.payload));
 }
+TEST(GuestAdvertsHidden, MessageIsPartOfTheProtocol) {
+  Channel channel;
+  Peer guest(Id()), app(Id());
+  ASSERT_TRUE(guest.Send(channel.fds[0], {Message::kAdvertsHidden, {}, 0, {1, 2, 3, 4}, {}}));
+  Envelope received;
+  ASSERT_TRUE(app.Receive(channel.fds[1], &received));
+  EXPECT_EQ(Message::kAdvertsHidden, received.message);
+  EXPECT_EQ((Owner{1, 2, 3, 4}), received.owner);
+}
 TEST(GuestNavigationControl, OnlyStopHasNoRequest) {
   for (auto control : {NavigationControl::kBack, NavigationControl::kForward,
                        NavigationControl::kReload, NavigationControl::kReloadIgnoreCache}) {
@@ -602,6 +611,20 @@ TEST(GuestControlQueue, NavigationStateKeepsOnlyTheLatestBehindItsCauses) {
                 {Message::kNavigationState, "other view"}, {Message::kDocumentStarted, ""},
                 {Message::kNavigationComplete, "200"}, {Message::kNavigationState, "latest"}}),
             sent);
+}
+// An app must know the address of a document before it hears that it is hidden.
+TEST(GuestControlQueue, ALaterStateNeverReplacesOneFromBeforeTheHiding) {
+  ControlQueue queue;
+  const Owner page{1, 1, 1, 1}, other{2, 1, 1, 1};
+  queue.Push({Message::kNavigationState, {}, 0, page, "address"});
+  queue.Push({Message::kNavigationState, {}, 0, other, "other view"});
+  queue.Push({Message::kAdvertsHidden, {}, 0, page, "hidden"});
+  queue.Push({Message::kNavigationState, {}, 0, page, "loaded"});
+  queue.Push({Message::kNavigationState, {}, 0, page, "latest"});
+  queue.Push({Message::kNavigationState, {}, 0, other, "other latest"});
+  std::vector<std::string> sent;
+  for (; !queue.empty(); queue.pop_front()) sent.push_back(queue.front().payload);
+  EXPECT_EQ((std::vector<std::string>{"address", "hidden", "latest", "other latest"}), sent);
 }
 TEST(GuestControlQueue, NavigationStateBeingSentNeverChanges) {
   ControlQueue queue;

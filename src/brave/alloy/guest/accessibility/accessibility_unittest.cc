@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/accessibility/tree_stream.h"
+#include "brave/alloy/guest/accessibility/asked_frames.h"
 #include "brave/alloy/guest/accessibility/model.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/protocol/session.h"
@@ -123,6 +124,51 @@ TEST(GuestAccessibility, TreeDataAloneIsNoMisfitWhileTheTreeIsAwaited) {
   EXPECT_EQ(trees.Find(id)->data().focus_id, 2);
   trees.Clear();
   EXPECT_TRUE(trees.IsEarly(focus));
+}
+// An app that asks again and again, and a frame that answers late or never.
+TEST(GuestAccessibility, QuestionsToAFrameDoNotAddUp) {
+  const auto hangs = ui::AXTreeID::CreateNewAXTreeID(), other = ui::AXTreeID::CreateNewAXTreeID();
+  AskedFrames asked;
+  EXPECT_TRUE(asked.Ask(hangs));
+  EXPECT_TRUE(asked.Ask(other));
+  EXPECT_FALSE(asked.Answered(other));  // It was asked once, so that was all.
+  for (int i = 0; i < 20; ++i) EXPECT_FALSE(asked.Ask(hangs));
+  EXPECT_TRUE(asked.Ask(other)) << "one frame waited for another one";
+  EXPECT_TRUE(asked.Answered(hangs)) << "the answer can be older than the last question";
+  EXPECT_TRUE(asked.Ask(hangs));
+  EXPECT_FALSE(asked.Answered(hangs));
+  EXPECT_FALSE(asked.Answered(hangs)) << "an update that nobody asked for";
+  // A new question takes the place of all before it.
+  EXPECT_TRUE(asked.Ask(hangs)); EXPECT_FALSE(asked.Ask(hangs));
+  asked.Restart(hangs);
+  EXPECT_FALSE(asked.Answered(hangs));
+  // A frame that is gone is not waited for.
+  EXPECT_TRUE(asked.Ask(hangs));
+  asked.Prune([&](const ui::AXTreeID& frame) { return frame != hangs; });
+  EXPECT_TRUE(asked.Ask(hangs));
+}
+TEST(GuestAccessibility, ManyQuestionsBecomeOneMore) {
+  OpenQuestion question;
+  EXPECT_TRUE(question.Ask());
+  for (int i = 0; i < 20; ++i) EXPECT_FALSE(question.Ask());
+  EXPECT_TRUE(question.Close());
+  EXPECT_TRUE(question.Ask());
+  EXPECT_FALSE(question.Close());
+  EXPECT_FALSE(question.Close());
+}
+// The answer to a question clears the whole tree and builds it again. The app can still
+// act on what it knows.
+TEST(GuestAccessibility, AWholeTreeForATreeThatIsHeldKeepsItsElements) {
+  TreeStream trees;
+  const auto id = ui::AXTreeID::CreateNewAXTreeID();
+  ASSERT_TRUE(trees.Update(Initial(id)));
+  const auto button = NodeGeneration(trees, 2);
+  auto answer = Initial(id);
+  answer.updates.front().node_id_to_clear = 1;
+  EXPECT_TRUE(TreeStream::HasNodes(answer));
+  ASSERT_TRUE(trees.Update(answer));
+  EXPECT_NE(trees.Resolve(id.ToString(), 1, 2, button), nullptr);
+  EXPECT_EQ(trees.Delta().FindList("trees")->size(), 1u) << "an answer without a change is an answer, too";
 }
 TEST(GuestAccessibility, TreeRetirementCannotResurrectOriginalGeneration) {
   TreeStream trees;

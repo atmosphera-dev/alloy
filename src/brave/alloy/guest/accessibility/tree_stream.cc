@@ -76,8 +76,10 @@ bool TreeStream::Update(const ui::AXUpdatesAndEvents& update) {
   return found->second->value.root() != nullptr;
 }
 bool TreeStream::IsEarly(const ui::AXUpdatesAndEvents& update) const {
-  return !Find(update.ax_tree_id) &&
-      std::ranges::all_of(update.updates, [](const auto& change) { return change.nodes.empty(); });
+  return !Find(update.ax_tree_id) && !HasNodes(update);
+}
+bool TreeStream::HasNodes(const ui::AXUpdatesAndEvents& update) {
+  return std::ranges::any_of(update.updates, [](const auto& change) { return !change.nodes.empty(); });
 }
 bool TreeStream::Location(const ui::AXTreeID& id, const ui::AXLocationAndScrollUpdates& update) {
   auto found = trees_.find(id);

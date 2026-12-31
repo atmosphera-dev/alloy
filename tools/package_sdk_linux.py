@@ -18,7 +18,7 @@ from workspace import runtime_lock, validate_output, workspace_path
 
 ALLOY_VERSION = '0.3.6'
 SDK_NAME = f'alloy-{ALLOY_VERSION}-linux-x64'
-SDK_API_HASH = 'b297b2a29ab4ef940ba3db22136ce7e5c47bc700'
+SDK_API_HASH = '6ae9e7e9275e0b5706e00c40e995c4d2644aa3ee'
 SDK_HEADER_LISTS = {
     'cef_paths.gypi': ('autogen_cpp_includes', 'autogen_capi_includes'),
     'cef_paths2.gypi': ('includes_common', 'includes_common_capi', 'includes_capi',

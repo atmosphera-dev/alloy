@@ -21,15 +21,17 @@ bool PackFrame(const FrameInfo& info, std::string* payload) {
       std::to_string(info.width), std::to_string(info.height),
       std::to_string(info.stride), std::to_string(info.bytes),
       format, info.has_reference ? "1" : "0",
-      std::to_string(info.reference_time_us), std::to_string(info.source_time_us)}, payload);
+      std::to_string(info.reference_time_us), std::to_string(info.source_time_us),
+      info.adverts_hidden ? "1" : "0"}, payload);
 }
 bool UnpackFrame(const Owner& owner, const std::string& payload, FrameInfo* info) {
   std::vector<std::string> fields;
   uint64_t values[10] = {};
   uint64_t reference = 0;
   int64_t source = 0;
-  if (!UnpackFields(payload, 14, &fields) ||
+  if (!UnpackFields(payload, 15, &fields) ||
       (fields[11] != "0" && fields[11] != "1") ||
+      (fields[14] != "0" && fields[14] != "1") ||
       !ParseUnsigned(fields[12], &reference) || !ParseSigned(fields[13], &source) ||
       (fields[11] == "0" && reference != 0)) return false;
   for (size_t i = 0; i < 10; ++i)
@@ -51,7 +53,7 @@ bool UnpackFrame(const Owner& owner, const std::string& payload, FrameInfo* info
   }
   *info = {owner, values[0], values[1], values[2], values[3], values[4], values[5],
            static_cast<int>(values[6]), static_cast<int>(values[7]), stride, bytes,
-           fields[11] == "1", reference, source, std::move(gpu)};
+           fields[11] == "1", reference, source, std::move(gpu), fields[14] == "1"};
   return true;
 }
 

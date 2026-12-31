@@ -84,6 +84,47 @@ while the page was idle and no request is there to complete. The view stays open
 completes after this call. Closing a view does not cause it, and the crash of a
 cross-site frame inside the page is not reported.
 
+## When the advertisements of a page are hidden
+
+`OnAdvertsHidden(view, document)` says that the first round of hiding is over in
+`document`: the filter lists were asked about everything that the document had when it
+was parsed, and what they name is hidden. The same goes for each frame that was parsed
+by then. An app that reads the page itself from here on finds none of it.
+
+The event comes once for each document whose parsing ends or is stopped, also when there
+was nothing to hide, without lists, with ad blocking off, and for files and error pages.
+It comes after the state with the document's address. It does not wait for the load,
+which can end before or after it.
+
+| # | Page | Event |
+|---|---|---|
+| 1 | A picture, a style sheet, an `async` script or a frame never arrives | Comes. The load does not end |
+| 2 | The page never finishes arriving: a script without `async` that hangs, also a `defer` script or a module, a style sheet with a script after it, HTML without an end | None until `Stop()`. Then it comes for what is there |
+| 3 | The page loops in a script while it is parsed | None. Only a new navigation or `Close()` helps |
+| 4 | The page is left before its round is over | None for it. The next document gets its own |
+| 5 | A request ends without a page, for example a download | Comes with the new document number for the page that stays |
+| 6 | A page returns from the back-forward cache | Comes with the new document number |
+
+There is no time limit, so **an app needs its own**, as for the load. In row 2 it calls
+`Stop()` when that runs out.
+
+What a page adds later is hidden soon after it was added, without a word. This includes
+frames that are parsed after the page. In the standard mode a rule that turns out to
+name the site's own content is taken back a moment later.
+
+Pictures and accessibility updates travel by themselves, so one that was on its way can
+arrive after the event and still have an advertisement:
+
+- **Pictures:** wait for one with `HasAdvertsHidden()`. It was taken after the page had
+  drawn itself without them. One comes as soon as the page has drawn, also when nothing
+  in it changes. A page that hangs, waits for a style sheet or is not seen draws nothing,
+  so none comes, though the event did.
+- **Accessibility:** a tree of the page with `loaded: true` has none of them. Where the
+  load may never end, call `Resync()` after the event. The snapshot that comes at once
+  can be older. The next update with the tree of the page (`root_tree`) is its answer.
+  If that snapshot has `coalesced_updates`, the answer may be in it already: call
+  `Resync()` again.
+
 ## Navigation controls
 
 `GoBack()`, `GoForward()` and `Reload(ignore_cache)` return IDs from the same
@@ -98,6 +139,8 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 | 4 | No entry to go to, or nothing to reload | `ERR_ABORTED`, document 0 |
 | 5 | Reload of a page that was the result of a form POST | Where the form data is kept: `ERR_ABORTED`, document 0, and the page stays. A stateless session keeps none and sends a plain GET. The form is never sent again |
 | 6 | `Stop()`, or the page calling `window.stop()`, before the load finished | `ERR_ABORTED` |
+| 7 | A link straight to a video or sound file | As row 1: the HTTP status, once the player has its first data or waits for it in vain. The server is asked twice, for the page and for the player |
+| 8 | A download, also of a video or sound file | `ERR_ABORTED`, and the page before it stays |
 
 Commands apply to what the view shows when they arrive, so each one counts:
 two quick `GoBack()` calls go back two entries, and the first may complete with

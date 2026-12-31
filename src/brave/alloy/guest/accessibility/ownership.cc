@@ -18,6 +18,10 @@
 #include "ui/accessibility/ax_node.h"
 
 namespace alloy::guest::accessibility {
+namespace {
+// As long as a page that is loading waits between two updates of its own.
+constexpr base::TimeDelta kBetweenQuestions = base::Milliseconds(350);
+}
 Connector::Connector(Owner owner, CefRefPtr<CefBrowser> browser,
                        std::function<Geometry()> geometry,
                        std::function<uint64_t()> clock, Event event,
@@ -39,7 +43,7 @@ void Connector::GeometryChanged() {
   DescribePageAgain();
 }
 void Connector::Retire() {
-  retired_ = true; trees_.Clear(); Observe(nullptr); browser_ = nullptr;
+  retired_ = true; ask_again_.Stop(); trees_.Clear(); Observe(nullptr); browser_ = nullptr;
 }
 content::RenderFrameHost* Connector::Frame(const ui::AXTreeID& id) const {
   auto* frame = content::RenderFrameHost::FromAXTreeID(id);
@@ -70,6 +74,7 @@ void Connector::DescribeAgain(content::RenderFrameHost* frame) {
   frame->ForEachRenderFrameHost([this](content::RenderFrameHost* described) {
     if (content::WebContents::FromRenderFrameHost(described) != web_contents()) return;
     trees_.Remove(described->GetAXTreeID());
+    asked_.Restart(described->GetAXTreeID());
     // The same mode with a new token: the page sends its whole tree, also while
     // it is loading, and Chromium ignores what it sent before.
     static_cast<content::RenderFrameHostImpl*>(described)->UpdateAccessibilityMode();
@@ -79,6 +84,20 @@ void Connector::DescribePageAgain() {
   trees_.Clear(); Publish(true);
   if (!retired_ && web_contents()) DescribeAgain(web_contents()->GetPrimaryMainFrame());
 }
+void Connector::AskFrame(content::RenderFrameHost* frame) {
+  // The same question as above. A frame without a process would never answer it.
+  if (frame->IsRenderFrameLive() && asked_.Ask(frame->GetAXTreeID()))
+    static_cast<content::RenderFrameHostImpl*>(frame)->UpdateAccessibilityMode();
+}
+void Connector::AskPage() {
+  if (retired_ || !web_contents() || !page_asked_.Ask()) return;
+  ask_again_.Start(FROM_HERE, kBetweenQuestions, base::BindOnce([](Connector* self) {
+    if (self->page_asked_.Close()) self->AskPage();
+  }, base::Unretained(this)));
+  web_contents()->GetPrimaryMainFrame()->ForEachRenderFrameHost([this](content::RenderFrameHost* frame) {
+    if (content::WebContents::FromRenderFrameHost(frame) == web_contents()) AskFrame(frame);
+  });
+}
 void Connector::Call(Owner owner, const std::string& operation,
                        const std::string& payload, ProviderReply reply) {
   if (retired_ || owner != owner_ || !browser_) { reply(ProviderResult::kCancelled, {}); return; }
@@ -87,7 +106,8 @@ void Connector::Call(Owner owner, const std::string& operation,
     started_ = true; Publish(true); Start();
   } else if (operation == "resync") {
     if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
-    Publish(true);
+    // At once what is known here: the page can hang, or its process can be gone.
+    Publish(true); AskPage();
   } else if (operation == "action") {
     if (!started_) { reply(ProviderResult::kFailed, {}); return; }
     Action(payload, std::move(reply));
@@ -101,7 +121,8 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   // The live native frame registry, not a late deletion callback's current ID,
   // owns retirement. This also covers inactive/BFCache frames and descendants
   // hidden by a pending ancestor navigation.
-  trees_.Prune([this](const ui::AXTreeID& tree) { return Frame(tree) != nullptr; });
+  const auto owns = [this](const ui::AXTreeID& tree) { return Frame(tree) != nullptr; };
+  trees_.Prune(owns); asked_.Prune(owns);
   auto geometry = geometry_();
   auto* main_frame = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
   const auto root_tree = main_frame ? main_frame->GetAXTreeID() : ui::AXTreeIDUnknown();
@@ -167,6 +188,9 @@ void Connector::AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details
   if (!frame || trees_.IsEarly(details)) return;
   if (!trees_.Update(details)) { DescribeAgain(frame); Publish(false); return; }
   Publish(false, details.ax_tree_id, &details);
+  // Chromium refuses what a frame sent before it was asked, and the browser's own
+  // reports have no elements. So the first update with some is the answer.
+  if (TreeStream::HasNodes(details) && asked_.Answered(details.ax_tree_id)) AskFrame(frame);
 }
 void Connector::AccessibilityLocationChangesReceived(const ui::AXTreeID& id,
     ui::AXLocationAndScrollUpdates& details) {

@@ -148,6 +148,23 @@ class AlloyGuestViewHandler : public virtual CefBaseRefCounted {
   virtual void OnRendererGone(CefRefPtr<AlloyGuestView> view,
                               uint64_t document) {}
   ///
+  /// The first round of hiding advertisements is over in |document|: the filter
+  /// lists were asked about all that the document had when it was parsed, and
+  /// what they name is hidden. The same goes for each of its frames that was
+  /// parsed by then. It does not wait for the load, which can end before or
+  /// after it, and it does not say that anything was hidden. It comes once for
+  /// each document whose parsing ends or is stopped, also without lists, with
+  /// ad blocking off, and for files and error pages. A page that never finishes
+  /// arriving, for example because a script hangs, gets it only after Stop(). A
+  /// page that loops while it is parsed never gets it. So an app needs its own
+  /// limit, as for the load. What the page adds later is hidden soon after it
+  /// was added, without a word. Pictures that were on their way can still show
+  /// an advertisement: see AlloyGuestFrame::HasAdvertsHidden.
+  ///
+  /*--cef()--*/
+  virtual void OnAdvertsHidden(CefRefPtr<AlloyGuestView> view,
+                               uint64_t document) {}
+  ///
   /// View requests/owners retired. No further callback is delivered for it.
   /// |reason| distinguishes "closed", "cancelled" and "failed".
   ///

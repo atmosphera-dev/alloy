@@ -29,6 +29,7 @@ struct FrameInfo {
   uint64_t reference_time_us = 0;
   int64_t source_time_us = 0;
   media::GpuLayout gpu;
+  bool adverts_hidden = false;  // Taken after the first round of hiding was drawn.
 };
 inline bool IsAdvancingCpuPicture(const FrameInfo& info) {
   // A new Viz capturer stamps its first delivered picture at zero. That

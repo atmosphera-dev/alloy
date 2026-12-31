@@ -147,15 +147,16 @@ class AlloyGuestMedia : public virtual CefBaseRefCounted {
   /// applies. Capacity exhaustion reports gaps; capture never waits or spills.
   /// False means unqueued, also while a capture runs; OnStreamState("configured", ...)
   /// confirms admission. After Stop() it can be called again, with any format. From
-  /// then on |handler| gets every callback, in place of an earlier one.
+  /// then on |handler| gets every callback, as after Attach().
   ///
   /*--cef()--*/
   virtual bool Start(CefRefPtr<AlloyGuestMediaHandler> handler,
                       int sample_rate, int channel_layout, int frames_per_packet,
                       uint32_t packet_slots, uint64_t byte_budget) = 0;
   ///
-  /// Queue a four-timestamp exchange. Repeat to tighten uncertainty or after a
-  /// clock/device discontinuity. Completion arrives through OnClockSample.
+  /// Queue a four-timestamp exchange. It needs a handler, from Attach() or Start(),
+  /// but no capture. Repeat to tighten uncertainty or after a clock/device
+  /// discontinuity. Completion arrives through OnClockSample.
   ///
   /*--cef()--*/
   virtual bool SynchronizeClock() = 0;
@@ -176,6 +177,14 @@ class AlloyGuestMedia : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual bool Stop() = 0;
+  ///
+  /// Give the view's media |handler| without starting the capture, for example to
+  /// compare clocks only. It gets every callback from here on, in place of an
+  /// earlier one, which then hears nothing more, OnClosed neither. False when the
+  /// view has closed.
+  ///
+  /*--cef()--*/
+  virtual bool Attach(CefRefPtr<AlloyGuestMediaHandler> handler) = 0;
 };
 #endif
 #endif

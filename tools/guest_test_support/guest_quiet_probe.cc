@@ -138,6 +138,14 @@ class Guest final : public AlloyGuestSessionHandler, public AlloyGuestViewHandle
     return Wait(lock, [this] { return stopped_; });
 #endif
   }
+  bool Attach() {
+#if defined(ALLOY_WITHOUT_STOP)
+    return false;
+#else
+    std::lock_guard lock(mutex_);
+    return media_ && media_->Attach(this);
+#endif
+  }
   int64_t Time() {
     std::unique_lock lock(mutex_);
     const auto before = samples_;
@@ -293,6 +301,7 @@ int main() {
       else if (command == "play") time = guest->Sound();
       else if (command == "listen") time = guest->Listen() ? 0 : -1;
       else if (command == "leave") time = guest->Leave() ? 0 : -1;
+      else if (command == "attach") time = guest->Attach() ? 0 : -1;
       else if (command == "clock") time = guest->Time();
       else if (command == "sound") { guest->Report(); time = 0; }
       else if (command == "close") { time = guest->Close(); guests.erase(number); }

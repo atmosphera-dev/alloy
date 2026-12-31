@@ -403,6 +403,9 @@ class Client final : public AlloyGuestMedia {
                int frames, uint32_t slots, uint64_t budget) override {
     return state_->Start(std::move(handler), rate, layout, frames, slots, budget);
   }
+  bool Attach(CefRefPtr<AlloyGuestMediaHandler> handler) override {
+    return state_->Attach(std::move(handler));
+  }
   bool Stop() override { return state_->Stop(); }
   bool SynchronizeClock() override { return state_->Synchronize(); }
   uint64_t GetAppTimeUs() override { return AppTimeUs(); }

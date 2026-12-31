@@ -99,7 +99,7 @@ timing. `SynchronizeClock()` reports `guest_us = app_us + offset_us`,
 uncertainty and a mapping generation (zero means no mapping). Schedule against
 the app playback device's presentation clock; callback arrival is not source
 time and the guest has no speaker fallback. `Stop()` ends the capture when nobody
-listens, and `Start` begins it again. See
+listens, and `Start` begins it again; the clock needs no capture. See
 [guest media](guest-media.md).
 
 `view->GetIntegration()` exposes `AlloyGuestIntegration`. Start its handler

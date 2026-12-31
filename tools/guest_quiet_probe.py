@@ -216,6 +216,14 @@ def sound(app, base, seconds, rounds):
     result = {}
     root = app.process.pid
     app.must('open', 0, f'{base}/small')
+    assert app.ask('clock') < 0, 'the clock answered without a handler'
+    app.must('attach')
+    for _ in range(20):
+        app.must('clock')
+    assert not has_audio_service(app), 'the clock alone has started an audio service'
+    app.must('sound')
+    assert app.last['sound']['samples'] == 20 and not app.last['sound']['packets'], app.last
+
     def packets():
         app.must('sound')
         return app.last['sound']

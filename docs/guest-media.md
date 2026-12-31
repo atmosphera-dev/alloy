@@ -136,8 +136,8 @@ the session clock itself does not reset or move backwards.
 `guest_us = app_us + offset_us`, an uncertainty bound and mapping generation.
 The tightest compatible sample is retained. Incompatible intervals start a new
 mapping epoch. Generation zero explicitly retires a failed/cancelled exchange;
-final OnClosed retires remaining exchanges. Exchanges go on
-after `Stop()`. Use `GetAppTimeUs()` for app input
+final OnClosed retires remaining exchanges. It needs a handler but no sound capture:
+`Attach(handler)` gives one without a capture, and exchanges go on after `Stop()`. Use `GetAppTimeUs()` for app input
 capture in the same domain. The app schedules video against its playback
 device's presentation clock, with its own buffering/resampling and loss choices.
 

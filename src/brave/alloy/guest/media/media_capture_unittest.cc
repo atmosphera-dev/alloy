@@ -346,5 +346,38 @@ TEST(GuestMediaCapture, HeldPacketsOutliveTheirCaptureAndThenLetItsMemoryGo) {
   listener->held.clear();
   EXPECT_TRUE(guest.Until(listener, [&] { return !Slots(); }));
 }
+TEST(GuestMediaCapture, TheClockNeedsAHandlerButNoCapture) {
+  Guest guest;
+  CefRefPtr<Listener> listener = new Listener;
+  guest.Play(true);
+  EXPECT_FALSE(guest.client->SynchronizeClock());
+  ASSERT_TRUE(guest.client->Attach(listener));
+  ASSERT_TRUE(guest.client->SynchronizeClock());
+  ASSERT_TRUE(guest.Until(listener, [&] { return listener->samples == 1; }));
+  EXPECT_EQ(std::vector<std::string>{"clock"}, guest.operations);
+  EXPECT_FALSE(guest.capturing());
+  ASSERT_TRUE(guest.Start(listener));
+  ASSERT_TRUE(guest.UntilPackets(listener, 1));
+  ASSERT_TRUE(guest.Stop(listener));
+  ASSERT_TRUE(guest.UntilStopped(listener));
+  ASSERT_TRUE(guest.client->SynchronizeClock());
+  ASSERT_TRUE(guest.Until(listener, [&] { return listener->samples == 2; }));
+  EXPECT_FALSE(guest.capturing());
+}
+TEST(GuestMediaCapture, TheLatestHandlerHearsEverythingFromThenOn) {
+  Guest guest;
+  CefRefPtr<Listener> first = new Listener, second = new Listener;
+  guest.Play(true);
+  ASSERT_TRUE(guest.client->Attach(first));
+  ASSERT_TRUE(guest.Start(second));
+  ASSERT_TRUE(guest.UntilPackets(second, 2));
+  EXPECT_TRUE(first->states.empty());
+  EXPECT_EQ(0, first->packets);
+  ASSERT_TRUE(guest.Stop(second));
+  guest.sink->Retire();
+  guest.sink->Wait();
+  EXPECT_EQ(0, first->closed);
+  EXPECT_EQ(1, second->closed);
+}
 }  // namespace
 }  // namespace alloy::guest::media

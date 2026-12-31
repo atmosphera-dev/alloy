@@ -151,6 +151,18 @@ TEST(GuestAccessibility, ANewStartDoesNotWaitAndNoLostWordStopsTheUpdates) {
   gate.Sent(0);  // It could not be written, so nobody will take it.
   EXPECT_TRUE(gate.Changed());
 }
+TEST(GuestAccessibility, NothingLeavesWhilePaused) {
+  UpdateGate gate;
+  EXPECT_TRUE(gate.Changed()); gate.Sent(1);
+  gate.Pause(); gate.Pause();
+  EXPECT_FALSE(gate.Changed()); EXPECT_FALSE(gate.Taken(1));
+  EXPECT_FALSE(gate.Changed()); EXPECT_FALSE(gate.StartOver()); EXPECT_FALSE(gate.Taken(0));
+  gate.Resume();
+  EXPECT_TRUE(gate.StartOver()); gate.Sent(2);
+  // An update of before the pause does not hold up the snapshot after it.
+  gate.Pause(); gate.Resume();
+  EXPECT_TRUE(gate.StartOver());
+}
 TEST(GuestAccessibility, EventsThatWaitAreJoined) {
   const auto page = ui::AXTreeID::CreateNewAXTreeID(), frame = ui::AXTreeID::CreateNewAXTreeID();
   const auto event = [](int node, ax::mojom::Event kind, int request = 0) {

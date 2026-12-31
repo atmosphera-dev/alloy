@@ -48,6 +48,13 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         if (auto state = weak.lock()) state->Later([state = state.get()] { state->Fail(); });
     });
   }
+  // The order of these calls is the order in which the guest gets them.
+  bool SetPaused(bool paused) {
+    std::lock_guard order(pause_order_);
+    if (!Call(paused ? "pause" : "resume")) return false;
+    std::lock_guard lock(mutex_);
+    paused_ = paused; return true;
+  }
   uint64_t Send(const CefString& source, uint64_t document, uint64_t geometry,
                 const CefString& tree, uint64_t tree_generation, int node,
                 uint64_t node_generation, const CefString& action,
@@ -64,7 +71,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     stream::InteractionData input{0, document, geometry, 0, capture, 0,
         source.ToString(), "ax", {}, stream::WriteDetails(details)};
     std::lock_guard lock(mutex_);
-    if (!started_ || retired_ || !owner_ || !known_) return 0;
+    // While paused nothing comes that could make the model ready again. The guest has the
+    // trees and decides.
+    if (!started_ || retired_ || !owner_ || (!known_ && !paused_)) return 0;
     Owner original = *owner_; original.document = document;
     return endpoint_.interact(Feature::kAccessibility, original, "action", std::move(input));
   }
@@ -185,20 +194,22 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     recovery_ = recovery;
     std::weak_ptr<State> weak = shared_from_this();
     // The guest orders its complete snapshot before this reply, and the reader keeps that order.
-    auto complete = [weak, recovery](ProviderResult result, uint64_t, std::string) {
+    auto complete = [weak, recovery](ProviderResult result, uint64_t, std::string value) {
       if (auto state = weak.lock())
-        state->Later([state = state.get(), recovery, result] {
-          state->CompleteResync(recovery, result);
+        state->Later([state = state.get(), recovery, result, value = std::move(value)] {
+          state->CompleteResync(recovery, result, value);
         });
     };
     if (!endpoint_.owned_call || !endpoint_.owned_call(Feature::kAccessibility, owner,
         "resync", {}, complete)) complete(ProviderResult::kUnavailable, 0, {});
   }
-  void CompleteResync(const std::shared_ptr<Recovery>& recovery, ProviderResult result) {
+  void CompleteResync(const std::shared_ptr<Recovery>& recovery, ProviderResult result,
+                      const std::string& value) {
     if (recovery_ != recovery) return;
     recovery_.reset();
     {
       std::lock_guard lock(model_mutex_);
+      if (result == ProviderResult::kOk && value == kPausedReply) { projection_.PostponeResync(); return; }
       // An unready model here means assembly/JSON/sequence validation rejected
       // that response, not a reason to wait forever on a latched request.
       if (result == ProviderResult::kOk && projection_.CompleteResync()) return;
@@ -249,13 +260,14 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     std::lock_guard lock(mutex_); done_ = true; ended_.notify_all();
   }
   const ExtensionEndpoint endpoint_;
+  std::mutex pause_order_;  // Taken before |mutex_|.
   std::mutex mutex_;        // Held for moments only: the session's thread takes it.
   std::condition_variable work_ready_, ended_;
   std::deque<std::function<void()>> work_;
   UpdateParts parts_;
   std::optional<Owner> owner_;
   bool known_ = false;  // The model has the trees of |owner_|.
-  bool started_ = false, retired_ = false, done_ = false;
+  bool started_ = false, retired_ = false, done_ = false, paused_ = false;
   std::mutex model_mutex_;  // Held while a tree is checked or copied. Never with |mutex_|.
   Projection projection_;
   std::mutex delivery_mutex_;
@@ -269,6 +281,8 @@ class Client final : public AlloyGuestAccessibility {
   explicit Client(ExtensionEndpoint endpoint) : state_(std::make_shared<State>(std::move(endpoint))) {}
   bool Start(CefRefPtr<AlloyGuestAccessibilityHandler> handler) override { return state_->Start(std::move(handler)); }
   bool Resync() override { return state_->Call("resync"); }
+  bool Pause() override { return state_->SetPaused(true); }
+  bool Resume() override { return state_->SetPaused(false); }
   uint64_t SendAction(const CefString& source, uint64_t document, uint64_t geometry,
       const CefString& tree, uint64_t tree_generation, int node, uint64_t node_generation,
       const CefString& action, const CefString& value, int anchor, int focus, uint64_t capture) override {

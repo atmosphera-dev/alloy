@@ -186,6 +186,25 @@ TEST_F(GuestAccessibilityClientBase, AnUnreadableSnapshotDoesNotLeaveTheGuestWai
   EXPECT_TRUE(WaitRequests(2));
 }
 
+TEST_F(GuestAccessibilityClientBase, APauseIsNoFailureOfTheRecovery) {
+  EXPECT_FALSE(MakeClient({})->Pause());  // Not started.
+  Update(1, true);
+  ASSERT_TRUE(handler_->WaitUpdates(1));
+  ASSERT_TRUE(client_->Pause());
+  Part("2", "4", "0", "oops");  // It was on its way.
+  ASSERT_TRUE(WaitRequests(1));
+  EXPECT_EQ(Act(), 5u) << "the guest still knows the element";
+  Complete(ProviderResult::kOk, kPausedReply);
+  EXPECT_EQ(Act(), 5u);
+  ASSERT_TRUE(client_->Resume());
+  EXPECT_EQ(Act(), 0u) << "nothing is known until the snapshot comes";
+  Update(3, true);
+  ASSERT_TRUE(handler_->WaitUpdates(2));
+  EXPECT_EQ(Act(), 5u);
+  EXPECT_TRUE(WaitCalls({"start", "taken 1", "pause", "resume", "taken 3"}));
+  EXPECT_EQ(handler_->unavailable(), 0); EXPECT_EQ(requests(), 1);
+}
+
 TEST_P(GuestAccessibilityClient, RejectedResyncResponseNotifiesActualHandlerAfterReply) {
   // Enter the real adapter's automatic recovery path, then inject its response
   // through the same ordered extension sink used by the session client.

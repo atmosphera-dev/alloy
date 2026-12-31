@@ -8,6 +8,7 @@
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
+#include "brave/alloy/guest/accessibility/projection.h"
 #include "cef/libcef/browser/browser_host_base.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/public/browser/navigation_handle.h"
@@ -108,12 +109,26 @@ void Connector::Call(Owner owner, const std::string& operation,
     started_ = true; Publish(true); Start();
   } else if (operation == "resync") {
     if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
+    if (gate_.paused()) {
+      // The snapshot of the resume is the answer. Whoever called waits for none now.
+      ask_at_resume_ = true;
+      reply(ProviderResult::kOk, kPausedReply); return;
+    }
     // At once what is known here: the page can hang, or its process can be gone.
     Publish(true); AskPage();
   } else if (operation == "taken") {
     uint64_t sequence = 0;
     if (!started_ || !base::StringToUint64(payload, &sequence)) { reply(ProviderResult::kFailed, {}); return; }
     if (gate_.Taken(sequence)) Publish(false);
+  } else if (operation == "pause") {
+    if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
+    // The trees still follow the page: nothing in them gets another identity, and actions
+    // are checked against them.
+    gate_.Pause(); events_.Clear();
+  } else if (operation == "resume") {
+    if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
+    gate_.Resume(); Publish(true);
+    if (std::exchange(ask_at_resume_, false)) AskPage();
   } else if (operation == "action") {
     if (!started_) { reply(ProviderResult::kFailed, {}); return; }
     Action(payload, std::move(reply));
@@ -129,7 +144,7 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   // hidden by a pending ancestor navigation.
   const auto owns = [this](const ui::AXTreeID& tree) { return Frame(tree) != nullptr; };
   trees_.Prune(owns); asked_.Prune(owns);
-  if (events) for (const auto& event : events->events) events_.Add(id, event, alive_);
+  if (events && !gate_.paused()) for (const auto& event : events->events) events_.Add(id, event, alive_);
   if (snapshot ? gate_.StartOver() : gate_.Changed()) Send(snapshot);
 }
 void Connector::Send(bool snapshot) {

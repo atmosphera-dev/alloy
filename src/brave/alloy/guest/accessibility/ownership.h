@@ -85,6 +85,7 @@ class Connector final : public content::WebContentsObserver {
   UpdateGate gate_;
   PendingEvents events_;
   const PendingEvents::Alive alive_;
+  bool ask_at_resume_ = false;  // Resync() was called while paused.
   OpenQuestion page_asked_;  // Until |ask_again_| has run.
   base::OneShotTimer ask_again_;
   std::set<content::FrameTreeNodeId> pending_frames_;

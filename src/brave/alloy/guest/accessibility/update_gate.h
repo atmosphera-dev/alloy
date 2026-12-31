@@ -9,7 +9,7 @@
 namespace alloy::guest::accessibility {
 // Decides when an update leaves the guest. One is on its way at a time: whatever
 // changes until the app's side has it goes out together in the next one. So a large
-// tree is not written more often than it can be read.
+// tree is not written more often than it can be read. While paused none leaves.
 class UpdateGate {
  public:
   // Something changed. True if it is to leave now.
@@ -35,11 +35,14 @@ class UpdateGate {
     on_its_way_ = 0;
     return owed_ && Open();
   }
+  void Pause() { paused_ = true; }
+  void Resume() { paused_ = false; }
+  bool paused() const { return paused_; }
 
  private:
-  bool Open() const { return !on_its_way_; }
+  bool Open() const { return !paused_ && !on_its_way_; }
   uint64_t on_its_way_ = 0;
-  bool owed_ = false;
+  bool owed_ = false, paused_ = false;
 };
 }  // namespace alloy::guest::accessibility
 #endif

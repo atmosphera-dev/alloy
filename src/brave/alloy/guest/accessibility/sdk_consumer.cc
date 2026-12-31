@@ -282,11 +282,14 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
       id = view->Navigate(data->GetString("url"));
       ok = id != 0;
     }
+    else if (operation == "back" && view) { id = view->GoBack(); ok = id != 0; }
     else if (operation == "stop" && view) { view->Stop(); ok = true; }
     else if (operation == "start-accessibility" && ax) ok = ax->Start(this);
     else if (operation == "count") { only_count_ = data->GetBool("on"); ok = true; }
     else if (operation == "summarize") { summarize_ = data->GetBool("on"); ok = true; }
     else if (operation == "resync" && ax) ok = ax->Resync();
+    else if (operation == "pause" && ax) ok = ax->Pause();
+    else if (operation == "resume" && ax) ok = ax->Resume();
     else if (operation == "configure" && stream)
       ok = stream->Configure(data->GetInt("width"), data->GetInt("height"), data->GetDouble("scale"), 30);
     else if (operation == "action" && ax) {

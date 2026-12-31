@@ -794,6 +794,161 @@ def ended_loads(out, evidence, base, server, rounds=30):
     return results
 
 
+def paused_updates(out, evidence, base, server, rounds=1000):
+    """While the app has paused the updates none comes. After it goes on it has the page as it is then. Every part runs."""
+    evidence.mkdir()
+    results, failures = {}, {}
+
+    def elements(trees):
+        """Each element of each frame, but for the lines of a text, which are made anew with every description."""
+        return {(tree['id'], tree['generation'], node['id'], node['generation'])
+                for tree in trees for node in tree['nodes'] if node['role'] != 'inlineTextBox'}
+
+    def pause(page):
+        assert page.client.command({'op': 'pause'})['ok']
+        page.quiet(1)  # Those on their way.
+
+    def resume(page, count=1):
+        """The first update after it."""
+        before = len(page.client.events)
+        for _ in range(count):
+            assert page.client.command({'op': 'resume'})['ok']
+        first = page.client.wait('update', after=before)
+        assert first['snapshot'], 'the first update after a pause is no snapshot'
+        return first
+
+    def names(update):
+        return {node['name'] for tree in update['trees'] for node in tree['nodes']}
+
+    def changes(page):
+        page.load('twenty', 'nothing')
+        page.settled()
+        known = elements(page.client.trees.values())
+        pause(page)
+        server.hold_page.set()
+        assert page.true(lambda: receipt(server, '/order', {'step': ['twenty']}), 30)
+        assert not page.quiet(2), 'an update came while paused'
+        first = resume(page)
+        assert 'Change 20' in names(first), 'the page of before'
+        # The text has other elements now, everything else is what it was.
+        assert len(elements(first['trees']) & known) >= len(known) - 1, 'elements have another identity'
+        assert elements(first['trees']) >= {item for item in known if item[2] == page.client.node('Late button')[0]['node']}
+
+    def nothing_new(page):
+        page.load('still', 'nothing')
+        page.settled()
+        known = elements(page.client.trees.values())
+        assert elements(resume(page)['trees']) == known  # Without a pause.
+        pause(page)
+        assert elements(resume(page, 3)['trees']) == known
+
+    def other_page(page):
+        page.load('still', 'nothing')
+        page.settled()
+        pause(page)
+        before = len(page.client.events)
+        assert page.client.command({'op': 'navigate', 'url': f'{base}/replacement.html'})['ok']
+        loaded = page.client.wait('load', lambda v: v['status'] == 200, after=before)
+        assert page.client.command({'op': 'configure', 'width': 700, 'height': 500, 'scale': 1.0})['ok']
+        geometry = page.client.wait('configured', lambda v: v['width'] == 700, after=before)
+        assert not page.quiet(2), 'an update came while paused'
+        first = resume(page)
+        assert (first['document'], first['geometry']) == (loaded['document'], geometry['geometry']), first
+        assert 'Replacement Action' in names(first) and 'Late button' not in names(first), names(first)
+        assert page.client.node('Replacement Action')[1]['bounds_available']
+
+    def page_before(page):
+        """Back to a page that Chromium has kept."""
+        page.load('still', 'nothing')
+        page.client.command({'op': 'navigate', 'url': f'{base}/replacement.html'})
+        page.client.node('Replacement Action')
+        page.settled()
+        pause(page)
+        before = len(page.client.events)
+        assert page.client.command({'op': 'back'})['ok']
+        loaded = page.client.wait('load', after=before)
+        assert not page.quiet(2), 'an update came while paused'
+        first = resume(page)
+        assert first['document'] == loaded['document'] and 'Late button' in names(first), names(first)
+
+    def crash(page):
+        page.load('still', 'nothing')
+        page.settled()
+        pause(page)
+        processes = OwnedProcesses(page.client.child.pid, out)
+        try:
+            processes.kill_all('renderer')
+        finally:
+            processes.close()
+        assert not page.quiet(2), 'an update came while paused'
+        assert not resume(page)['trees']
+        page.load('still', 'nothing')
+        page.client.node('Late button')
+
+    def action(page):
+        page.load('still', 'nothing')
+        page.settled()
+        button, _ = page.client.node('Late button')
+        pause(page)
+        assert page.client.action(button)['outcome'] == 'accepted'
+        assert page.true(lambda: receipt(server, '/order', {'step': ['pressed']}), 30)
+        assert page.client.action(dict(button, node_generation='999'))['outcome'] == 'rejected:stale-node'
+        resume(page)
+
+    def resync_while_paused(page):
+        page.load('still', 'whole-frame')
+        page.settled()
+        pause(page)
+        for _ in range(3):
+            assert page.client.command({'op': 'resync'})['ok']
+        assert not page.quiet(2), 'an update came while paused'
+        known = list(page.client.trees.values())
+        assert set(descriptions(known, [resume(page), *page.quiet(3)])) == set(page.client.trees), 'not every frame answered'
+
+    def often(page):
+        """The last call counts, whatever else happens meanwhile."""
+        page.load('always', 'nothing')
+        for turn in range(rounds):
+            page.client.send({'op': 'resume' if turn % 2 else 'pause'})
+            if turn % 200 == 50:
+                page.client.send({'op': 'configure', 'width': 700 + turn // 10, 'height': 600, 'scale': 1.0})
+            if turn % 200 == 100:
+                page.client.send({'op': 'navigate', 'url': f'{base}/late.html?hang=nothing&do=always&again={turn}'})
+            if turn == rounds // 2:
+                processes = OwnedProcesses(page.client.child.pid, out)
+                processes.kill_all('renderer')
+                processes.close()
+            page.client.pump(0.003)
+        after = len(page.client.events)
+        page.client.command({'op': 'navigate', 'url': f'{base}/late.html?hang=nothing&do=always&last'})
+        page.client.wait('load', lambda v: v['status'] == 200, after=after)
+        page.client.wait('update', lambda _: page.client.named('Late button'), after=after)
+
+        def count(trees):
+            return max((int(node['name'].split()[1]) for tree in trees for node in tree['nodes']
+                        if node['name'].startswith('Always ')), default=0)
+        first = count(page.client.trees.values())
+        assert page.true(lambda: count(page.client.trees.values()) > first + 20, 30), 'the updates have stopped'
+        pause(page)
+        last = count(page.client.trees.values())
+        assert not page.quiet(1), 'an update came while paused'
+        assert count(resume(page)['trees']) > last, 'the page of before'
+        return {'snapshots': sum(event['event'] == 'update' and event['snapshot'] for event in page.client.events)}
+
+    for part in (changes, nothing_new, other_page, page_before, crash, action, resync_while_paused, often):
+        page = LatePage(out, evidence / part.__name__, base, server)
+        try:
+            results[part.__name__] = part(page)
+            page.client.close()
+        except AssertionError as error:
+            failures[part.__name__] = str(error)[:300]
+        finally:
+            page.dispose()
+        print('PAUSED', part.__name__, failures.get(part.__name__, results.get(part.__name__, 'ok') or 'ok'), flush=True)
+    assert not failures, failures
+    return results
+
+
 def resync(out, evidence, base, server):
     """The app gets what Alloy has at once, and from each frame that can answer what it shows now."""
     evidence.mkdir()
@@ -1345,7 +1500,7 @@ def main():
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
-                                           'updates-while-loading', 'ended-loads', 'resync', 'busy-frames', 'starts', 'popup-starts',
+                                           'updates-while-loading', 'ended-loads', 'resync', 'paused-updates', 'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -1371,6 +1526,7 @@ def main():
         'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
         'updates-while-loading': lambda: updates_while_loading(out, evidence / 'updates-while-loading', base, server),
         'ended-loads': lambda: ended_loads(out, evidence / 'ended-loads', base, server),
+        'paused-updates': lambda: paused_updates(out, evidence / 'paused-updates', base, server),
         'resync': lambda: resync(out, evidence / 'resync', base, server),
         'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',

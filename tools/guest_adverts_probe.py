@@ -506,6 +506,8 @@ def main(argv=None):
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--pages', type=int, default=40, help='how many pages some cases load')
     args = parser.parse_args(argv)
+    if args.pages < 4:
+        parser.error('fewer than 4 pages would leave out some kinds')
     out = args.out.resolve()
     validate_output(WORK, out, REPO)
     evidence = args.evidence.absolute()

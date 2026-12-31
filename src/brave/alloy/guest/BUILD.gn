@@ -39,6 +39,7 @@ _implementation = [
   "media/provider.cc", "integration/provider.cc", "accessibility/provider.cc",
   "accessibility/asked_frames.h", "accessibility/update_gate.h",
   "accessibility/pending_events.h", "accessibility/pending_events.cc",
+  "accessibility/element.h", "accessibility/element.cc",
   "accessibility/tree_stream.h", "accessibility/tree_stream.cc",
   "accessibility/model.h", "accessibility/model.cc",
   "accessibility/projection.h", "accessibility/projection.cc",
@@ -407,6 +408,7 @@ test("alloy_guest_stream_unittests") {
 
 test("alloy_guest_accessibility_unittests") {
   sources = [ "accessibility/accessibility_unittest.cc",
+              "accessibility/element_unittest.cc",
               "accessibility/partial_tree_unittest.cc",
               "accessibility/projection_unittest.cc",
               "accessibility/update_unittest.cc" ]

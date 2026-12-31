@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <ostream>
 #include <random>
 #include <set>
 #include <string>
@@ -193,6 +194,133 @@ TEST_F(GuestAccessibilityUpdate, BoundsThatBecomeAvailableConcernEveryTree) {
   EXPECT_TRUE(Trees(trees_.Delta(1, false)).empty());
   EXPECT_EQ(3u, Trees(trees_.Delta(1, true)).size());
   EXPECT_EQ(3u, Trees(trees_.Delta(2, true)).size());
+}
+
+// What a delta says of one tree.
+struct Said {
+  bool partial = false;
+  std::set<int> nodes, removed, moved;
+  bool operator==(const Said&) const = default;
+};
+std::ostream& operator<<(std::ostream& out, const Said& said) {
+  out << (said.partial ? "partial" : "whole");
+  for (const auto& [name, ids] : {std::pair("nodes", said.nodes), std::pair("removed", said.removed), std::pair("moved", said.moved)}) {
+    out << ", " << name;
+    for (int id : ids) out << " " << id;
+  }
+  return out;
+}
+std::map<std::string, Said> SaidIn(const base::DictValue& update) {
+  std::map<std::string, Said> all;
+  for (const auto& item : *update.FindList("trees")) {
+    const auto& tree = item.GetDict();
+    auto& said = all[*tree.FindString("id")];
+    said.partial = tree.FindBool("partial").value_or(false);
+    EXPECT_EQ(said.partial, tree.contains("removed_nodes")); EXPECT_EQ(said.partial, tree.contains("moved"));
+    for (const auto& node : *tree.FindList("nodes")) {
+      said.nodes.insert(*node.GetDict().FindInt("id"));
+      EXPECT_EQ(14u, node.GetDict().size()) << "not all of an element";
+    }
+    if (!said.partial) continue;
+    for (const auto& id : *tree.FindList("removed_nodes")) said.removed.insert(id.GetInt());
+    const auto& moved = *tree.FindList("moved");
+    EXPECT_EQ(0u, moved.size() % 5);
+    for (size_t i = 0; i < moved.size(); i += 5) said.moved.insert(moved[i].GetInt());
+  }
+  return all;
+}
+std::string Name(uint64_t number) { return Id(number).ToString(); }
+
+TEST_F(GuestAccessibilityUpdate, OnlyWhatChangedIsSent) {
+  using All = std::map<std::string, Said>;
+  EXPECT_EQ(All{}, SaidIn(trees_.Delta()));
+  Rename(trees_, main_, kText, "other");
+  EXPECT_EQ((All{{Name(1), {true, {kText}, {}, {}}}}), SaidIn(trees_.Delta()));
+  Rename(trees_, main_, kText, "other");  // The page said it again.
+  EXPECT_EQ((All{{Name(1), {true, {}, {}, {}}}}), SaidIn(trees_.Delta()));
+  // Two new ones, and one of them goes.
+  main_.Add(kArea, 50, gfx::RectF(1, 2, 3, 4), kArea); main_.Add(50, 51, gfx::RectF(1, 2, 3, 4), 50);
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Part(kArea))));
+  EXPECT_EQ((All{{Name(1), {true, {kArea, 50, 51}, {}, {}}}}), SaidIn(trees_.Delta()));
+  main_.Drop(51);
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Part(50))));
+  EXPECT_EQ((All{{Name(1), {true, {50}, {51}, {}}}}), SaidIn(trees_.Delta()));
+  // Dropped, and another one with the same number and the same content: it is another one.
+  const auto dropped = main_.nodes.at(50);
+  main_.Drop(50);
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Part(kArea))));
+  main_.nodes[50] = dropped; main_.nodes.at(kArea).child_ids.push_back(50);
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Part(kArea))));
+  EXPECT_EQ((All{{Name(1), {true, {50}, {}, {}}}}), SaidIn(trees_.Delta()));
+  main_.focus = kText;  // Of the tree, not of an element.
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Data())));
+  EXPECT_EQ((All{{Name(1), {true, {}, {}, {}}}}), SaidIn(trees_.Delta()));
+}
+TEST_F(GuestAccessibilityUpdate, WhatOnlyMovedIsSentAsItsBounds) {
+  using All = std::map<std::string, Said>;
+  main_.Add(kArea, 50, gfx::RectF(1, 2, 3, 4), kArea);
+  ASSERT_TRUE(trees_.Update(main_.Message(main_.Part(kArea))));
+  trees_.Delta();
+  const std::set<int> middle{kRoot, kArea, kText, inner_}, last{kRoot, kArea, kText};
+  // The area takes along what is in it, and so do its frame and the one in that.
+  Place(trees_, main_, kArea, gfx::RectF(11, 22, 700, 500));
+  const auto update = trees_.Delta();
+  EXPECT_EQ((All{{Name(1), {true, {}, {}, {kArea, outer_, 50}}}, {Name(2), {true, {}, {}, middle}},
+                 {Name(3), {true, {}, {}, last}}}), SaidIn(update));
+  for (const auto& item : *update.FindList("trees")) {
+    const auto& moved = *item.GetDict().FindList("moved");
+    for (size_t i = 0; i < moved.size(); i += 5) {
+      const auto bounds = trees_.Bounds(*ParseTreeId(*item.GetDict().FindString("id")), moved[i].GetInt());
+      ASSERT_TRUE(bounds);
+      EXPECT_EQ(*bounds, gfx::RectF(moved[i + 1].GetDouble(), moved[i + 2].GetDouble(),
+                                    moved[i + 3].GetDouble(), moved[i + 4].GetDouble()));
+    }
+  }
+  // What scrolls has other attributes, too.
+  ui::AXLocationAndScrollUpdates scroll;
+  scroll.scroll_changes.emplace_back(kArea, 0, 7);
+  ASSERT_TRUE(trees_.Location(main_.id, scroll));
+  EXPECT_EQ((All{{Name(1), {true, {kArea}, {}, {outer_, 50}}}, {Name(2), {true, {}, {}, middle}},
+                 {Name(3), {true, {}, {}, last}}}), SaidIn(trees_.Delta()));
+}
+TEST_F(GuestAccessibilityUpdate, ATreeIsWholeWhenItIsNewAndWhenItsBoundsComeOrGo) {
+  const auto whole = [&](const base::DictValue& update) {
+    std::set<std::string> ids;
+    for (const auto& [id, said] : SaidIn(update)) if (!said.partial) ids.insert(id);
+    return ids;
+  };
+  EXPECT_EQ(Names({1, 2, 3}), whole(trees_.Snapshot()));
+  EXPECT_EQ(Names({1, 2, 3}), whole(trees_.Delta(1, false)));
+  EXPECT_EQ(Names({}), whole(trees_.Delta(1, false)));
+  EXPECT_EQ(Names({1, 2, 3}), whole(trees_.Delta(1, true)));
+  const auto scaled = trees_.Delta(2, true);  // All of it moves.
+  EXPECT_EQ(Names({}), whole(scaled)); EXPECT_EQ(Names({1, 2, 3}), Trees(scaled));
+  trees_.Remove(middle_.id);
+  EXPECT_EQ(Names({3}), whole(trees_.Delta(2, true)));  // Nobody says any more where it is.
+  ASSERT_TRUE(trees_.Update(middle_.Whole()));
+  EXPECT_EQ(Names({2, 3}), whole(trees_.Delta(2, true)));
+}
+// Two contents can have the same print. The app then keeps the old state of an element.
+TEST_F(GuestAccessibilityUpdate, ASnapshotHealsAChangeThatNobodySaw) {
+  const auto name = [](const Model& app, const base::DictValue& context) {
+    for (const auto& tree : *app.Snapshot(context).FindList("trees"))
+      for (const auto& node : *tree.GetDict().FindList("nodes"))
+        if (*tree.GetDict().FindString("id") == Name(1) && node.GetDict().FindInt("id") == kText)
+          return *node.GetDict().FindString("name");
+    return std::string("none");
+  };
+  Model app;
+  auto update = Framed(trees_.Snapshot(), 1, true);
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(update));
+  Rename(trees_, main_, kText, "unseen");
+  update = Framed(trees_.Delta(), 2, false);
+  (*update.FindList("trees"))[0].GetDict().FindList("nodes")->clear();  // As if the prints were the same.
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(update));
+  Rename(trees_, main_, outer_, "seen");
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(update = Framed(trees_.Delta(), 3, false)));
+  EXPECT_EQ("", name(app, update));
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(update = Framed(trees_.Snapshot(), 4, true)));
+  EXPECT_EQ("unseen", name(app, update));
 }
 
 TEST_F(GuestAccessibilityUpdate, PlacementChangesWithEveryValueOnTheWayToTheRoot) {
@@ -510,7 +638,7 @@ class App {
  private:
   std::map<std::string, base::DictValue> trees_;
 };
-struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0; };
+struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0, sent = 0, elements = 0; };
 void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
   TreeStream sender, reference;
   RandomPage page(seed, sender, reference);
@@ -533,6 +661,8 @@ void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
     ASSERT_EQ(expected, app.Apply(update));
     projection.Receive(update);
     if (expected != Model::Result::kApplied) { ++totals.refused; continue; }
+    for (const auto& tree : *update.FindList("trees")) totals.sent += tree.GetDict().FindList("nodes")->size();
+    for (const auto& tree : *everything.FindList("trees")) totals.elements += tree.GetDict().FindList("nodes")->size();
     const auto wanted = fresh.Snapshot(everything);
     const auto& trees = *wanted.FindList("trees");
     auto got = app.Snapshot(everything);
@@ -579,11 +709,12 @@ TEST(GuestAccessibilityUpdates, DeltasSayTheSameAsSnapshotsForRandomPages) {
     DeltasSayTheSameAsSnapshots(seed, totals);
     if (HasFatalFailure()) break;
   }
-  std::printf("GUEST_AX_RANDOM %u seeds from %u: %zu updates listed %zu trees of %zu, %zu updates not usable\n",
-              count, first, totals.updates, totals.listed, totals.held, totals.refused);
+  std::printf("GUEST_AX_RANDOM %u seeds from %u: %zu updates listed %zu trees of %zu, %zu elements of %zu, %zu updates not usable\n",
+              count, first, totals.updates, totals.listed, totals.held, totals.sent, totals.elements, totals.refused);
   if (chosen) return;
   // It has to be a test of partial updates that the app can use.
   EXPECT_LT(totals.listed * 2, totals.held);
+  EXPECT_LT(totals.sent * 4, totals.elements);
   EXPECT_LT(totals.refused * 10, totals.updates);
 }
 }  // namespace

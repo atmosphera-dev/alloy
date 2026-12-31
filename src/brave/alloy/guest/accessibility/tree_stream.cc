@@ -6,9 +6,9 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <utility>
 #include "base/json/values_util.h"
 #include "base/strings/string_number_conversions.h"
-#include "ui/accessibility/ax_enum_util.h"
 #include "ui/accessibility/ax_node.h"
 #include "ui/accessibility/ax_tree_id.h"
 
@@ -33,12 +33,6 @@ bool Valid(const ui::AXTreeUpdate& update) {
   }
   return true;
 }
-base::ListValue Rectangle(const gfx::RectF& bounds) {
-  base::ListValue result;
-  result.Append(bounds.x()); result.Append(bounds.y());
-  result.Append(bounds.width()); result.Append(bounds.height());
-  return result;
-}
 std::string IdString(const ui::AXTreeID& id) {
   return id == ui::AXTreeIDUnknown() ? std::string() : id.ToString();
 }
@@ -46,9 +40,14 @@ std::string IdString(const ui::AXTreeID& id) {
 
 TreeStream::Tree::Tree(uint64_t epoch) : generation(epoch) { value.AddObserver(this); }
 TreeStream::Tree::~Tree() { value.RemoveObserver(this); }
-void TreeStream::Tree::OnNodeWillBeDeleted(ui::AXTree*, ui::AXNode* node) { nodes.erase(node->id()); }
+void TreeStream::Tree::OnNodeWillBeDeleted(ui::AXTree*, ui::AXNode* node) {
+  const auto found = elements.find(node->id());
+  if (found == elements.end()) return;
+  if (found->second.sent) gone.push_back(found->first);
+  elements.erase(found);
+}
 void TreeStream::Tree::OnNodeCreated(ui::AXTree*, ui::AXNode* node) {
-  if (next_node != std::numeric_limits<uint64_t>::max()) nodes[node->id()] = next_node++;
+  if (next_node != std::numeric_limits<uint64_t>::max()) elements[node->id()] = {next_node++, std::nullopt};
 }
 TreeStream::TreeStream() = default;
 TreeStream::~TreeStream() = default;
@@ -123,16 +122,16 @@ const ui::AXNode* TreeStream::Resolve(const std::string& id, uint64_t generation
   if (!token) return nullptr;
   auto found = trees_.find(*token);
   if (found == trees_.end() || found->second->generation != generation) return nullptr;
-  auto current = found->second->nodes.find(node);
-  return current != found->second->nodes.end() && current->second == incarnation
+  auto current = found->second->elements.find(node);
+  return current != found->second->elements.end() && current->second.generation == incarnation
       ? found->second->value.GetFromId(node) : nullptr;
 }
 std::optional<std::pair<uint64_t, uint64_t>> TreeStream::Incarnation(const ui::AXTreeID& id, int node) const {
   const auto found = trees_.find(id);
   if (found == trees_.end()) return std::nullopt;
-  const auto current = found->second->nodes.find(node);
-  if (current == found->second->nodes.end()) return std::nullopt;
-  return std::pair(found->second->generation, current->second);
+  const auto current = found->second->elements.find(node);
+  if (current == found->second->elements.end()) return std::nullopt;
+  return std::pair(found->second->generation, current->second.generation);
 }
 std::optional<std::vector<TreeStream::Host>> TreeStream::HostsOf(const ui::AXTreeID& id) const {
   const auto* tree = Find(id);
@@ -191,8 +190,8 @@ Placement TreeStream::PlacementOf(const ui::AXTreeID& id) const {
   }
   return placement;
 }
-base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
-    double pixel_scale, bool bounds_ready) const {
+base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, Tree& tree, bool whole,
+    double pixel_scale, bool bounds_ready) {
   base::DictValue result;
   const auto& data = tree.value.data();
   result.Set("id", id.ToString()); result.Set("generation", base::NumberToString(tree.generation));
@@ -204,74 +203,54 @@ base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
   result.Set("selection_anchor_offset", data.sel_anchor_offset);
   result.Set("selection_focus", data.sel_focus_object_id);
   result.Set("selection_focus_offset", data.sel_focus_offset);
-  base::ListValue nodes;
+  base::ListValue nodes, removed, moved;
   const auto hosts = bounds_ready ? HostsOf(id) : std::nullopt;
   // Iterative traversal avoids recursion on deeply nested untrusted pages.
   std::vector<const ui::AXNode*> work{tree.value.root()};
   while (!work.empty()) {
     auto* node = work.back(); work.pop_back();
-    const auto& value = node->data();
-    base::DictValue item;
-    item.Set("id", node->id());
-    auto incarnation = tree.nodes.find(node->id());
-    item.Set("generation", base::NumberToString(incarnation == tree.nodes.end() ? 0 : incarnation->second));
-    item.Set("role", ui::ToString(value.role));
-    item.Set("name", value.GetStringAttribute(ax::mojom::StringAttribute::kName));
-    item.Set("value", value.GetStringAttribute(ax::mojom::StringAttribute::kValue));
-    item.Set("description", value.GetStringAttribute(ax::mojom::StringAttribute::kDescription));
-    item.Set("child_tree", value.GetStringAttribute(ax::mojom::StringAttribute::kChildTreeId));
-    item.Set("ignored", node->IsIgnored());
-    base::ListValue states, actions, children;
-    for (int i = 0; i <= static_cast<int>(ax::mojom::State::kMaxValue); ++i)
-      if (value.HasState(static_cast<ax::mojom::State>(i))) states.Append(ui::ToString(static_cast<ax::mojom::State>(i)));
-    for (int i = 1; i <= static_cast<int>(ax::mojom::Action::kMaxValue); ++i)
-      if (value.HasAction(static_cast<ax::mojom::Action>(i))) actions.Append(ui::ToString(static_cast<ax::mojom::Action>(i)));
-    for (const ui::AXNode* child : node->children()) { children.Append(child->id()); work.push_back(child); }
-    item.Set("states", std::move(states)); item.Set("actions", std::move(actions));
-    item.Set("children", std::move(children));
+    for (const ui::AXNode* child : node->children()) work.push_back(child);
+    const auto element = tree.elements.find(node->id());
+    const uint64_t generation = element == tree.elements.end() ? 0 : element->second.generation;
     auto bounds = BoundsIn(tree.value, *node, hosts);
     if (bounds) bounds->Scale(1.0f / static_cast<float>(pixel_scale));
-    item.Set("bounds_available", bounds.has_value());
-    item.Set("bounds", Rectangle(bounds.value_or(gfx::RectF())));
-    base::DictValue attributes;
-    for (const auto& [attribute, text] : value.string_attributes) attributes.Set(ui::ToString(attribute), text);
-    for (const auto& [attribute, number] : value.int_attributes) attributes.Set(ui::ToString(attribute), number);
-    for (const auto& [attribute, number] : value.float_attributes) attributes.Set(ui::ToString(attribute), number);
-    value.bool_attributes.ForEach([&attributes](ax::mojom::BoolAttribute attribute, bool flag) {
-      attributes.Set(ui::ToString(attribute), flag);
-    });
-    for (const auto& [attribute, values] : value.intlist_attributes) {
-      base::ListValue list;
-      for (int number : values) list.Append(number);
-      attributes.Set(ui::ToString(attribute), std::move(list));
+    const auto print = printer_.Take(*node, generation, bounds);
+    const auto sent = whole || element == tree.elements.end() ? std::nullopt : element->second.sent;
+    if (!sent || sent->content != print.content) {
+      nodes.Append(WriteElement(*node, generation, bounds));
+    } else if (sent->bounds != print.bounds) {
+      moved.Append(node->id());
+      for (auto& number : WriteBounds(bounds.value_or(gfx::RectF()))) moved.Append(std::move(number));
     }
-    for (const auto& [attribute, values] : value.stringlist_attributes) {
-      base::ListValue list;
-      for (const auto& text : values) list.Append(text);
-      attributes.Set(ui::ToString(attribute), std::move(list));
-    }
-    item.Set("attributes", std::move(attributes));
-    nodes.Append(std::move(item));
+    if (element != tree.elements.end()) element->second.sent = print;
   }
   result.Set("nodes", std::move(nodes));
+  if (!whole) {
+    for (int gone : tree.gone) if (!tree.elements.contains(gone)) removed.Append(gone);
+    result.Set("partial", true);
+    result.Set("removed_nodes", std::move(removed));
+    result.Set("moved", std::move(moved));
+  }
+  tree.gone.clear();
   return result;
 }
 base::ListValue TreeStream::Send(bool all, double pixel_scale, bool bounds_ready) {
   // Both are part of the bounds in every tree.
-  all |= pixel_scale != sent_scale_ || bounds_ready != sent_bounds_ready_;
+  const bool every = all || pixel_scale != sent_scale_ || bounds_ready != sent_bounds_ready_;
   sent_scale_ = pixel_scale; sent_bounds_ready_ = bounds_ready;
   base::ListValue trees;
-  std::map<ui::AXTreeID, Sent> sent;
+  sent_.clear();
   for (const auto& [id, tree] : trees_) {
-    const auto before = sent_.find(id);
-    Sent now{tree->generation, PlacementOf(id)};
-    if (all || tree->changed || before == sent_.end() || before->second.generation != now.generation ||
-        before->second.placement != now.placement)
-      trees.Append(Serialize(id, *tree, pixel_scale, bounds_ready));
+    auto placement = PlacementOf(id);
+    const bool available = bounds_ready && placement.reaches_root;
+    const bool whole = all || !tree->sent || tree->sent->bounds_available != available;
+    const bool listed = whole || every || tree->changed || tree->sent->placement != placement;
+    if (!tree->sent) tree->sent.emplace();
+    if (listed) trees.Append(Serialize(id, *tree, whole, pixel_scale, bounds_ready));
+    tree->sent->placement = std::move(placement); tree->sent->bounds_available = available;
     tree->changed = false;
-    sent.emplace(id, std::move(now));
+    sent_.insert(id);
   }
-  sent_ = std::move(sent);
   return trees;
 }
 base::DictValue TreeStream::Snapshot(double pixel_scale, bool bounds_ready) {
@@ -282,7 +261,7 @@ base::DictValue TreeStream::Snapshot(double pixel_scale, bool bounds_ready) {
 base::DictValue TreeStream::Delta(double pixel_scale, bool bounds_ready) {
   base::DictValue result;
   base::ListValue removed;
-  for (const auto& [id, sent] : sent_) if (!trees_.contains(id)) removed.Append(id.ToString());
+  for (const auto& id : sent_) if (!trees_.contains(id)) removed.Append(id.ToString());
   result.Set("removed", std::move(removed));
   result.Set("trees", Send(false, pixel_scale, bounds_ready));
   return result;

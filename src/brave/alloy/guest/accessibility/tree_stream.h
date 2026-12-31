@@ -8,10 +8,13 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include "base/values.h"
+#include "brave/alloy/guest/accessibility/element.h"
 #include "ui/accessibility/ax_tree.h"
 #include "ui/accessibility/ax_tree_observer.h"
 #include "ui/accessibility/ax_updates_and_events.h"
@@ -73,14 +76,25 @@ class TreeStream {
   // tree itself.
   Placement PlacementOf(const ui::AXTreeID& id) const;
   // Both name what the receiver has to know and assume that it gets it. A snapshot
-  // is everything. A delta is the difference to the last one of either kind: each
-  // tree whose content or placement changed, whole, and every tree that is gone.
+  // is everything. A delta is the difference to the last one of either kind: every
+  // tree that is gone, and each tree whose content or placement changed. That tree is
+  // partial: it has the elements that changed, compared as they were sent, whatever
+  // changed them. A new tree is whole, and one whose bounds become available or not.
   // This avoids exposing Chromium's mutation algorithm.
   base::DictValue Snapshot(double pixel_scale = 1, bool bounds_ready = true);
   base::DictValue Delta(double pixel_scale = 1, bool bounds_ready = true);
  private:
   struct Host { const ui::AXTree* tree; const ui::AXNode* node; };
-  struct Sent { uint64_t generation; Placement placement; };
+  // What the receiver has of a tree. That of its elements is in Element.
+  struct Sent {
+    Placement placement;
+    bool bounds_available = false;
+  };
+  // What is known of an element besides Chromium's data. It goes with the element.
+  struct Element {
+    uint64_t generation;
+    std::optional<Print> sent;  // As the receiver has it, if it does.
+  };
   struct Tree final : ui::AXTreeObserver {
     explicit Tree(uint64_t generation);
     ~Tree() override;
@@ -89,8 +103,10 @@ class TreeStream {
     ui::AXTree value;
     const uint64_t generation;
     uint64_t next_node = 1;
-    std::map<int, uint64_t> nodes;
+    std::unordered_map<int, Element> elements;
+    std::vector<int> gone;  // The receiver had them. Others can have their numbers now.
     bool changed = false;  // Since the tree was last sent.
+    std::optional<Sent> sent;
   };
   // The hosts from a tree to the root frame, nearest first. Nothing if a frame on
   // the way is not known or has no single host.
@@ -99,14 +115,16 @@ class TreeStream {
                                             const std::optional<std::vector<Host>>& hosts);
   // The trees that the receiver does not have as they are now, or all.
   base::ListValue Send(bool all, double pixel_scale, bool bounds_ready);
-  base::DictValue Serialize(const ui::AXTreeID& id, const Tree& tree,
-                             double pixel_scale, bool bounds_ready) const;
+  // Whole, or the difference to |tree.sent|, and notes there what it sends.
+  base::DictValue Serialize(const ui::AXTreeID& id, Tree& tree, bool whole,
+                             double pixel_scale, bool bounds_ready);
   std::map<ui::AXTreeID, std::unique_ptr<Tree>> trees_;
   uint64_t next_tree_ = 1;
   // What the receiver has.
-  std::map<ui::AXTreeID, Sent> sent_;
+  std::set<ui::AXTreeID> sent_;
   double sent_scale_ = 0;
   bool sent_bounds_ready_ = false;
+  Printer printer_;
 };
 }  // namespace alloy::guest::accessibility
 #endif

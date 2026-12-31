@@ -3,6 +3,7 @@
 source_set("accessibility") {
   sources = [ "provider.cc", "tree_stream.cc", "tree_stream.h",
               "pending_events.cc", "pending_events.h",
+              "element.cc", "element.h",
               "model.cc", "model.h", "ax_actions.cc", "ax_actions.h" ]
   sources += [ "projection.cc", "projection.h" ]
   deps = [ "..:provider_api", "//base", "//ui/accessibility" ]

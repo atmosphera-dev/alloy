@@ -70,8 +70,7 @@ several redirects with the same priority the order can decide.
 |---|---|
 | On the disk, without a password | `adblock_cache/engine0.snapshot` and `engine1.snapshot` in the initial profile directory |
 | Encrypted | encrypted, in the profile |
-| Memory | in memory |
-| Stateless, or a process without a disk | nowhere |
+| Memory, stateless, or a process without a disk | nowhere: the lists are compiled once for each context |
 
 A file in `adblock_cache` that is missing, damaged or made from other input counts
 as not there. The folder can be deleted at any time while the app does not run.

@@ -222,6 +222,18 @@ class Process:
         assert receipt['capture_us'] == '1234567', receipt
         return receipt
 
+    def quiet(self, seconds):
+        """Lets time pass, and returns the updates that came meanwhile."""
+        before, end = len(self.events), time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self.pump(left)
+        return [event for event in self.events[before:] if event['event'] == 'update']
+
+    def settled(self, seconds=1.5):
+        deadline = time.monotonic() + 60
+        while self.quiet(seconds):
+            assert time.monotonic() < deadline, 'the updates do not end'
+
     def close(self, endpoints=2):
         if self.child.poll() is None:
             self.send({'op': 'quit'})
@@ -619,16 +631,10 @@ class LatePage:
         return True
 
     def quiet(self, seconds):
-        """Lets time pass, and returns the updates that came meanwhile."""
-        before, end = len(self.client.events), time.monotonic() + seconds
-        while (left := end - time.monotonic()) > 0:
-            self.client.pump(left)
-        return [event for event in self.client.events[before:] if event['event'] == 'update']
+        return self.client.quiet(seconds)
 
     def settled(self, seconds=1.5):
-        deadline = time.monotonic() + 60
-        while self.quiet(seconds):
-            assert time.monotonic() < deadline, 'the updates do not end'
+        self.client.settled(seconds)
 
     def loaded(self, only=None):
         trees = [tree for tree in self.client.trees.values() if only in (None, tree['id'])]
@@ -1075,7 +1081,7 @@ def processor_seconds(pids):
 
 
 def busy_frames(out, evidence, base, server):
-    """An update carries the trees that changed, and those in a frame that moved. The numbers are only reported."""
+    """An update carries the trees that changed, and those in a frame that moved. The other numbers are only reported."""
     evidence.mkdir()
     client = Process([str(out / 'alloy_guest_accessibility_consumer')],
                      environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
@@ -1115,9 +1121,15 @@ def busy_frames(out, evidence, base, server):
                    'guest_browser_seconds': round(guest, 2), 'app_seconds': round(app, 2)}
         (evidence / 'numbers.json').write_text(json.dumps(numbers, indent=2) + '\n')
         print('BUSY_FRAMES', json.dumps(numbers), flush=True)
-        assert single and all(len(value['trees']) <= 1 and not value['snapshot'] for value in single), (
-            'a changed text sent other trees along', numbers)
+        # One update has all frames that changed since the last one, but none that did not. The click gives the button
+        # the focus, so the page itself comes at the beginning.
+        still = {known['Moving text 0'], known['Inner text 0']}
+        assert single and not any(value['snapshot'] or set(value['trees']) & still for value in single) and \
+            not any(known['Move frame'] in value['trees'] for value in single[3:]), (
+                'a changed text sent other trees along', numbers)
+        assert numbers['trees'] <= numbers['page_changes'], ('trees were sent without a change', numbers)
 
+        client.settled()  # Every frame also answers the Resync() from above.
         moved = []
         start = {name: client.node(name)[1]['bounds'][0] for name in ('Moving text 0', 'Inner text 0')}
         for move in range(1, 6):

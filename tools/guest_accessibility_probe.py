@@ -714,6 +714,123 @@ def updates_while_loading(out, evidence, base, server, rounds=15):
     return results
 
 
+def resync(out, evidence, base, server):
+    """The app gets what Alloy has at once, and from each frame that can answer what it shows now."""
+    evidence.mkdir()
+    results, failures = {}, {}
+
+    def asked(page, times=1, pause=0.0):
+        before = len(page.client.events)
+        for _ in range(times):
+            assert page.client.command({'op': 'resync'})['ok']
+            page.quiet(pause)
+        first = page.client.wait('update', lambda v: v['snapshot'], after=before)
+        updates = [event for event in page.client.events[before:] if event['event'] == 'update'] + page.quiet(3)
+        return first, updates
+
+    def answers(updates):
+        """The trees that came by an update of their own."""
+        return [tree['id'] for update in updates if not update['snapshot'] for tree in update['trees']]
+
+    def quiet_page(page):
+        page.load('still', 'whole-frame')
+        page.settled()
+        def elements():
+            """Each element of each frame. The lines of a text are made anew with every description."""
+            return {(tree['id'], tree['generation'], node['id'], node['generation'], node['name'])
+                    for tree in page.client.trees.values() for node in tree['nodes'] if node['role'] != 'inlineTextBox'}
+        known, before = set(page.client.trees), elements()
+        assert len(known) == 2, known
+        first, updates = asked(page)
+        assert {tree['id'] for tree in first['trees']} == known, 'not all that Alloy has came at once'
+        assert set(answers(updates)) == known, ('not every frame answered', len(answers(updates)))
+        assert elements() == before, 'the elements that the app knows are others now'
+        return len(updates)
+
+    def loading_page(page):
+        page.load('still', 'picture')
+        page.settled()
+        _, updates = asked(page)
+        assert answers(updates), 'the page did not answer'
+        return len(updates)
+
+    def changed_page(page):
+        page.load('two', 'picture')
+        assert page.has('Early', 30) and page.true(lambda: receipt(server, '/order', {'step': ['later']}), 30)
+        _, updates = asked(page)
+        first = next(update for update in updates if not update['snapshot'] and update['trees'])
+        assert any(node['name'] == 'Later' for tree in first['trees'] for node in tree['nodes']), 'an old page answered'
+        return len(updates)
+
+    def many(page, pause):
+        page.load('still', 'whole-frame')
+        page.settled()
+        _, updates = asked(page, 20, pause)
+        answered = answers(updates)
+        assert set(answered) == set(page.client.trees), 'not every frame answered'
+        return {'snapshots': sum(update['snapshot'] for update in updates),
+                'answers': max(answered.count(tree) for tree in set(answered))}
+
+    def in_a_row(page):
+        numbers = many(page, 0)
+        assert numbers['answers'] <= 3, numbers
+        return numbers
+
+    def in_a_second(page):
+        numbers = many(page, 0.05)
+        assert numbers['answers'] <= 5, numbers  # At most one in 350 ms.
+        return numbers
+
+    def held_frame(page):
+        page.load('still', 'whole-frame')
+        page.settled()
+        known = set(page.client.trees)
+        page_tree = page.client.update['root_tree']
+        server.hold_page.set()
+        assert server.page_held.wait(60), 'the frame did not ask to be held'
+        first, updates = asked(page, 20)
+        assert {tree['id'] for tree in first['trees']} == known, 'a frame that hangs went away'
+        assert set(answers(updates)) == {page_tree}, 'the page did not answer beside its frame'
+        assert set(page.client.trees) == known, 'a frame that hangs went away'
+        before = len(page.client.events)
+        server.page_release.set()
+        frame_tree = (known - {page_tree}).pop()
+        page.client.wait('update', lambda v: not v['snapshot'] and
+                         any(tree['id'] == frame_tree for tree in v['trees']), after=before, timeout=30)
+        late = answers([event for event in page.client.events[before:] if event['event'] == 'update'] + page.quiet(3))
+        assert late.count(frame_tree) <= 3, late
+        return {'late answers': late.count(frame_tree)}
+
+    def killed_page(page):
+        page.load('still', 'nothing')
+        page.settled()
+        processes = OwnedProcesses(page.client.child.pid, out)
+        try:
+            processes.kill_all('renderer')
+        finally:
+            processes.close()
+        page.settled()
+        first, updates = asked(page, 20)
+        assert not page.client.trees and len(updates) <= 20, (len(page.client.trees), len(updates))
+        page.load('still', 'nothing')
+        page.settled()
+        assert answers(asked(page)[1]), 'the new page did not answer'
+        return len(updates)
+
+    for part in (quiet_page, loading_page, changed_page, in_a_row, in_a_second, held_frame, killed_page):
+        page = LatePage(out, evidence / part.__name__, base, server)
+        try:
+            results[part.__name__] = part(page)
+            page.client.close()
+        except AssertionError as error:
+            failures[part.__name__] = str(error)[:300]
+        finally:
+            page.dispose()
+        print('RESYNC', part.__name__, failures.get(part.__name__, results.get(part.__name__)), flush=True)
+    assert not failures, failures
+    return results
+
+
 def processor_seconds(pids):
     """The time that these processes have used so far, in user mode and in the kernel."""
     ticks = 0
@@ -1149,7 +1266,7 @@ def main():
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
-                                           'updates-while-loading', 'busy-frames', 'starts', 'popup-starts',
+                                           'updates-while-loading', 'resync', 'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -1174,6 +1291,7 @@ def main():
         'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
         'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
         'updates-while-loading': lambda: updates_while_loading(out, evidence / 'updates-while-loading', base, server),
+        'resync': lambda: resync(out, evidence / 'resync', base, server),
         'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),

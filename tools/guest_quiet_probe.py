@@ -215,6 +215,13 @@ def has_audio_service(app):
     return any(role == 'audio-service' for role, *_ in threads(app.process.pid).values())
 
 
+def still_heard(before, heard, after):
+    """The processes that wake more often than before anybody listened, by more than
+    a quarter of what a listener adds."""
+    return [role for role in heard if heard[role]['wakes'] > before[role]['wakes'] + 20 and
+            after[role]['wakes'] > before[role]['wakes'] + (heard[role]['wakes'] - before[role]['wakes']) / 4]
+
+
 def sound(app, base, seconds, rounds):
     result = {}
     root = app.process.pid
@@ -244,6 +251,8 @@ def sound(app, base, seconds, rounds):
     assert heard['packets'] > 50 * seconds, heard
     app.must('leave')
     level('they have left')
+    gone = still_heard(result['nobody has listened yet'], result['somebody listens'], result['they have left'])
+    assert not gone, f'these still work for a listener who has left: {gone} in {result}'
     left = packets()
     app.must('clock')
     app.must('listen')
@@ -295,6 +304,8 @@ def main():
     parser.add_argument('--seconds', type=float, help='how long a guest is left alone or watched')
     parser.add_argument('--rounds', type=int)
     args = parser.parse_args()
+    if (args.rounds or 1) < 1 or (args.seconds or 1) <= 0:
+        parser.error('--rounds and --seconds have to be positive')
     out, evidence = args.out.resolve(), args.evidence.resolve()
     evidence.mkdir(parents=True)
     checks = {'rest': lambda app, base: rest(app, base, args.seconds or 10),

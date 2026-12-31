@@ -1867,6 +1867,11 @@
       "patch": "cef/0363-end-unanswered-downloads-with-their-view.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0371-one-way-to-the-lists.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

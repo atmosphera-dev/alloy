@@ -50,13 +50,20 @@ class ProfileFilterStorageTest : public ChromeRenderViewHostTestHarness {
         base::SequencedTaskRunner::GetCurrentDefault(), base::BindLambdaForTesting(
             [&](FileStatus status) { errors_.push_back(status); })));
   }
-  std::pair<std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>> ReadCache(Manager& cache) {
-    base::test::TestFuture<std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>> reply;
-    cache.MaybeReadCachedDATFiles(reply.GetCallback());
+  static std::string Identity() { return std::string(brave_shields::kSnapshotIdentitySize, 'i'); }
+  static void WriteCache(Manager& cache, bool primary, DATFileDataBuffer dat) {
+    cache.WriteSnapshot(primary, Identity(), std::move(dat), std::make_shared<brave_shields::AdBlockLoadEpoch>());
+  }
+  std::optional<DATFileDataBuffer> ReadCache(Manager& cache, bool primary) {
+    base::test::TestFuture<std::optional<DATFileDataBuffer>> reply;
+    cache.ReadSnapshot(primary, Identity(), reply.GetCallback());
     task_environment()->RunUntilIdle();
     if (!reply.IsReady()) { ADD_FAILURE() << "native cache did not return"; return {}; }
-    auto [primary, additional] = reply.Take();
-    return {std::move(primary), std::move(additional)};
+    return reply.Take();
+  }
+  std::pair<std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>> ReadCache(Manager& cache) {
+    auto primary = ReadCache(cache, true);
+    return {std::move(primary), ReadCache(cache, false)};
   }
   DATFileDataBuffer PrivateDAT() {
     auto resources = adblock::new_empty_resource_storage();
@@ -87,7 +94,7 @@ class ProfileFilterStorageTest : public ChromeRenderViewHostTestHarness {
 TEST_F(ProfileFilterStorageTest, NativeCacheColdReadUsesOwnEncryptedProfile) {
   const auto dat = PrivateDAT(); ASSERT_FALSE(dat.empty());
   auto cache = Cache(store_);
-  cache->WriteDATFile(false, dat);
+  WriteCache(*cache, false, dat);
   const std::string configuration(kConfiguration);
   ASSERT_EQ(FileStatus::kOk, store_->Write("configuration", base::as_byte_span(configuration)));
   task_environment()->RunUntilIdle(); ASSERT_TRUE(errors_.empty());
@@ -158,7 +165,7 @@ TEST_F(ProfileFilterStorageTest, DroppingNativeCachesPreservesPrivateConfigurati
   const ProfileFilterStorage::Bytes configuration{3, 4, 5};
   ASSERT_EQ(FileStatus::kOk, store_->Write("configuration", configuration));
   auto cache = Cache(store_);
-  cache->WriteDATFile(true, PrivateDAT()); cache->WriteDATFile(false, PrivateDAT());
+  WriteCache(*cache, true, PrivateDAT()); WriteCache(*cache, false, PrivateDAT());
   task_environment()->RunUntilIdle();
   cache->DropDATCache(); task_environment()->RunUntilIdle();
   auto empty = ReadCache(*cache); EXPECT_FALSE(empty.first); EXPECT_FALSE(empty.second);
@@ -169,12 +176,10 @@ TEST_F(ProfileFilterStorageTest, DroppingNativeCachesPreservesPrivateConfigurati
 
 TEST_F(ProfileFilterStorageTest, RevocationRefusesQueuedNativeCacheOperations) {
   auto cache = Cache(store_);
-  cache->WriteDATFile(false, PrivateDAT());
+  WriteCache(*cache, false, PrivateDAT());
   bool normal_reply = false;
-  cache->MaybeReadCachedDATFiles(base::BindLambdaForTesting(
-      [&](std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>) {
-        normal_reply = true;
-      }));
+  cache->ReadSnapshot(false, Identity(), base::BindLambdaForTesting(
+      [&](std::optional<DATFileDataBuffer>) { normal_reply = true; }));
   ASSERT_EQ(FileStatus::kOk, files_->Lock());
   task_environment()->RunUntilIdle();
   EXPECT_FALSE(normal_reply); ASSERT_EQ(2u, errors_.size());
@@ -182,7 +187,7 @@ TEST_F(ProfileFilterStorageTest, RevocationRefusesQueuedNativeCacheOperations) {
 }
 
 TEST_F(ProfileFilterStorageTest, AuthenticationFailureCannotBecomeNativeCacheMiss) {
-  auto cache = Cache(store_); cache->WriteDATFile(false, PrivateDAT());
+  auto cache = Cache(store_); WriteCache(*cache, false, PrivateDAT());
   task_environment()->RunUntilIdle(); ASSERT_TRUE(errors_.empty());
   size_t changed = 0;
   base::FileEnumerator walk(root_, true, base::FileEnumerator::FILES);
@@ -193,10 +198,8 @@ TEST_F(ProfileFilterStorageTest, AuthenticationFailureCannotBecomeNativeCacheMis
   }
   ASSERT_GT(changed, 0u);
   bool normal_reply = false;
-  cache->MaybeReadCachedDATFiles(base::BindLambdaForTesting(
-      [&](std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>) {
-        normal_reply = true;
-      }));
+  cache->ReadSnapshot(false, Identity(), base::BindLambdaForTesting(
+      [&](std::optional<DATFileDataBuffer>) { normal_reply = true; }));
   task_environment()->RunUntilIdle(); EXPECT_FALSE(normal_reply);
   ASSERT_EQ(1u, errors_.size()); EXPECT_EQ(FileStatus::kIntegrity, errors_[0]);
 }
@@ -214,7 +217,7 @@ TEST_F(ProfileFilterStorageTest, OnlyDamagedCompiledListsAreMadeAgain) {
   const auto write = [&](bool compiled) {
     const auto before = DiskImage();
     if (compiled) {
-      auto cache = Cache(store_); cache->WriteDATFile(false, dat); task_environment()->RunUntilIdle();
+      auto cache = Cache(store_); WriteCache(*cache, false, dat); task_environment()->RunUntilIdle();
     } else {
       EXPECT_EQ(FileStatus::kOk, store_->Write("configuration", base::as_byte_span(mine)));
     }
@@ -236,8 +239,8 @@ TEST_F(ProfileFilterStorageTest, OnlyDamagedCompiledListsAreMadeAgain) {
       if (!reopen()) {
         ++closed;
       } else {
-        base::test::TestFuture<std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>> reply;
-        auto cache = Cache(store_); cache->MaybeReadCachedDATFiles(reply.GetCallback());
+        base::test::TestFuture<std::optional<DATFileDataBuffer>> reply;
+        auto cache = Cache(store_); cache->ReadSnapshot(false, Identity(), reply.GetCallback());
         task_environment()->RunUntilIdle();
         ProfileFilterStorage::Bytes rules;
         const auto status = store_->Read("configuration", &rules);
@@ -245,10 +248,10 @@ TEST_F(ProfileFilterStorageTest, OnlyDamagedCompiledListsAreMadeAgain) {
           EXPECT_EQ(mine, std::string(rules.begin(), rules.end()));
           EXPECT_TRUE(errors_.empty()); EXPECT_TRUE(files_->unlocked());
           ASSERT_TRUE(reply.IsReady());
-          const auto found = std::get<1>(reply.Take());
+          const auto found = reply.Take();
           if (found) EXPECT_EQ(dat, *found);
           else ++made_again;
-          cache->WriteDATFile(false, dat); task_environment()->RunUntilIdle();
+          WriteCache(*cache, false, dat); task_environment()->RunUntilIdle();
           const auto again = ReadCache(*cache).second;
           ASSERT_TRUE(again); EXPECT_EQ(dat, *again);
           EXPECT_TRUE(errors_.empty());

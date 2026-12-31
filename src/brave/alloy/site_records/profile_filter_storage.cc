@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/profile_filter_storage.h"
 
-#include <algorithm>
-#include <limits>
 #include <utility>
 
 #include "base/check.h"
@@ -22,12 +20,9 @@ std::string Name(std::string_view name) { return "adblock-"+std::string(name); }
 struct CacheRead {
   CacheRead() = default;
   CacheRead(CacheRead&&) = default;
-  ~CacheRead() {
-    if (primary) Cleanse(*primary);
-    if (additional) Cleanse(*additional);
-  }
+  ~CacheRead() { if (dat) Cleanse(*dat); }
   FileStatus status = FileStatus::kOk;
-  std::optional<DATFileDataBuffer> primary, additional;
+  std::optional<DATFileDataBuffer> dat;
 };
 struct CacheWrite {
   explicit CacheWrite(DATFileDataBuffer bytes) : bytes(std::move(bytes)) {}
@@ -35,7 +30,6 @@ struct CacheWrite {
   ~CacheWrite() { Cleanse(bytes); }
   DATFileDataBuffer bytes;
 };
-constexpr std::string_view kSnapshotMagic="AlloyDATSnapshot1";
 std::string SnapshotName(bool primary){return primary?"dat-snapshot-primary":"dat-snapshot-additional";}
 }  // namespace
 
@@ -211,11 +205,9 @@ brave_shields::AdBlockDATCacheManager::Backend MakeProfileFilterDATBackend(
           }
           DATFileDataBuffer bytes;auto status=storage->Read(SnapshotName(primary),&bytes);
           if(status==FileStatus::kOk){
-            const auto header=kSnapshotMagic.size()+64;
-            if(bytes.size()<header || !std::equal(kSnapshotMagic.begin(),kSnapshotMagic.end(),bytes.begin()))
-              result.status=FileStatus::kIntegrity;
-            else if(std::equal(identity.begin(),identity.end(),reinterpret_cast<const char*>(bytes.data()+kSnapshotMagic.size())))
-              result.primary=DATFileDataBuffer(bytes.begin()+header,bytes.end());
+            const auto dat=brave_shields::UnpackSnapshot(bytes,identity);
+            if(dat.has_value())result.dat=DATFileDataBuffer(dat->begin(),dat->end());
+            else if(dat.error()==brave_shields::SnapshotMismatch::kMalformed)result.status=FileStatus::kIntegrity;
           }else if(status!=FileStatus::kNotFound)result.status=status;
           Cleanse(bytes);return result;
         },storage,primary,std::move(identity)),base::BindOnce(
@@ -226,7 +218,7 @@ brave_shields::AdBlockDATCacheManager::Backend MakeProfileFilterDATBackend(
               if(result.status==FileStatus::kOk && !(storage->mode()==StorageMode::kStateless?storage->active():storage->admitted()))
                 result.status=FileStatus::kDenied;
               if(result.status!=FileStatus::kOk){error.Run(result.status);return;}
-              std::move(reply).Run(std::move(result.primary));
+              std::move(reply).Run(std::move(result.dat));
              },storage,error,admitted,std::move(reply)));
     if(!posted)error.Run(FileStatus::kCancelled);
     return posted;
@@ -236,8 +228,7 @@ brave_shields::AdBlockDATCacheManager::Backend MakeProfileFilterDATBackend(
       base::RepeatingCallback<bool()> admitted,bool primary,std::string identity,
       DATFileDataBuffer bytes,std::shared_ptr<brave_shields::AdBlockLoadEpoch> epoch){
     if(admitted&&!admitted.Run()){Cleanse(bytes);return false;}
-    DATFileDataBuffer envelope(kSnapshotMagic.begin(),kSnapshotMagic.end());
-    envelope.insert(envelope.end(),identity.begin(),identity.end());envelope.insert(envelope.end(),bytes.begin(),bytes.end());Cleanse(bytes);
+    auto envelope=brave_shields::PackSnapshot(identity,bytes);Cleanse(bytes);
     const bool posted=runner->PostTaskAndReplyWithResult(FROM_HERE,base::BindOnce(
         [](std::shared_ptr<ProfileFilterStorage> storage,bool primary,CacheWrite bytes,
             std::shared_ptr<brave_shields::AdBlockLoadEpoch> epoch){
@@ -253,69 +244,6 @@ brave_shields::AdBlockDATCacheManager::Backend MakeProfileFilterDATBackend(
     if(!posted)error.Run(FileStatus::kCancelled);
     return posted;
   },storage,runner,on_error,admitted);
-  backend.read = base::BindRepeating([](std::shared_ptr<ProfileFilterStorage> storage,
-      scoped_refptr<base::SequencedTaskRunner> runner,
-      base::RepeatingCallback<void(FileStatus)> error,base::RepeatingCallback<bool()> admitted,
-      Manager::ReadReply reply) {
-    if(admitted&&!admitted.Run())return false;
-    const bool posted = runner->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(
-        [](std::shared_ptr<ProfileFilterStorage> storage) {
-          CacheRead result;
-          // Stateless has an explicit no-store cache, not a denied private
-          // backend translated into a miss. No private file is consulted.
-          if (storage->mode() == StorageMode::kStateless) {
-            if (!storage->active()) result.status = FileStatus::kDenied;
-            return result;
-          }
-          for (auto item : {std::pair{"dat-primary", &result.primary}, std::pair{"dat-additional", &result.additional}}) {
-            DATFileDataBuffer bytes;
-            const auto status = storage->Read(item.first, &bytes);
-            if (status == FileStatus::kOk) *item.second = std::move(bytes);
-            else if (status != FileStatus::kNotFound) { result.status = status; break; }
-          }
-          return result;
-        }, storage), base::BindOnce([](std::shared_ptr<ProfileFilterStorage> storage,
-            base::RepeatingCallback<void(FileStatus)> error,base::RepeatingCallback<bool()> admitted,
-            Manager::ReadReply reply, CacheRead result) {
-          if(result.status!=FileStatus::kOk){error.Run(result.status);return;}
-          if(admitted&&!admitted.Run())return;
-          if (result.status == FileStatus::kOk &&
-              !(storage->mode() == StorageMode::kStateless ? storage->active() : storage->admitted())) result.status = FileStatus::kDenied;
-          if (result.status != FileStatus::kOk) {
-            if (result.primary) Cleanse(*result.primary);
-            if (result.additional) Cleanse(*result.additional);
-            error.Run(result.status); return;
-          }
-          std::move(reply).Run(std::move(result.primary), std::move(result.additional));
-        }, storage, error, admitted, std::move(reply)));
-    if (!posted) error.Run(FileStatus::kCancelled);
-    return posted;
-  }, storage, runner, on_error, admitted);
-  backend.write = base::BindRepeating([](std::shared_ptr<ProfileFilterStorage> storage,
-      scoped_refptr<base::SequencedTaskRunner> runner,
-      base::RepeatingCallback<void(FileStatus)> error,base::RepeatingCallback<bool()> admitted,
-      bool primary, DATFileDataBuffer bytes,
-      std::shared_ptr<brave_shields::AdBlockLoadEpoch> epoch) {
-    if(admitted&&!admitted.Run()){Cleanse(bytes);return false;}
-    const bool posted = runner->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(
-        [](std::shared_ptr<ProfileFilterStorage> storage, bool primary, CacheWrite bytes,
-            std::shared_ptr<brave_shields::AdBlockLoadEpoch> epoch) {
-          auto status=FileStatus::kOk;
-          auto write=[&] {
-            status=storage->mode()==StorageMode::kStateless ?
-                (storage->active()?FileStatus::kOk:FileStatus::kDenied) :
-                storage->Write(primary ? "dat-primary" : "dat-additional",bytes.bytes);
-          };
-          const bool superseded=epoch&&!epoch->Publish(write);
-          if(!epoch)write();
-          return std::pair{superseded,status};
-        }, storage, primary, CacheWrite(std::move(bytes)),std::move(epoch)), base::BindOnce(
-            [](base::RepeatingCallback<void(FileStatus)> error, std::pair<bool,FileStatus> result) {
-              if (!result.first && result.second != FileStatus::kOk) error.Run(result.second);
-            }, error));
-    if (!posted) error.Run(FileStatus::kCancelled);
-    return posted;
-  }, storage, runner, on_error, admitted);
   backend.drop = base::BindRepeating([](std::shared_ptr<ProfileFilterStorage> storage,
       scoped_refptr<base::SequencedTaskRunner> runner,
       base::RepeatingCallback<void(FileStatus)> error,base::RepeatingCallback<bool()> admitted) {

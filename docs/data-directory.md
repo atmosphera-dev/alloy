@@ -51,32 +51,32 @@ Without the switch, Alloy does not load compiled filters from legacy DAT or
 profile-owned snapshot caches, including in a profile that previously used
 lists. Existing cache files are left intact.
 
-With a directory, the legacy CEF service retains Brave's DAT cache behavior.
-When its default-enabled `AdblockDATCache` feature is on, AdBlock debug mode is
-off, and the process permits disk storage, the service reads
-`adblock_cache/engine0.dat` and `engine1.dat` beneath
-the initial profile directory in its user-data root at startup. A nonempty
-cache accepted by adblock-rust's deserializer is loaded immediately, before
-catalog/resource delivery. Missing
-or rejected caches fall back to the filter providers. Successful filter-set
-builds write new compiled caches; later provider changes can rebuild them.
+With a directory, every kind of profile works in the same way. At each start the
+lists are read. The compiled engine from an earlier start is used only if it was
+made from the same input: the same rules and permissions in the same order, the
+same settings of the blocker, locale and engine format. Otherwise the lists are
+compiled, and the result replaces the stored one. So an app that ships other
+lists gets them at its next start.
 
-The legacy implementation does not bind those cache files to the supplied
-directory, component IDs/versions or hashes of `list.txt`. Reusing a user-data
-root can therefore reuse an older compiled list even if the input directory
-has changed. This switch adds no new cache-validity or invalidation scheme.
-Explicit Alloy profiles use the profile-owned snapshot backend instead:
-reuse requires the configuration digest (preferences, locale, engine choice
-and linked serializer fingerprint) and the ordered filter-source digest
-(rule bytes and permission masks) to match. Encrypted profiles keep that cache
-encrypted; memory-only profiles keep it in memory. The directory switch does
-not change these profile-owned cache-validity rules.
-Sources: `ad_block_dat_cache_manager.cc` (`MaybeReadCachedDATFiles`),
-`ad_block_service.cc` (`OnReadCachedDATFiles`, `OnDATLoaded`, `OnEngineLoaded`),
-`ad_block_engine.cc` (`OnDATLoaded`) and `ad_block_filters_provider_manager.cc`
-(`MaybeConsumeEngineStartupChangeNotification`) under Brave's shields component.
-Profile snapshot validation is in `ProfileFilterStorage` and the native
-service's `SourceProviderObserver::OnFilterSetCreated`.
+| Profile | Where the compiled engines are |
+|---|---|
+| On the disk, without a password | `adblock_cache/engine0.snapshot` and `engine1.snapshot` in the initial profile directory |
+| Encrypted | encrypted, in the profile |
+| Memory | in memory |
+| Stateless, or a process without a disk | nowhere |
+
+A file in `adblock_cache` that is missing, damaged or made from other input counts
+as not there. The folder can be deleted at any time while the app does not run.
+The cache is off in AdBlock debug mode and without the feature `AdblockDATCache`,
+which is on by default.
+
+Up to 0.3.5 profiles without a password had `engine0.dat` and `engine1.dat` there.
+They were loaded without a look at the lists, and since 0.3.4 no page loaded from
+the second start on. These files are not read any more and are deleted.
+
+Sources: `ad_block_dat_cache_manager.cc` (`PackSnapshotFile`, `UnpackSnapshotFile`),
+`ad_block_service.cc` (`SnapshotConfiguration`, `AdBlockPreferenceValues`,
+`SourceProviderObserver::OnFilterSetCreated`) and `profile_filter_storage.cc`.
 
 ## Test input
 

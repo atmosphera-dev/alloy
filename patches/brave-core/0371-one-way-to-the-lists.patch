@@ -1,0 +1,357 @@
+--- a/components/brave_shields/content/browser/ad_block_service.cc
++++ b/components/brave_shields/content/browser/ad_block_service.cc
+@@ -20,6 +20,7 @@
+ #include "base/json/json_writer.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_view_util.h"
+ #include "base/location.h"
+ #include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -81,7 +82,7 @@ void AdBlockService::SourceProviderObserver::OnChanged(bool is_default_engine) {
+   }
+ 
+   OnInvalidated(is_default_engine);
+-  epoch_=std::make_shared<AdBlockLoadEpoch>();accepts_cache_=false;
++  epoch_=std::make_shared<AdBlockLoadEpoch>();
+   auto on_loaded_cb =
+       base::BindOnce([](base::WeakPtr<SourceProviderObserver> self,
+           std::shared_ptr<AdBlockLoadEpoch> epoch,
+@@ -131,7 +132,7 @@ void AdBlockService::SourceProviderObserver::LoadResources(
+ void AdBlockService::SourceProviderObserver::OnDATFileRead(
+     DATFileDataBuffer dat,
+     std::optional<adblock::FilterSetEvidence> sources) {
+-  // Load the cached DAT immediately with empty resources so filter rules are
++  // Load the compiled engine at once with empty resources so filter rules are
+   // available for network blocking without waiting for the resource component.
+   on_resources_loaded_.Run(engine_is_default_, std::move(dat), nullptr,
+                            adblock::new_empty_resource_storage(), sources);
+@@ -148,6 +149,7 @@ void AdBlockService::SourceProviderObserver::OnFilterSetCreated(
+     const auto source=(*filter_set)->source_identity();
+     if(config.size()!=32||source.size()!=32)return;
+     snapshot_identity_=config+std::string(reinterpret_cast<const char*>(source.data()),source.size());
++    if(std::exchange(skip_snapshot_,false)){LoadResources(std::move(filter_set));return;}
+     pending_filter_set_=std::move(filter_set);
+     snapshot_cache_->ReadSnapshot(engine_is_default_,snapshot_identity_,base::BindOnce(
+         [](base::WeakPtr<SourceProviderObserver> self,std::shared_ptr<AdBlockLoadEpoch> epoch,
+@@ -164,6 +166,11 @@ void AdBlockService::SourceProviderObserver::OnFilterSetCreated(
+   LoadResources(std::move(filter_set));
+ }
+ 
++void AdBlockService::SourceProviderObserver::LoadWithoutSnapshot() {
++  skip_snapshot_ = true;
++  filters_provider_manager_->MaybeNotifyObserver(*this, engine_is_default_);
++}
++
+ void AdBlockService::SourceProviderObserver::OnResourcesLoaded(
+     AdblockResourceStorageBox storage) {
+   if(!epoch_->current())return;
+@@ -326,7 +333,7 @@ AdBlockService::AdBlockService(
+       ? std::make_unique<AdBlockDATCacheManager>(std::move(backends->dat))
+       : std::make_unique<AdBlockDATCacheManager>(profile_dir_);
+   filters_provider_manager_ =
+-      std::make_unique<AdBlockFiltersProviderManager>(use_dat_cache_);
++      std::make_unique<AdBlockFiltersProviderManager>();
+ 
+   component_service_manager_ = std::make_unique<AdBlockComponentServiceManager>(
+       local_state_, filters_provider_manager_.get(), locale_,
+@@ -370,38 +377,47 @@ AdBlockService::AdBlockService(
+           filters_provider_manager_.get(), false, debug_mode, task_runner_);
+   if (backends) retirement_ = backends->observe_close.Run(base::BindRepeating(
+       &AdBlockService::OnProfileClosing, weak_factory_.GetWeakPtr()));
+-  if(use_dat_cache_) {
+-    if(backends) {
+-      auto configure=[&](SourceProviderObserver& observer,bool primary) {
+-        observer.ConfigureSnapshotCache(dat_cache_manager_.get(),base::BindRepeating(
+-            [](base::WeakPtr<AdBlockService> self,bool primary) {
+-              if(!self||self->closed_)return std::string();
+-              base::DictValue configuration;
+-              configuration.Set("prefs",self->local_state_->GetPreferenceValues(PrefService::INCLUDE_DEFAULTS));
+-              configuration.Set("locale",self->locale_);configuration.Set("primary",primary);
+-              // Fingerprint the linked native serializer, not an unused
+-              // declaration or a separately maintained format number.
+-              static const base::NoDestructor<std::string> format([] {
+-                const auto bytes=adblock::new_engine()->serialize();CHECK(!bytes.empty());
+-                return base::HexEncode(crypto::hash::Sha256(base::span(bytes.data(),bytes.size())));
+-              }());
+-              configuration.Set("dat_format",*format);
+-              auto json=base::WriteJson(configuration);CHECK(json);
+-              const auto digest=crypto::hash::Sha256(*json);
+-              OPENSSL_cleanse(json->data(),json->size());
+-              return std::string(reinterpret_cast<const char*>(digest.data()),digest.size());
+-            },weak_factory_.GetWeakPtr(),primary));
+-      };
+-      configure(*default_service_observer_,true);configure(*additional_filters_service_observer_,false);
++  // A compiled engine is used only for the lists and preferences it was made
++  // from, in every kind of profile. So it is looked for when the lists are read.
++  if (use_dat_cache_) {
++    for (bool is_default_engine : {true, false}) {
++      (is_default_engine ? default_service_observer_
++                         : additional_filters_service_observer_)
++          ->ConfigureSnapshotCache(
++              dat_cache_manager_.get(),
++              base::BindRepeating(
++                  [](base::WeakPtr<AdBlockService> self, bool is_default) {
++                    return self && !self->closed_
++                               ? self->SnapshotConfiguration(is_default)
++                               : std::string();
++                  },
++                  weak_factory_.GetWeakPtr(), is_default_engine));
+     }
+-    read_default_epoch_=default_service_observer_->epoch();
+-    read_additional_epoch_=additional_filters_service_observer_->epoch();
+-    if(backends) OnReadCachedDATFiles(std::nullopt,std::nullopt);
+-    else dat_cache_manager_->MaybeReadCachedDATFiles(base::BindOnce(
+-        &AdBlockService::OnReadCachedDATFiles,weak_factory_.GetWeakPtr()));
+   }
+ }
+ 
++std::string AdBlockService::SnapshotConfiguration(bool is_default_engine) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  base::DictValue configuration;
++  configuration.Set("prefs", AdBlockPreferenceValues(*local_state_));
++  configuration.Set("locale", locale_);
++  configuration.Set("primary", is_default_engine);
++  // Fingerprint the linked native serializer, not an unused declaration or a
++  // separately maintained format number.
++  static const base::NoDestructor<std::string> format([] {
++    const auto bytes = adblock::new_engine()->serialize();
++    CHECK(!bytes.empty());
++    return base::HexEncode(
++        crypto::hash::Sha256(base::span(bytes.data(), bytes.size())));
++  }());
++  configuration.Set("dat_format", *format);
++  auto json = base::WriteJson(configuration);
++  CHECK(json);
++  const auto digest = crypto::hash::Sha256(*json);
++  OPENSSL_cleanse(json->data(), json->size());
++  return std::string(base::as_string_view(digest));
++}
++
+ AdBlockService::~AdBlockService() {
+   if(!closed_)Close(base::DoNothing());
+ }
+@@ -512,15 +528,11 @@ void AdBlockService::OnDATLoaded(bool is_default_engine, bool success) {
+   } else {
+     additional_dat_loaded_for_testing_ = true;
+   }
+-  // If the cached DAT failed to load, fall back to loading from filter lists.
++  // Without the snapshot, or the same one would be found again.
+   if (!success) {
+-    if (is_default_engine) {
+-      filters_provider_manager_->ForceNotifyObserver(*default_service_observer_,
+-                                                     true);
+-    } else {
+-      filters_provider_manager_->ForceNotifyObserver(
+-          *additional_filters_service_observer_, false);
+-    }
++    (is_default_engine ? default_service_observer_
++                       : additional_filters_service_observer_)
++        ->LoadWithoutSnapshot();
+   }
+   observers_.Notify(&Observer::OnDATLoaded, is_default_engine, success);
+ }
+@@ -545,30 +557,15 @@ void AdBlockService::OnEngineLoaded(
+ 
+   if(!weak||!epoch->current())return;
+   if (serialized_dat.has_value() && !serialized_dat->empty()) {
+-    const auto& identity=(is_default_engine?default_service_observer_:additional_filters_service_observer_)->snapshot_identity();
+-    if(!identity.empty())
+-      dat_cache_manager_->WriteSnapshot(is_default_engine,identity,std::move(*serialized_dat),epoch);
+-    else dat_cache_manager_->WriteDATFile(is_default_engine,std::move(*serialized_dat),epoch);
++    dat_cache_manager_->WriteSnapshot(
++        is_default_engine,
++        (is_default_engine ? default_service_observer_
++                           : additional_filters_service_observer_)
++            ->snapshot_identity(),
++        std::move(*serialized_dat), epoch);
+   }
+ }
+ 
+-void AdBlockService::OnReadCachedDATFiles(
+-    std::optional<DATFileDataBuffer> default_dat,
+-    std::optional<DATFileDataBuffer> additional_dat) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  auto stale=[&](SourceProviderObserver& observer,const std::shared_ptr<AdBlockLoadEpoch>& expected,bool which) {
+-    if(observer.epoch()==expected&&observer.CanLoadDAT())return false;
+-    if(!observer.epoch()->current())filters_provider_manager_->ForceNotifyObserver(observer,which);
+-    return true;
+-  };
+-  if(stale(*default_service_observer_,read_default_epoch_,true))default_dat.reset();
+-  else if(default_dat)default_service_observer_->OnDATFileRead(std::move(*default_dat));
+-  else OnDATLoaded(true,false);
+-  if(stale(*additional_filters_service_observer_,read_additional_epoch_,false))additional_dat.reset();
+-  else if(additional_dat)additional_filters_service_observer_->OnDATFileRead(std::move(*additional_dat));
+-  else OnDATLoaded(false,false);
+-}
+-
+ void AdBlockService::AddObserver(Observer* observer) {
+   observers_.AddObserver(observer);
+ }
+@@ -651,6 +648,16 @@ void RegisterPrefsForAdBlockService(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(prefs::kAdBlockDebugMode, false);
+ }
+ 
++base::DictValue AdBlockPreferenceValues(const PrefService& prefs) {
++  const auto registered = base::MakeRefCounted<PrefRegistrySimple>();
++  RegisterPrefsForAdBlockService(registered.get());
++  base::DictValue values;
++  for (const auto& [name, default_value] : *registered) {
++    values.SetByDottedPath(name, prefs.GetValue(name).Clone());
++  }
++  return values;
++}
++
+ void RegisterPrefsForAdBlockServiceForMigration(PrefRegistrySimple* registry) {
+   registry->RegisterBooleanPref(prefs::kAdBlockCookieListOptInShown, false);
+   // Added 05/2026
+--- a/components/brave_shields/content/browser/ad_block_service.h
++++ b/components/brave_shields/content/browser/ad_block_service.h
+@@ -115,16 +115,17 @@ class AdBlockService {
+     }
+     void OnChanged(bool is_default_engine) override;
+     std::shared_ptr<AdBlockLoadEpoch> epoch() const {return epoch_;}
+-    bool CanLoadDAT() const {return accepts_cache_&&epoch_->current();}
+     void ConfigureSnapshotCache(AdBlockDATCacheManager* cache,
+         base::RepeatingCallback<std::string()> configuration) {
+       snapshot_cache_=cache;configuration_=std::move(configuration);
+     }
+     const std::string& snapshot_identity() const {return snapshot_identity_;}
++    // The compiled engine fits the lists, but cannot be used: compile them.
++    void LoadWithoutSnapshot();
+ 
+     void OnDATFileRead(
+         DATFileDataBuffer dat,
+-        std::optional<adblock::FilterSetEvidence> sources = std::nullopt);
++        std::optional<adblock::FilterSetEvidence> sources);
+ 
+    private:
+     void LoadResources(
+@@ -154,8 +155,8 @@ class AdBlockService {
+ 
+     std::shared_ptr<AdBlockLoadEpoch> epoch_=std::make_shared<AdBlockLoadEpoch>();
+     std::unique_ptr<rust::Box<adblock::FilterSet>> pending_filter_set_;
+-    bool accepts_cache_=true;
+     raw_ptr<AdBlockDATCacheManager> snapshot_cache_=nullptr;
++    bool skip_snapshot_=false;
+     base::RepeatingCallback<std::string()> configuration_;
+     std::string snapshot_identity_;
+     base::WeakPtrFactory<SourceProviderObserver> weak_factory_{this};
+@@ -297,8 +298,7 @@ class AdBlockService {
+   void OnEngineLoaded(
+       bool is_default_engine,
+       std::pair<FilterListLoadResult, std::optional<DATFileDataBuffer>> result);
+-  void OnReadCachedDATFiles(std::optional<DATFileDataBuffer> default_dat,
+-                            std::optional<DATFileDataBuffer> additional_dat);
++  std::string SnapshotConfiguration(bool is_default_engine);
+ 
+   void OnPreferenceChanged(const std::string& pref_name);
+ 
+@@ -379,8 +379,6 @@ class AdBlockService {
+   bool default_filter_list_loaded_for_testing_ = false;
+   bool additional_filter_list_loaded_for_testing_ = false;
+ 
+-  std::shared_ptr<AdBlockLoadEpoch> read_default_epoch_,read_additional_epoch_;
+-
+   SEQUENCE_CHECKER(sequence_checker_);
+ 
+   base::WeakPtrFactory<AdBlockService> weak_factory_{this};
+@@ -389,6 +387,10 @@ class AdBlockService {
+ // Registers the local_state preferences used by Adblock
+ void RegisterPrefsForAdBlockService(PrefRegistrySimple* registry);
+ 
++// What RegisterPrefsForAdBlockService registers, with the values of now. The
++// store can hold more, like the Local State of a whole process.
++base::DictValue AdBlockPreferenceValues(const PrefService& prefs);
++
+ // Registers local_state Adblock preferences needed for migration
+ void RegisterPrefsForAdBlockServiceForMigration(PrefRegistrySimple* registry);
+ 
+--- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
++++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
+@@ -154,10 +154,8 @@ AdBlockComponentServiceManager::AdBlockComponentServiceManager(
+   // The gates block filter set loading until the catalog loads and all
+   // component providers are registered, so a single engine build happens
+   // once everything is ready. They are scoped to the DAT cache feature
+-  // since that's the path that benefits from deferring the first build;
+-  // without DAT cache, the pre-existing startup-suppression flag is
+-  // sufficient and we want to avoid changing behavior for users not on
+-  // the new path. With bundled lists Alloy always wants them: they are what
++  // since that's the path that benefits from deferring the first build.
++  // With bundled lists Alloy always wants them: they are what
+   // tells an engine without any list that it has all there is.
+   if (base::FeatureList::IsEnabled(features::kAdblockDATCache) ||
+       (cus && alloy::DataDirectory())) {
+--- a/components/brave_shields/core/test/ad_block_filters_provider_manager_unittest.cc
++++ b/components/brave_shields/core/test/ad_block_filters_provider_manager_unittest.cc
+@@ -83,18 +83,14 @@ class AdBlockFiltersProviderManagerDATCacheTest
+ 
+ TEST_P(AdBlockFiltersProviderManagerDATCacheTest,
+        OnChangedWaitsForAllProvidersInitialized) {
+-  const bool dat_cache_enabled = GetParam();
+   brave_shields::AdBlockFiltersProviderManager m;
+ 
+   FiltersProviderManagerTestObserver observer;
+   m.AddObserver(&observer);
+ 
+-  if (dat_cache_enabled) {
+-    // Simulate AdBlockService::OnDATLoaded(). It's a startup notification, so
+-    // the first OnChanged is suppressed.
+-    m.ForceNotifyObserver(observer, true);
+-    EXPECT_EQ(observer.changed_count, 0);
+-  }
++  // Without any provider there is nothing to load.
++  m.ForceNotifyObserver(observer, true);
++  EXPECT_EQ(observer.changed_count, 0);
+ 
+   // Register provider1 — it initializes, OnChanged fires, observer notified.
+   brave_shields::TestFiltersProvider provider1("rules_a", true, 0);
+@@ -116,11 +112,9 @@ TEST_P(AdBlockFiltersProviderManagerDATCacheTest,
+   EXPECT_EQ(observer.changed_count, 2);
+ }
+ 
+-// Disabled: startup OnChanged notifies observer for each provider init.
+-// Enabled: first provider's OnChanged is suppressed; subsequent providers
+-// notify normally.
++// OnChanged notifies the observer for each provider init, also the first time:
++// it has revoked every load before, so a swallowed one would leave nothing.
+ TEST_P(AdBlockFiltersProviderManagerDATCacheTest, OnChangedNotifiesWhenReady) {
+-  const bool dat_cache_enabled = GetParam();
+   brave_shields::AdBlockFiltersProviderManager m;
+   FiltersProviderManagerTestObserver observer;
+   m.AddObserver(&observer);
+@@ -128,18 +122,16 @@ TEST_P(AdBlockFiltersProviderManagerDATCacheTest, OnChangedNotifiesWhenReady) {
+   brave_shields::TestFiltersProvider provider1("", true, 0);
+   EXPECT_EQ(observer.changed_count, 0);
+   provider1.RegisterAsSourceProvider(&m);
+-  EXPECT_EQ(observer.changed_count, dat_cache_enabled ? 0 : 1);
++  EXPECT_EQ(observer.changed_count, 1);
+ 
+   brave_shields::TestFiltersProvider provider2("", true, 0);
+   provider2.RegisterAsSourceProvider(&m);
+-  EXPECT_EQ(observer.changed_count, dat_cache_enabled ? 1 : 2);
++  EXPECT_EQ(observer.changed_count, 2);
+ }
+ 
+-// Disabled: init OnChanged fires (count=1), ForceNotify fires again (count=2).
+-// Enabled: init OnChanged suppressed (count=0), ForceNotify fires (count=1).
++// Init OnChanged fires (count=1), ForceNotify fires again (count=2).
+ TEST_P(AdBlockFiltersProviderManagerDATCacheTest,
+        NotifiesAfterRegisterAndForceNotify) {
+-  const bool dat_cache_enabled = GetParam();
+   brave_shields::AdBlockFiltersProviderManager m;
+ 
+   FiltersProviderManagerTestObserver observer;
+@@ -147,10 +139,10 @@ TEST_P(AdBlockFiltersProviderManagerDATCacheTest,
+ 
+   brave_shields::TestFiltersProvider provider("rules", true, 0);
+   provider.RegisterAsSourceProvider(&m);
+-  EXPECT_EQ(observer.changed_count, dat_cache_enabled ? 0 : 1);
++  EXPECT_EQ(observer.changed_count, 1);
+ 
+   m.ForceNotifyObserver(observer, true);
+-  EXPECT_EQ(observer.changed_count, dat_cache_enabled ? 1 : 2);
++  EXPECT_EQ(observer.changed_count, 2);
+ }
+ 
+ // Provider added but not initialized. ForceNotify defers; observer fires when

@@ -115,6 +115,7 @@ class GuestAccessibilityClientBase : public testing::Test {
   bool WaitRequests(int count) { return Until([&] { return requests_ >= count; }); }
   bool WaitCalls(const std::vector<std::string>& calls) {
     if (Until([&] { return calls_ == calls; })) return true;
+    std::lock_guard lock(mutex_);
     for (const auto& call : calls_) ADD_FAILURE() << call;
     return false;
   }

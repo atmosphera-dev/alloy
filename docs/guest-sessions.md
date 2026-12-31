@@ -122,6 +122,8 @@ arrive after the event and still have an advertisement:
 - **Accessibility:** a tree of the page with `loaded: true` has none of them. Where the
   load may never end, call `Resync()` after the event. The snapshot that comes at once
   can be older. The next update with the tree of the page (`root_tree`) is its answer.
+  If that snapshot has `coalesced_updates`, the answer may be in it already: call
+  `Resync()` again.
 
 ## Navigation controls
 

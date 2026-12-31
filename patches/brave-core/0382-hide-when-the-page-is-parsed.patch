@@ -181,7 +181,7 @@
          url_, std::make_optional(base::BindOnce(
                    &CosmeticFiltersJsRenderFrameObserver::OnProcessURL,
                    weak_factory_.GetWeakPtr())));
-@@ -119,12 +121,24 @@ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentStart() {
+@@ -119,7 +121,19 @@ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentStart() {
    }
  }
  
@@ -197,15 +197,10 @@
 +}
 +
  void CosmeticFiltersJsRenderFrameObserver::ApplyRules() {
++  waits_for_rules_ = false;
    bool de_amp_enabled = get_de_amp_enabled_closure_.Run();
    native_javascript_handle_->ApplyRules(de_amp_enabled);
  }
- 
- void CosmeticFiltersJsRenderFrameObserver::OnProcessURL() {
-+  waits_for_rules_ = false;
-   ready_->Signal();
- }
- 
 --- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
 +++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
 @@ -51,6 +51,7 @@ class CosmeticFiltersJsRenderFrameObserver
@@ -220,7 +215,7 @@
    std::unique_ptr<base::OneShotEvent> ready_;
    // The page has rules that nobody has asked for yet.
    bool ask_ = false;
-+  // They were asked for, and the answer is not there yet.
++  // They were asked for, and are not applied yet.
 +  bool waits_for_rules_ = false;
  
    base::WeakPtrFactory<CosmeticFiltersJsRenderFrameObserver> weak_factory_{

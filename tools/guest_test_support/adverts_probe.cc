@@ -6,7 +6,8 @@
 // adverts_probe <memory|stateless> <data directory or -> <ad blocking mode>
 // Commands, one a line: view <name> <pictures> <tree> | go <view> <url> |
 // control <view> <back|forward|reload|stop> | resync <view> | read <view> |
-// open <view> <path> | close <view> | quit. Each event is a line of JSON.
+// nap <view> <ms> | open <view> <path> | close <view> | quit. Each event is a line of JSON.
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -79,6 +81,8 @@ class View final : public AlloyGuestViewHandler,
     Emit("asked", name_, fields);
   }
   void Resync() { ax_->Resync(); }
+  // Makes an app that is slow to take each update of the tree.
+  void Nap(int milliseconds) { nap_ = milliseconds; }
 
   void OnReady(CefRefPtr<AlloyGuestView> view) override {
     if (pictures_) {
@@ -142,6 +146,7 @@ class View final : public AlloyGuestViewHandler,
   void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
 
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    std::this_thread::sleep_for(std::chrono::milliseconds(nap_));
     const bool snapshot = update->GetBool("snapshot");
     if (snapshot) adverts_.clear();
     auto removed = update->GetList("removed");
@@ -163,6 +168,7 @@ class View final : public AlloyGuestViewHandler,
     }
     fields->SetDouble("document", std::stod(update->GetString("document").ToString()));
     fields->SetBool("snapshot", snapshot);
+    fields->SetBool("coalesced", update->HasKey("coalesced_updates"));
     bool advert = false;
     for (const auto& [id, has] : adverts_) advert |= has;
     fields->SetBool("advert", advert);
@@ -173,11 +179,13 @@ class View final : public AlloyGuestViewHandler,
   void OnMessage(const void* message, size_t size) override {
     auto parsed = CefParseJSON(message, size, JSON_PARSER_RFC);
     auto reply = parsed && parsed->GetType() == VTYPE_DICTIONARY ? parsed->GetDictionary() : nullptr;
-    auto result = reply && reply->GetInt("id") >= kAsked && reply->GetInt("id") <= kHidden ? reply->GetDictionary("result") : nullptr;
+    const int id = reply ? reply->GetInt("id") : 0;
+    if (id < kAsked || id > kHidden) return;
+    auto result = reply->GetDictionary("result");
     if (!result || !result->GetDictionary("result")) return;
     auto fields = CefDictionaryValue::Create();
     static const std::string kReasons[] = {"asked", "loaded", "hidden"};
-    fields->SetString("why", kReasons[reply->GetInt("id") - 1]);
+    fields->SetString("why", kReasons[id - 1]);
     fields->SetString("page", result->GetDictionary("result")->GetString("value"));
     Emit("read", name_, fields);
   }
@@ -187,6 +195,7 @@ class View final : public AlloyGuestViewHandler,
  private:
   const std::string name_;
   const bool pictures_, tree_;
+  std::atomic<int> nap_ = 0;
   std::mutex mutex_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestAccessibility> ax_;
@@ -250,6 +259,7 @@ int main(int argc, char** argv) {
     auto view = views[name]->view();
     if (!view) continue;
     if (verb == "go") views[name]->Go(view->Navigate(text));
+    else if (verb == "nap") views[name]->Nap(std::stoi(text));
     else if (verb == "resync") views[name]->Resync();
     else if (verb == "read") views[name]->Read(View::kAsked);
     else if (verb == "open") views[name]->Open(text);

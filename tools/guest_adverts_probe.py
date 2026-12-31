@@ -24,7 +24,7 @@ import threading
 import time
 import traceback
 
-from filter_page_probe import held_back
+from filter_page_probe import held_back, until
 from guest_test_support.display import environment
 from guest_test_support.sdk_compile import compile_consumer
 from guest_test_support.session import OwnedProcesses
@@ -141,7 +141,10 @@ class Guest:
                                         stdout=subprocess.PIPE, stderr=self.stderr)
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
+
+    def begin(self):
         assert self.wait('active', '')['ok']
+        return self
 
     def _read(self):
         for line in self.process.stdout:
@@ -268,23 +271,33 @@ def summary(values):
 def read_tree(start, port, _data, counts):
     """What an app has to do for a tree without the advertisements. Once a tree says that its page is loaded, it has
     none. Before that, or when the load never ends, the app calls Resync() after the event: a snapshot comes at once,
-    which can be older, and then the page's own answer."""
-    guest, stale = start(), 0
+    which can be older, and then the page's own answer. In an app that is slow to take updates the answer can be in
+    that snapshot already. It says so, and the app asks again."""
+    guest, stale, again = start(), 0, 0
     guest.view(tree=True)
-    for path in ['/small', '/busy', '/painted-busy', '/moving'] * (counts // 4) + ['/picture'] * (counts // 2):
+    paths = ['/small', '/busy', '/painted-busy', '/moving'] * (counts // 4) + ['/picture'] * (counts // 2)
+    for number, path in enumerate(paths * 2):
+        if number == len(paths):
+            guest.send('nap', 'v', 200)
         document, before = guest.open(f'http://{SITE}:{port}{path}?{len(guest.events)}')
         told = next(i for i, row in enumerate(guest.events) if row['event'] == 'hidden' and row['document'] == document)
-        snapshot = guest.wait('tree', matches=lambda row: row['document'] == document and row['snapshot'], after=told)
-        answer = guest.wait('tree', matches=lambda row: row['page'] and not row['snapshot'],
-                            after=guest.events.index(snapshot))
+        while True:
+            snapshot = guest.wait('tree', matches=lambda row: row['document'] == document and row['snapshot'],
+                                  after=told)
+            told = guest.events.index(snapshot) + 1
+            stale += snapshot['advert']
+            if not snapshot['coalesced']:
+                break
+            again += 1
+            guest.send('resync', 'v')
+        answer = guest.wait('tree', matches=lambda row: row['page'], after=told)
         assert not answer['advert'], (path, 'the answer')
-        stale += snapshot['advert']
         if path != '/picture':
             loaded = guest.wait('tree', matches=lambda row: row['document'] == document and row.get('loaded'),
                                 after=before)
             assert not loaded['advert'], (path, 'the loaded page')
     guest.quit()
-    return dict(snapshots_with_advert=stale)
+    return dict(pages=2 * len(paths), snapshots_with_advert=stale, asked_again=again)
 
 
 def every_kind(start, port, data, _counts):
@@ -355,11 +368,11 @@ def hangs(start, port, _data, _counts):
 
 def read_until(guest, view):
     """Asks the page until its box is there."""
-    while True:
+    def there():
         after = len(guest.events)
         guest.send('read', view)
-        if guest.wait('read', view, after=after)['page'] not in ('null', '[]'):
-            return
+        return guest.wait('read', view, after=after)['page'] not in ('null', '[]')
+    until(there, f'the box of {view} never came')
 
 
 def leaves(start, port, _data, _counts):
@@ -405,7 +418,9 @@ def killed_frame(start, port, _data, _counts):
         after, new = len(guest.events), []
         guest.send('go', 'v', f'http://{SITE}:{port}/frame-loops?{number}')
         time.sleep(chance.choice((0.1, 0.4, 0.8)))
+        end = time.monotonic() + WAIT
         while not new:
+            assert guest.process.poll() is None and time.monotonic() < end, 'no renderer for the frame'
             owned, now = renderers()
             new = [fd for pid, fd in now.items() if pid not in before]
             for fd in new:
@@ -440,8 +455,7 @@ def late_lists(start, port, data, _counts):
         guest = start()
         guest.view()
         guest.send('go', 'v', f'http://{SITE}:{port}/small')
-        while not awaited():
-            time.sleep(.01)
+        until(awaited, 'nobody reads the lists')
         time.sleep(2)  # Time enough for an event that does not wait.
         guest.send('view', 'other', 0, 0)
         guest.wait('ready', 'other')
@@ -508,7 +522,7 @@ def main(argv=None):
             place = root / f'guest-{len(guests)}'
             place.mkdir()
             guests.append(Guest(binary, out, place, lists, blocking))
-            return guests[-1]
+            return guests[-1].begin()
         row = dict(case=name)
         try:
             with site() as (port, _):

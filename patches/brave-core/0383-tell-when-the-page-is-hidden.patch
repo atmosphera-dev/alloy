@@ -276,6 +276,6 @@
 +  // Whether the parsing of the document is over. It is for the empty document
 +  // that every frame begins with.
 +  bool parsed_ = true;
-   // They were asked for, and the answer is not there yet.
+   // They were asked for, and are not applied yet.
    bool waits_for_rules_ = false;
  

@@ -767,8 +767,8 @@ class NativeView final : public CefClient,
     media_.OwnerChanged(owner_, DocumentReady());
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
-    if (KeepsDocument(navigation)) SendChangedTitle();
     if (navigation->IsInPrimaryMainFrame()) RestoreTitle();
+    if (KeepsDocument(navigation)) SendChangedTitle();
     ShowPage(navigation);
     FinishNavigation(navigation);
     if (navigation->IsInPrimaryMainFrame()) UpdateNavigationState();

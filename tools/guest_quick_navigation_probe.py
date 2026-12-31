@@ -102,7 +102,7 @@ def site():
 
 class Guest:
     def __init__(self, binary, library, root, data):
-        self.events, self.incoming = [], queue.Queue()
+        self.events, self.incoming, self.completions = [], queue.Queue(), Counter()
         self.stderr = (root / 'stderr.log').open('x')
         self.process = subprocess.Popen([binary, 'memory', str(data)], cwd=library, text=True, bufsize=1,
                                         env=environment(root / 'env', library), stdin=subprocess.PIPE,
@@ -131,6 +131,8 @@ class Guest:
                 raise TimeoutError(f'{event} of {view} never came') from None
             assert row, f'the app ended with {self.process.wait()}'
             self.events.append(row)
+            if row['event'] == 'load' and row['request']:
+                self.completions[row['view'], row['request']] += 1
 
     def look(self, view):
         """The page itself, and all states until now."""
@@ -250,9 +252,18 @@ def is_right(status, command):
     return status in (200, 0)
 
 
-def judge(rows, commands, page, places):
+def places(kind, names, commands):
+    """The addresses that the view may show in the end."""
+    last = commands[-1]
+    if last.startswith('go:') and not is_right(ABORTED, last):  # Everything but a download has a page of its own.
+        return {landed(last[3:])}
+    named = {landed(command.partition(':')[2]) for command in commands if ':' in command}
+    return {names[end] for end in kind.ends if end != '@'} | (named if '@' in kind.ends else set())
+
+
+def judge(rows, commands, page, allowed):
     """What is wrong with the story of one view, or None. |rows| are its events since the first command, |page| is
-    what the page says about itself, |places| are the addresses that the view may show in the end."""
+    what the page says about itself, |allowed| are the addresses that the view may show in the end."""
     asked = {row['request']: row['command'] for row in rows if row['event'] == 'asked' and row['request']}
     loads = {}
     for row in rows:
@@ -278,10 +289,10 @@ def judge(rows, commands, page, places):
         return 'the state names another page'
     last, load = commands[-1], loads[max(asked)] if asked else None
     if last == 'stop':
-        return None if here in places else 'the view shows another page'
+        return None if here in allowed else 'the view shows another page'
     if last.startswith('go:') and not is_right(load['status'], last):
         return 'the last command was cancelled'
-    if here not in places:
+    if here not in allowed:
         return 'the view shows another page'
     if load['status'] == ABORTED and not load['document']:
         # It had nothing to do, so the command before it counts.
@@ -326,11 +337,11 @@ def prepare(guest, port, kind, number):
 
 def rest(guest, view):
     """Waits until the view says that nothing loads any more. Returns what the page says about itself then."""
-    page = guest.look(view)
+    page, end = guest.look(view), time.monotonic() + WAIT
     while next((row['loading'] for row in reversed(guest.events)
                 if row['event'] == 'state' and row['view'] == view), False):
         try:
-            guest.wait('state', view, after=len(guest.events), limit=10)
+            guest.wait('state', view, after=len(guest.events), limit=end - time.monotonic())
         except TimeoutError:
             break
         page = guest.look(view)
@@ -361,10 +372,8 @@ def group(guest, port, kind, number, pause):
             found.append('a request never completed')
             continue
         page = rest(guest, view)
-        places = {names[end] for end in kind.ends if end != '@'}
-        if '@' in kind.ends:
-            places |= {landed(command.partition(':')[2]) for command in mine if ':' in command}
-        wrong = judge([row for row in guest.events[after:] if row['view'] == view], mine, page, places)
+        wrong = judge([row for row in guest.events[after:] if row['view'] == view], mine, page,
+                      places(kind, names, mine))
         if wrong:
             found.append(wrong)
     return found[0] if found else None
@@ -392,6 +401,8 @@ def run_kind(context, name, pause, count):
                 example = example or guest.events[after:]
             guest.events.clear()
         guest.quit()
+        twice = [each for each, times in guest.completions.items() if times > 1]
+        assert not twice, f'completed more than once: {twice[:9]}'
     except Exception as error:  # Every kind runs, and each says what is wrong.
         wrong[f'{type(error).__name__}: {str(error)[:300]}'] += 1
         example = example or [traceback.format_exc()]
@@ -442,6 +453,7 @@ def main(argv=None):
         library = (args.sdk / 'lib').resolve()
         binary = library / 'alloy_guest_quick_navigation'
         compile_with_sdk(program, binary, args.sdk.resolve(), evidence)
+    closed_port()  # Before several threads ask for it.
     with site() as port, busy(args.busy), ThreadPoolExecutor(args.jobs) as pool:
         context = dict(binary=binary, library=library, port=port)
         runs = [pool.submit(run_kind, context, name, pause, args.count)

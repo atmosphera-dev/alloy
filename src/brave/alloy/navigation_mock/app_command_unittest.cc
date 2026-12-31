@@ -3,9 +3,11 @@
 // What the navigation commands of a guest's app do to each other and to the page.
 #include "base/functional/callback_helpers.h"
 #include "base/run_loop.h"
+#include "base/test/scoped_feature_list.h"
 #include "content/browser/renderer_host/navigation_controller_impl.h"
 #include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/navigator.h"
+#include "content/public/common/content_features.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/test/navigation_simulator_impl.h"
 #include "content/test/test_render_frame_host.h"
@@ -28,6 +30,9 @@ class AppCommandTest : public RenderViewHostImplTestHarness {
     if (by_app) params.alloy_on_request_created = base::DoNothing();
     controller().LoadURLWithParams(params);
   }
+  // Chromium's own rule against a click that comes twice.
+  base::test::ScopedFeatureList drops_repetitions_{features::kIgnoreDuplicateNavs};
+  int64_t request() { return root()->navigation_request()->GetNavigationId(); }
   bool Step(Action action) { return controller().AlloyNavigateHistory(action, base::DoNothing()); }
   bool IgnoresPage(bool gesture) { return Navigator::ShouldIgnoreIncomingRendererRequest(root(), gesture); }
   // A page whose frame has moved once, so that a step back only moves the frame.
@@ -47,10 +52,14 @@ class AppCommandTest : public RenderViewHostImplTestHarness {
 
 TEST_F(AppCommandTest, TheSameAddressTwiceStartsTwice) {
   NavigateAndCommit(kPage);
-  Load(kNext);
-  const int64_t first = root()->navigation_request()->GetNavigationId();
-  Load(kNext);
-  EXPECT_NE(root()->navigation_request()->GetNavigationId(), first);
+  Load(kNext, /*by_app=*/false);
+  const int64_t of_the_browser = request();
+  Load(kNext, /*by_app=*/false);
+  EXPECT_EQ(request(), of_the_browser);
+  Load(kLast);
+  const int64_t of_the_app = request();
+  Load(kLast);
+  EXPECT_NE(request(), of_the_app);
 }
 
 TEST_F(AppCommandTest, ThePageDoesNotReplaceIt) {
@@ -86,6 +95,19 @@ TEST_F(AppCommandTest, AStepInAFrameEndsTheNavigationOfThePage) {
 
 TEST_F(AppCommandTest, AStepInAFrameOfAPageThatGoesComesBackToThePage) {
   ShowPageWithMovedFrame();
+  Load(kNext);
+  auto next = NavigationSimulator::CreateFromPending(controller());
+  next->ReadyToCommit();
+  EXPECT_TRUE(Step(Action::kBack));
+  ASSERT_TRUE(root()->navigation_request());
+  EXPECT_EQ(root()->navigation_request()->GetURL(), kPage);
+  EXPECT_FALSE(root()->navigation_request()->IsSameDocument());
+}
+
+// Chromium sees to this one by itself, and the app relies on it.
+TEST_F(AppCommandTest, AStepWithinAPageThatGoesComesBackToThePage) {
+  NavigateAndCommit(kPage);
+  NavigateAndCommit(kPage.Resolve("#place"));
   Load(kNext);
   auto next = NavigationSimulator::CreateFromPending(controller());
   next->ReadyToCommit();

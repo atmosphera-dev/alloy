@@ -57,18 +57,32 @@ DEBOUNCE = [{'include': [f'*://{WRAPPER}/*'], 'exclude': [], 'action': 'redirect
 ADVERTS = {'site': 'class="site-ad"', 'attribute': 'data-any-ad', 'class': 'class="ClassAd"', 'id': 'id="IdAd"'}
 
 
-def page(port, framed=True):
+# Keeps the page's own thread busy, so it is never idle.
+BUSY = """<script>const busy = new MessageChannel();
+busy.port1.onmessage = () => {
+  const end = performance.now() + 20; while (performance.now() < end); busy.port2.postMessage(0) };
+busy.port2.postMessage(0)</script>"""
+# So much change while the page is loading that Brave stops following it and looks at the page now and then.
+CHURN = """<script src="/slow"></script><script>for (let i = 0; i < 3000; ++i) {
+  const some = document.createElement('i'); some.id = 'churn-' + i; document.body.append(some) }</script>
+<script src="/slow"></script>"""
+
+
+def page(port, framed=True, before=''):
     def block(name, attributes):
         return (f'<div {attributes} data-name="{name}"><iframe width=80 height=20 '
                 f'src="http://{ADS}:{port}/advert"></iframe></div>')
     frame = '<iframe id="inner" width=300 height=200 src="/inner"></iframe>' if framed else ''
     return f"""<!doctype html><meta charset=utf-8><title>probe</title><body>
-<p data-name="content">Words of the page</p>
+<p data-name="content">Words of the page</p>{before}
 {frame}<section>{block('beside', 'class="BesideAd"')}<img src="/own.png"></section>
 {''.join(block(*each) for each in ADVERTS.items())}
 <script>
 const shown = root => Object.fromEntries([...root.querySelectorAll('[data-name]')].map(
   each => [each.dataset.name, getComputedStyle(each).display !== 'none']));
+// What is still visible when the page is complete: no script of the page can be earlier than Brave's first round.
+let atLoad;
+addEventListener('load', () => atLoad = shown(document));
 function late() {{
   const added = document.createElement('div');
   added.innerHTML = `{block('late', 'class="LateAd"')}`;
@@ -86,8 +100,15 @@ def site_server():
             host = self.headers['Host'].partition(':')[0]
             asked.append((host, self.path))
             port = self.server.server_port
+            if self.path == '/slow':
+                time.sleep(0.4)  # What comes before it in the page is parsed first, and followed.
+                self.send_response(200)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            before = {'/busy': BUSY, '/churn': CHURN}.get(self.path.partition('?')[0], '')
             body = ('<!doctype html>advert' if host == ADS else
-                    page(port, framed=not self.path.startswith('/inner'))).encode()
+                    page(port, framed=not self.path.startswith('/inner'), before=before)).encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
             self.send_header('Content-Length', str(len(body)))
@@ -271,6 +292,25 @@ def snapshots(root):
 def compiled(root, identities=None):
     found = {path: identity for path, (_, _, identity) in snapshots(root).items()}
     return len(found) == 2 and all(found.values()) and identities in (None, found)
+
+
+def at_the_load(mode, root, start, port, asked, data):
+    """When the page is complete, what it was made with is hidden: also in a page that is never idle, in its frame,
+    and when so much has changed that Brave no longer follows each change."""
+    app = start()
+    new_context(app, 'context', mode, root, strict=False)
+    lists_ready(app, port)
+    new_view(app, 'context', 'view', port)
+    for chosen in (STANDARD, AGGRESSIVE):
+        app.ask('adblock-mode', 'context', 'adblock-mode', mode=chosen)
+        for number in range(15):
+            path = ('plain', 'busy', 'churn')[number % 3]
+            visit(app, 'view', f'http://{SITE}:{port}/{path}?{chosen}-{number}')
+            page_, inner = ask(app, 'view', "[atLoad, document.querySelector('#inner').contentWindow.eval('atLoad')]")
+            left = [(where, name) for where, seen in (('page', page_), ('frame', inner))
+                    for name in ADVERTS if seen[name]]
+            assert page_['content'] and inner['content'] and not left, (chosen, number, path, left)
+    app.quit()
 
 
 def every_start(mode, root, start, port, asked, data, cached=True):
@@ -677,11 +717,14 @@ def judge(case, mode, root, app, port, asked, restart):
 STARTS = {'early-page': early_page, 'broken-lists': broken_lists, 'every-start': every_start,
           'changed-lists': changed_lists, 'many-lists': many_lists, 'damaged-cache': damaged_cache,
           'own-rules': own_rules, 'whole-page': whole_page, 'own-whole-page': own_whole_page, 'services': services,
+          'at-the-load': at_the_load,
           'gone': gone}
-# An app can switch off the copy of the lists that the engine keeps in a profile.
+# An app can switch off the copy of the lists that the engine keeps in a profile, and that a page waits for its rules.
 UNCACHED = {'early-page-uncached': early_page, 'broken-lists-uncached': broken_lists,
             'every-start-uncached': partial(every_start, cached=False)}
-CASES = ('adverts', 'mode', 'redirect', *STARTS, *UNCACHED)
+UNSYNCED = {'at-the-load-unsynced': at_the_load}
+OWN_STARTS = {**STARTS, **UNCACHED, **UNSYNCED}
+CASES = ('adverts', 'mode', 'redirect', *OWN_STARTS)
 # Only these contexts have compiled lists in plain files, and rules that the app can change.
 ONLY = {'damaged-cache': ('disk',), 'many-lists': ('disk',), 'own-rules': ('memory', 'encrypted'),
         'own-whole-page': ('stateless', 'memory', 'encrypted'), 'gone': ('stateless', 'memory', 'encrypted')}
@@ -697,12 +740,13 @@ def run_case(context, mode, case):
         with site_server() as (port, asked):
             def start(disk=mode == 'disk'):
                 nonlocal app
-                switches = ['--disable-features=AdblockDATCache'] if case in UNCACHED else []
+                switches = [f'--disable-features={name}' for name, cases in (
+                    ('AdblockDATCache', UNCACHED), ('CosmeticFilterSyncLoad', UNSYNCED)) if case in cases]
                 app = App(context['binary'], context['library'], root,
                           switches=[f'--alloy-data-dir={data}', *switches],
                           extra={'PROBE_PROFILE_ON_DISK': str(root / 'app/regular')} if disk else None)
                 return app
-            run = {**STARTS, **UNCACHED}.get(case)
+            run = OWN_STARTS.get(case)
             row.update(pass_=True, detail=run(mode, root, start, port, asked, data) if run
                        else judge(case, mode, root, start(), port, asked, start))
     except Exception as error:

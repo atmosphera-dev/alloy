@@ -1,0 +1,372 @@
+--- a/components/cosmetic_filters/common/cosmetic_filters.mojom
++++ b/components/cosmetic_filters/common/cosmetic_filters.mojom
+@@ -18,6 +18,7 @@ struct ElementPickerLocalization {
+ 
+ interface CosmeticFiltersResources {
+   // Receives an input string which is JSON object.
++  [Sync]
+   HiddenClassIdSelectors(string input, array<string> exceptions) => (
+       mojo_base.mojom.DictionaryValue result);
+ 
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.cc
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.cc
+@@ -49,6 +49,10 @@ constexpr auto kVettedSearchEngines = base::MakeFixedFlatSet<std::string_view>(
+ // Entry point to content_cosmetic.ts script.
+ constexpr char kObservingScriptletEntryPoint[] =
+     "window.content_cosmetic.tryScheduleQueuePump()";
++constexpr char kTakeParsedContentScript[] =
++    "window.content_cosmetic.takeParsedContent()";
++constexpr char kProceduralActionsScript[] =
++    "window.content_cosmetic.runProceduralActions()";
+ 
+ constexpr char kScriptletInitScript[] =
+     R"((function() {
+@@ -284,10 +288,72 @@ void CosmeticFiltersJSHandler::HiddenClassIdSelectors(
+   if (!EnsureConnected())
+     return;
+ 
++  const uint64_t question = ++questions_;
++  open_questions_.emplace(question, input);
+   cosmetic_filters_resources_->HiddenClassIdSelectors(
+       input, exceptions_,
+-      base::BindOnce(&CosmeticFiltersJSHandler::OnHiddenClassIdSelectors,
+-                     request_weak_factory_.GetWeakPtr()));
++      base::BindOnce(&CosmeticFiltersJSHandler::OnAnswer,
++                     request_weak_factory_.GetWeakPtr(), question));
++}
++
++void CosmeticFiltersJSHandler::OnAnswer(uint64_t question,
++                                        base::DictValue result) {
++  // HideParsedContent() has asked again for what was open.
++  if (open_questions_.erase(question)) {
++    OnHiddenClassIdSelectors(std::move(result));
++  }
++}
++
++void CosmeticFiltersJSHandler::AskNow(const std::string& input) {
++  base::DictValue result;
++  if (EnsureConnected() && cosmetic_filters_resources_->HiddenClassIdSelectors(
++                               input, exceptions_, &result)) {
++    OnHiddenClassIdSelectors(std::move(result));
++  }
++}
++
++void CosmeticFiltersJSHandler::ForgetDocument() {
++  rules_applied_ = false;
++  open_questions_.clear();
++}
++
++void CosmeticFiltersJSHandler::HideParsedContent() {
++  if (!rules_applied_) {
++    return;
++  }
++  blink::WebLocalFrame* web_frame = render_frame_->GetWebFrame();
++  std::string input;
++  {
++    v8::Isolate* isolate = web_frame->GetAgentGroupScheduler()->Isolate();
++    v8::HandleScope handle_scope(isolate);
++    v8::Local<v8::Value> value =
++        web_frame->ExecuteScriptInIsolatedWorldAndReturnValue(
++            isolated_world_id_,
++            blink::WebScriptSource(
++                blink::WebString::FromUtf8(kTakeParsedContentScript)),
++            blink::BackForwardCacheAware::kAllow);
++    if (!value.IsEmpty()) {
++      gin::ConvertFromV8(isolate, value, &input);
++    }
++  }
++  // Questions from before that are still open belong to the same content.
++  for (const auto& [question, open] : std::exchange(open_questions_, {})) {
++    AskNow(open);
++  }
++  if (!input.empty()) {
++    AskNow(input);
++  }
++}
++
++void CosmeticFiltersJSHandler::RunProceduralActions() {
++  if (!rules_applied_) {
++    return;
++  }
++  render_frame_->GetWebFrame()->ExecuteScriptInIsolatedWorld(
++      isolated_world_id_,
++      blink::WebScriptSource(
++          blink::WebString::FromUtf8(kProceduralActionsScript)),
++      blink::BackForwardCacheAware::kAllow);
+ }
+ 
+ bool CosmeticFiltersJSHandler::OnIsFirstParty(const std::string& url_string) {
+@@ -588,6 +654,7 @@ bool CosmeticFiltersJSHandler::EnsureConnected() {
+ 
+ void CosmeticFiltersJSHandler::OnRemoteDisconnect() {
+   request_weak_factory_.InvalidateWeakPtrs();
++  open_questions_.clear();
+   cosmetic_filters_resources_.reset();
+   resources_dict_.reset();exceptions_.clear();generichide_=false;
+   enabled_1st_party_cf_=false;
+@@ -760,6 +827,7 @@ void CosmeticFiltersJSHandler::ApplyRules(bool de_amp_enabled) {
+   ExecuteObservingBundleEntryPoint();
+ 
+   CSSRulesRoutine(*resources_dict_);
++  rules_applied_ = true;
+ }
+ 
+ void CosmeticFiltersJSHandler::CSSRulesRoutine(
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.h
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.h
+@@ -6,6 +6,7 @@
+ #ifndef BRAVE_COMPONENTS_COSMETIC_FILTERS_RENDERER_COSMETIC_FILTERS_JS_HANDLER_H_
+ #define BRAVE_COMPONENTS_COSMETIC_FILTERS_RENDERER_COSMETIC_FILTERS_JS_HANDLER_H_
+ 
++#include <map>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -43,6 +44,15 @@ class CosmeticFiltersJSHandler : public mojom::CosmeticFiltersAgent {
+   // filtering.
+   bool ProcessURL(const GURL& url, std::optional<base::OnceClosure> callback);
+   void ApplyRules(bool de_amp_enabled);
++  // Another document comes. What was applied to the one before says nothing
++  // about it.
++  void ForgetDocument();
++  // The document is parsed. Asks for the classes and ids that it has now and
++  // hides what the answer names, all in this task: no script of the page runs
++  // before that.
++  void HideParsedContent();
++  // The rules that are more than a selector. They can call the page's code.
++  void RunProceduralActions();
+ 
+  private:
+   void BindFunctionsToObject(v8::Isolate* isolate,
+@@ -72,6 +82,9 @@ class CosmeticFiltersJSHandler : public mojom::CosmeticFiltersAgent {
+ 
+   // A function to be called from JS
+   void HiddenClassIdSelectors(const std::string& input);
++  // The same question, but waits for the answer.
++  void AskNow(const std::string& input);
++  void OnAnswer(uint64_t question, base::DictValue result);
+ 
+   void OnUrlCosmeticResources(base::OnceClosure callback,
+                               base::Value result);
+@@ -117,6 +130,12 @@ class CosmeticFiltersJSHandler : public mojom::CosmeticFiltersAgent {
+   std::optional<base::DictValue> resources_dict_;
+   std::unique_ptr<content::V8ValueConverter> v8_value_converter_;
+ 
++  // True if the current document has got its rules.
++  bool rules_applied_ = false;
++  // What was asked for and has no answer yet.
++  std::map<uint64_t, std::string> open_questions_;
++  uint64_t questions_ = 0;
++
+   // True if the content_cosmetic.bundle.js has injected in the current frame.
+   bool bundle_injected_ = false;
+ 
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
+@@ -78,6 +78,8 @@ void CosmeticFiltersJsRenderFrameObserver::ReadyToCommitNavigation(
+   // invalidate weak pointers on navigation so we don't get callbacks from the
+   // previous url load
+   weak_factory_.InvalidateWeakPtrs();
++  waits_for_rules_ = false;
++  native_javascript_handle_->ForgetDocument();
+ 
+   // There could be empty, invalid and "about:blank" URLs,
+   // they should fallback to the main frame rules
+@@ -97,7 +99,7 @@ void CosmeticFiltersJsRenderFrameObserver::AskForRules() {
+       ready_->Signal();
+     }
+   } else {
+-    native_javascript_handle_->ProcessURL(
++    waits_for_rules_ = native_javascript_handle_->ProcessURL(
+         url_, std::make_optional(base::BindOnce(
+                   &CosmeticFiltersJsRenderFrameObserver::OnProcessURL,
+                   weak_factory_.GetWeakPtr())));
+@@ -119,12 +121,24 @@ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentStart() {
+   }
+ }
+ 
++void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentEnd() {
++  if (std::exchange(waits_for_rules_, false)) {
++    weak_factory_.InvalidateWeakPtrs();
++    if (native_javascript_handle_->ProcessURL(url_, std::nullopt)) {
++      ApplyRules();
++    }
++  }
++  native_javascript_handle_->HideParsedContent();
++  native_javascript_handle_->RunProceduralActions();
++}
++
+ void CosmeticFiltersJsRenderFrameObserver::ApplyRules() {
+   bool de_amp_enabled = get_de_amp_enabled_closure_.Run();
+   native_javascript_handle_->ApplyRules(de_amp_enabled);
+ }
+ 
+ void CosmeticFiltersJsRenderFrameObserver::OnProcessURL() {
++  waits_for_rules_ = false;
+   ready_->Signal();
+ }
+ 
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
+@@ -51,6 +51,7 @@ class CosmeticFiltersJsRenderFrameObserver
+   void DidCreateNewDocument() override;
+ 
+   void RunScriptsAtDocumentStart();
++  void RunScriptsAtDocumentEnd();
+ 
+  private:
+   void AskForRules();
+@@ -72,6 +73,8 @@ class CosmeticFiltersJsRenderFrameObserver
+   std::unique_ptr<base::OneShotEvent> ready_;
+   // The page has rules that nobody has asked for yet.
+   bool ask_ = false;
++  // They were asked for, and the answer is not there yet.
++  bool waits_for_rules_ = false;
+ 
+   base::WeakPtrFactory<CosmeticFiltersJsRenderFrameObserver> weak_factory_{
+       this};
+--- a/components/cosmetic_filters/resources/data/content_cosmetic.ts
++++ b/components/cosmetic_filters/resources/data/content_cosmetic.ts
+@@ -63,6 +63,8 @@ declare global {
+       switchToSelectorsPollingThreshold: number | undefined
+       fetchNewClassIdRulesThrottlingMs: number | undefined
+       tryScheduleQueuePump: () => void
++      takeParsedContent: () => string
++      runProceduralActions: () => void
+       proceduralActionFilters?: ProceduralActionFilter[]
+       hasProceduralActions: boolean
+     }
+@@ -234,7 +236,8 @@ const queueElementIdAndClasses = (element: Element) => {
+   }
+ }
+ 
+-const fetchNewClassIdRules = () => {
++// Returns the classes and ids that nobody has asked for yet, or nothing.
++const takeNewClassesAndIds = (): string => {
+   for (const elements of notYetQueriedElements) {
+     for (const element of elements) {
+       queueElementIdAndClasses(element)
+@@ -245,18 +248,24 @@ const fetchNewClassIdRules = () => {
+     (!notYetQueriedClasses || notYetQueriedClasses.length === 0)
+     && (!notYetQueriedIds || notYetQueriedIds.length === 0)
+   ) {
+-    return
++    return ''
+   }
+-  // Callback to c++ renderer process
+-  // @ts-expect-error
+-  cf_worker.hiddenClassIdSelectors(
+-    JSON.stringify({
+-      classes: notYetQueriedClasses,
+-      ids: notYetQueriedIds,
+-    }),
+-  )
++  const input = JSON.stringify({
++    classes: notYetQueriedClasses,
++    ids: notYetQueriedIds,
++  })
+   notYetQueriedClasses = []
+   notYetQueriedIds = []
++  return input
++}
++
++const fetchNewClassIdRules = () => {
++  const input = takeNewClassesAndIds()
++  if (input) {
++    // Callback to c++ renderer process
++    // @ts-expect-error
++    cf_worker.hiddenClassIdSelectors(input)
++  }
+ }
+ 
+ const useMutationObserver = () => {
+@@ -761,7 +770,14 @@ const queryAttrsFromDocument = (switchToMutationObserverAtTime?: number) => {
+   }
+ }
+ 
++// Whether something follows the changes of the document already.
++let observing = false
++
+ const startObserving = () => {
++  if (observing) {
++    return
++  }
++  observing = true
+   // First queue up any classes and ids that exist before the mutation observer
+   // starts running.
+   queryAttrsFromDocument()
+@@ -803,6 +819,50 @@ const scheduleQueuePump = (hide1pContent: boolean, genericHide: boolean) => {
+   )
+ }
+ 
++let proceduralActionsAreDue = false
++
++// The document is parsed. Returns the classes and ids that it has now and that
++// nobody has asked for yet. The caller asks for them, and waits. From here on
++// new ones are followed as they come.
++const takeParsedContent = (): string => {
++  if (!CC._hasDelayOcurred) {
++    if (CC._startCheckingId !== undefined) {
++      window.cancelIdleCallback(CC._startCheckingId)
++    }
++    CC._hasDelayOcurred = true
++    if (!CC.hide1pContent) {
++      pumpCosmeticFilterQueuesOnIdle()
++    }
++  }
++  if (CC.generichide && !CC.hasProceduralActions) {
++    return ''
++  }
++  let input = ''
++  // A mutation observer has seen every element. Polling has not.
++  const catchUp = !observing || selectorsPollingIntervalId !== undefined
++  proceduralActionsAreDue = catchUp
++  if (!CC.generichide) {
++    if (catchUp) {
++      notYetQueriedElements.push(
++        document.querySelectorAll(classIdWithoutHtmlOrBody),
++      )
++    }
++    input = takeNewClassesAndIds()
++  }
++  if (!observing) {
++    observing = true
++    useMutationObserver()
++  }
++  return input
++}
++
++const runProceduralActions = () => {
++  if (proceduralActionsAreDue && CC.hasProceduralActions) {
++    executeProceduralActions()
++  }
++  proceduralActionsAreDue = false
++}
++
+ const tryScheduleQueuePump = () => {
+   if (!CC.observingHasStarted) {
+     CC.observingHasStarted = true
+@@ -813,6 +873,8 @@ const tryScheduleQueuePump = () => {
+ }
+ 
+ CC.tryScheduleQueuePump = CC.tryScheduleQueuePump || tryScheduleQueuePump
++CC.takeParsedContent = CC.takeParsedContent || takeParsedContent
++CC.runProceduralActions = CC.runProceduralActions || runProceduralActions
+ 
+ tryScheduleQueuePump()
+ 
+--- a/renderer/brave_content_renderer_client.cc
++++ b/renderer/brave_content_renderer_client.cc
+@@ -313,6 +313,12 @@ void BraveContentRendererClient::RunScriptsAtDocumentStart(
+ 
+ void BraveContentRendererClient::RunScriptsAtDocumentEnd(
+     content::RenderFrame* render_frame) {
++  if (auto* observer =
++          cosmetic_filters::CosmeticFiltersJsRenderFrameObserver::Get(
++              render_frame)) {
++    observer->RunScriptsAtDocumentEnd();
++  }
++
+ #if BUILDFLAG(ENABLE_PLAYLIST)
+   if (base::FeatureList::IsEnabled(playlist::features::kPlaylist)) {
+     if (auto* playlist_observer =

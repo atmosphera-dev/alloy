@@ -500,7 +500,8 @@ them loads pages, that other lists or rules of the user apply at once, and that 
 compiled lists on the disk are used, and made again when they are damaged. Sites that
 a rule blocks as a whole are checked in every mode and in contexts beside each other,
 also while a context ends (`--rounds` sets how often), and the lists must be opened
-once for each context.
+once for each context. When a page is complete, the advertisements that it was made
+with are hidden, also in a page that is never idle.
 It takes `--out` or `--sdk`, too.
 
 ```sh

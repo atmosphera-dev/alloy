@@ -1882,6 +1882,11 @@
       "patch": "brave-core/0373-no-compiled-copy-in-memory.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0382-hide-when-the-page-is-parsed.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

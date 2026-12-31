@@ -61,6 +61,7 @@ class FixturePicture final : public AlloyGuestFrame {
   bool HasReferenceTime() override { return true; }
   uint64_t GetReferenceTimeUs() override { return reference_; }
   int64_t GetSourceTimeUs() override { return reference_; }
+  bool HasAdvertsHidden() override { return false; }
   int GetWidth() override { return 256; }
   int GetHeight() override { return 16; }
   size_t GetStride() override { return 256 * 4; }

@@ -509,6 +509,13 @@ python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
     --evidence evidence/filter-pages
 ```
 
+`guest_adverts_probe.py` has an app of a guest read each page as soon as it hears
+`OnAdvertsHidden`: the page itself, the pictures with `HasAdvertsHidden` and the
+accessibility tree. It checks that the event comes once for every kind of document,
+after the document's address, whatever hangs beside the page, when a frame loops or
+its process ends, after `Stop()`, and as often as pages are opened. It needs `--out`
+and `--evidence`.
+
 `request_loss_probe.py` ends the network process under a request of a regular view:
 before the answer, halfway through it, while the app holds the request, while CEF
 asks for its cookies, and with a response filter or an answer of the app at work.

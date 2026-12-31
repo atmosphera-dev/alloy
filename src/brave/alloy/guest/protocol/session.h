@@ -55,6 +55,8 @@ enum class Message : uint16_t {
   kNavigationState,
   // Host to client: the renderer of the view's page ended.
   kRendererGone,
+  // Host to client: the first round of hiding of the owner's document is over.
+  kAdvertsHidden,
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
   kMediaDiagnostic,
 #endif

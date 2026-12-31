@@ -1,0 +1,281 @@
+--- a/browser/cosmetic_filters/cosmetic_filters_tab_helper.cc
++++ b/browser/cosmetic_filters/cosmetic_filters_tab_helper.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "brave/browser/cosmetic_filters/cosmetic_filters_tab_helper.h"
+ #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
++#include "brave/browser/cosmetic_filters/page_hiding.h"
+ 
+ #include <string_view>
+ #include <utility>
+@@ -96,6 +97,18 @@ void CosmeticFiltersTabHelper::AddSiteCosmeticFilter(
+   }
+ }
+ 
++void CosmeticFiltersTabHelper::ParsedContentHidden() {
++  if (auto* page = PageHiding::FromWebContents(&GetWebContents())) {
++    page->Hidden(receivers_.CurrentTargetFrame());
++  }
++}
++
++void CosmeticFiltersTabHelper::ParsedContentDrawn() {
++  if (auto* page = PageHiding::FromWebContents(&GetWebContents())) {
++    page->Drawn(receivers_.CurrentTargetFrame());
++  }
++}
++
+ void CosmeticFiltersTabHelper::ManageCustomFilters() {
+ #if !BUILDFLAG(IS_ANDROID)
+   auto* tab_interface =
+--- a/browser/cosmetic_filters/cosmetic_filters_tab_helper.h
++++ b/browser/cosmetic_filters/cosmetic_filters_tab_helper.h
+@@ -36,6 +36,8 @@ class CosmeticFiltersTabHelper
+       GetElementPickerThemeInfoCallback callback) override;
+   void GetElementPickerLocalizedTexts(
+       GetElementPickerLocalizedTextsCallback callback) override;
++  void ParsedContentHidden() override;
++  void ParsedContentDrawn() override;
+ 
+   friend class content::WebContentsUserData<CosmeticFiltersTabHelper>;
+ 
+--- a/browser/cosmetic_filters/sources.gni
++++ b/browser/cosmetic_filters/sources.gni
+@@ -4,6 +4,8 @@
+ # You can obtain one at https://mozilla.org/MPL/2.0/.
+ 
+ brave_browser_cosmetic_filters_sources = [
++  "//brave/browser/cosmetic_filters/page_hiding.cc",
++  "//brave/browser/cosmetic_filters/page_hiding.h",
+   "//brave/browser/cosmetic_filters/profile_cosmetic_filters_resources.cc",
+   "//brave/browser/cosmetic_filters/profile_cosmetic_filters_resources.h",
+   "//brave/browser/cosmetic_filters/cosmetic_filters_tab_helper.cc",
+--- a/components/cosmetic_filters/common/cosmetic_filters.mojom
++++ b/components/cosmetic_filters/common/cosmetic_filters.mojom
+@@ -41,6 +41,13 @@ interface CosmeticFiltersHandler {
+   GetElementPickerLocalizedTexts() => (
+     ElementPickerLocalization localization_data
+   );
++
++  // The document of the frame is parsed or stopped, and what it had then is
++  // hidden. Comes for every document, also when nothing had to be hidden.
++  ParsedContentHidden();
++  // The frame has drawn that. Comes again when the page returns from the
++  // back-forward cache.
++  ParsedContentDrawn();
+ };
+ 
+ // An interface to render frame agent `CosmeticFiltersJSHandler` to control
+--- a/components/cosmetic_filters/renderer/BUILD.gn
++++ b/components/cosmetic_filters/renderer/BUILD.gn
+@@ -29,6 +29,7 @@ source_set("renderer") {
+     "//brave/components/cosmetic_filters/resources/data:generated_resources",
+     "//brave/components/de_amp/common",
+     "//components/content_settings/renderer",
++    "//components/viz/common",
+     "//content/public/renderer",
+     "//gin",
+     "//mojo/public/cpp/bindings",
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.cc
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.cc
+@@ -21,6 +21,7 @@
+ #include "brave/components/content_settings/renderer/brave_content_settings_agent_impl.h"
+ #include "brave/components/cosmetic_filters/common/scriptlet_constants.h"
+ #include "brave/components/cosmetic_filters/resources/grit/cosmetic_filters_generated.h"
++#include "components/viz/common/frame_timing_details.h"
+ #include "content/public/renderer/render_frame.h"
+ #include "gin/converter.h"
+ #include "gin/function_template.h"
+@@ -34,6 +35,7 @@
+ #include "third_party/blink/public/platform/web_content_settings_client.h"
+ #include "third_party/blink/public/web/web_css_origin.h"
+ #include "third_party/blink/public/web/web_document.h"
++#include "third_party/blink/public/web/web_frame_widget.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ #include "third_party/blink/public/web/web_script_source.h"
+ #include "ui/base/resource/resource_bundle.h"
+@@ -315,6 +317,7 @@ void CosmeticFiltersJSHandler::AskNow(const std::string& input) {
+ void CosmeticFiltersJSHandler::ForgetDocument() {
+   rules_applied_ = false;
+   open_questions_.clear();
++  document_weak_factory_.InvalidateWeakPtrs();
+ }
+ 
+ void CosmeticFiltersJSHandler::HideParsedContent() {
+@@ -356,6 +359,27 @@ void CosmeticFiltersJSHandler::RunProceduralActions() {
+       blink::BackForwardCacheAware::kAllow);
+ }
+ 
++void CosmeticFiltersJSHandler::TellParsedContentHidden() {
++  GetElementPickerRemoteHandler()->ParsedContentHidden();
++  TellWhenDrawn();
++}
++
++void CosmeticFiltersJSHandler::TellWhenDrawn() {
++  // The next frame of the widget has all changes of the page until now.
++  auto* widget = render_frame_->GetWebFrame()->LocalRoot()->FrameWidget();
++  if (!widget) {
++    return;
++  }
++  widget->NotifyPresentationTime(base::BindOnce(
++      [](base::WeakPtr<CosmeticFiltersJSHandler> self,
++         const viz::FrameTimingDetails&) {
++        if (self) {
++          self->GetElementPickerRemoteHandler()->ParsedContentDrawn();
++        }
++      },
++      document_weak_factory_.GetWeakPtr()));
++}
++
+ bool CosmeticFiltersJSHandler::OnIsFirstParty(const std::string& url_string) {
+   const auto url = url_.Resolve(url_string);
+   if (!url.is_valid())
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.h
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_handler.h
+@@ -53,6 +53,9 @@ class CosmeticFiltersJSHandler : public mojom::CosmeticFiltersAgent {
+   void HideParsedContent();
+   // The rules that are more than a selector. They can call the page's code.
+   void RunProceduralActions();
++  // Tell the browser process that it is done, and when it has been drawn.
++  void TellParsedContentHidden();
++  void TellWhenDrawn();
+ 
+  private:
+   void BindFunctionsToObject(v8::Isolate* isolate,
+@@ -143,6 +146,7 @@ class CosmeticFiltersJSHandler : public mojom::CosmeticFiltersAgent {
+ 
+   base::WeakPtrFactory<CosmeticFiltersJSHandler> weak_ptr_factory_{this};
+   base::WeakPtrFactory<CosmeticFiltersJSHandler> request_weak_factory_{this};
++  base::WeakPtrFactory<CosmeticFiltersJSHandler> document_weak_factory_{this};
+ };
+ 
+ // static
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
+@@ -12,10 +12,14 @@
+ #include "base/check_op.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "brave/components/brave_shields/core/common/features.h"
+ #include "content/public/renderer/render_frame.h"
+ #include "third_party/blink/public/platform/web_isolated_world_info.h"
+ #include "third_party/blink/public/platform/web_url.h"
++#include "third_party/blink/public/web/web_local_frame_client.h"
++#include "third_party/blink/public/platform/task_type.h"
++#include "third_party/blink/public/web/web_document.h"
+ #include "third_party/blink/public/web/web_local_frame.h"
+ 
+ namespace cosmetic_filters {
+@@ -79,6 +83,7 @@ void CosmeticFiltersJsRenderFrameObserver::ReadyToCommitNavigation(
+   // previous url load
+   weak_factory_.InvalidateWeakPtrs();
+   waits_for_rules_ = false;
++  parsed_ = false;
+   native_javascript_handle_->ForgetDocument();
+ 
+   // There could be empty, invalid and "about:blank" URLs,
+@@ -122,6 +127,7 @@ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentStart() {
+ }
+ 
+ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentEnd() {
++  parsed_ = true;
+   if (std::exchange(waits_for_rules_, false)) {
+     weak_factory_.InvalidateWeakPtrs();
+     if (native_javascript_handle_->ProcessURL(url_, std::nullopt)) {
+@@ -129,7 +135,58 @@ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentEnd() {
+     }
+   }
+   native_javascript_handle_->HideParsedContent();
++  // The procedural actions can call the page's code. The page must not wait for
++  // a frame that hangs there. If it hangs there itself, nothing helps.
++  if (!render_frame()->IsMainFrame()) {
++    native_javascript_handle_->TellParsedContentHidden();
++    native_javascript_handle_->RunProceduralActions();
++    return;
++  }
++  auto self = weak_factory_.GetWeakPtr();
+   native_javascript_handle_->RunProceduralActions();
++  if (self) {
++    native_javascript_handle_->TellParsedContentHidden();
++  }
++}
++
++void CosmeticFiltersJsRenderFrameObserver::DidFinishLoad() {
++  OnLoadEnded();
++}
++
++void CosmeticFiltersJsRenderFrameObserver::DidFailLoad() {
++  OnLoadEnded();
++}
++
++void CosmeticFiltersJsRenderFrameObserver::OnLoadEnded() {
++  if (parsed_) {
++    return;
++  }
++  // The document was stopped, or its connection broke, before its parsing was
++  // over. Nobody will call RunScriptsAtDocumentEnd(). No script may run here,
++  // and the document may just be on its way out.
++  render_frame()
++      ->GetTaskRunner(blink::TaskType::kInternalDefault)
++      ->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              &CosmeticFiltersJsRenderFrameObserver::OnParsingStopped,
++              weak_factory_.GetWeakPtr(),
++              render_frame()->GetWebFrame()->GetDocument().Token()));
++}
++
++void CosmeticFiltersJsRenderFrameObserver::OnParsingStopped(
++    const blink::DocumentToken& document) {
++  if (!parsed_ &&
++      render_frame()->GetWebFrame()->GetDocument().Token() == document) {
++    RunScriptsAtDocumentEnd();
++  }
++}
++
++void CosmeticFiltersJsRenderFrameObserver::DidSetPageLifecycleState(
++    blink::BFCacheStateChange change) {
++  if (change == blink::BFCacheStateChange::kRestoredFromBFCache) {
++    native_javascript_handle_->TellWhenDrawn();
++  }
+ }
+ 
+ void CosmeticFiltersJsRenderFrameObserver::ApplyRules() {
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
+@@ -15,6 +15,7 @@
+ #include "content/public/renderer/render_frame.h"
+ #include "content/public/renderer/render_frame_observer.h"
+ #include "content/public/renderer/render_frame_observer_tracker.h"
++#include "third_party/blink/public/common/tokens/tokens.h"
+ #include "third_party/blink/public/web/web_navigation_type.h"
+ #include "url/gurl.h"
+ #include "v8/include/v8.h"
+@@ -49,12 +50,17 @@ class CosmeticFiltersJsRenderFrameObserver
+   void DidCreateScriptContext(v8::Local<v8::Context> context,
+                               int32_t world_id) override;
+   void DidCreateNewDocument() override;
++  void DidFinishLoad() override;
++  void DidFailLoad() override;
++  void DidSetPageLifecycleState(blink::BFCacheStateChange change) override;
+ 
+   void RunScriptsAtDocumentStart();
+   void RunScriptsAtDocumentEnd();
+ 
+  private:
+   void AskForRules();
++  void OnLoadEnded();
++  void OnParsingStopped(const blink::DocumentToken& document);
+   void OnProcessURL();
+   void ApplyRules();
+ 
+@@ -73,6 +79,9 @@ class CosmeticFiltersJsRenderFrameObserver
+   std::unique_ptr<base::OneShotEvent> ready_;
+   // The page has rules that nobody has asked for yet.
+   bool ask_ = false;
++  // Whether the parsing of the document is over. It is for the empty document
++  // that every frame begins with.
++  bool parsed_ = true;
+   // They were asked for, and the answer is not there yet.
+   bool waits_for_rules_ = false;
+ 

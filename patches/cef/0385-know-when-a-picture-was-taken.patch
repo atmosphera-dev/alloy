@@ -1,0 +1,12 @@
+--- a/libcef/browser/osr/video_consumer_osr.cc
++++ b/libcef/browser/osr/video_consumer_osr.cc
+@@ -139,7 +139,8 @@ void CefVideoConsumerOSR::OnFrameCaptured(
+   alloy::guest::media::ScopedSourceReference source_reference(
+       alloy::guest::media::ScopedSourceReference::Kind::kFrame,
+       {info->metadata.reference_time.value_or(base::TimeTicks()),
+-       info->timestamp.InMicroseconds(), 0});
++       info->timestamp.InMicroseconds(), 0,
++       info->metadata.capture_begin_time.value_or(base::TimeTicks())});
+ #endif
+ 
+   media::VideoFrameMetadata metadata = info->metadata;

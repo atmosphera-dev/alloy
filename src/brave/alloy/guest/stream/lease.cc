@@ -26,6 +26,7 @@ class Frame final : public AlloyGuestFrame {
   bool HasReferenceTime() override { return info_.has_reference; }
   uint64_t GetReferenceTimeUs() override { return info_.reference_time_us; }
   int64_t GetSourceTimeUs() override { return info_.source_time_us; }
+  bool HasAdvertsHidden() override { return info_.adverts_hidden; }
   int GetWidth() override { return info_.width; }
   int GetHeight() override { return info_.height; }
   size_t GetStride() override { return info_.stride; }

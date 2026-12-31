@@ -76,6 +76,7 @@ void View::SetOwner(Owner owner) {
       owner.generation != owner_.generation;
   if (owner.document != owner_.document) {
     popup_visible_ = false; popup_ = CefRect();
+    adverts_hidden_since_ = {};
   }
   owner_ = owner;
   if (replace_copier) {
@@ -190,6 +191,17 @@ void View::GpuCaptureFailed() {
   if (retired_ || !gpu_frames_ || std::exchange(gpu_capture_failed_, true)) return;
   if (gpu_pictures_lost_) gpu_pictures_lost_();
 }
+void View::AdvertsAreHidden() {
+  adverts_hidden_since_ = base::TimeTicks::Now();
+  if (!started()) return;
+  // Pictures with it may have come already. The page may never change again.
+  if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
+  if (browser_ && popup_visible_) browser_->GetHost()->Invalidate(PET_POPUP);
+}
+bool View::TakenAfterHiding() const {
+  const auto* source = media::ScopedSourceReference::Frame();
+  return source && !adverts_hidden_since_.is_null() && source->captured >= adverts_hidden_since_;
+}
 void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   if (retired_ || !started_ || gpu_frames_) return;
   gfx::Size physical;
@@ -203,6 +215,7 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   auto info = pictures_.CaptureCpu(owner_, generation_, surface, width, height, pixels, clock_(),
                                    reference, source ? source->source_us : 0);
   if (!info) { starved_[surface] = true; return; }
+  info->adverts_hidden = TakenAfterHiding();
   const uint64_t cpu_epoch = cpu_epoch_;
   const bool advancing = IsAdvancingCpuPicture(*info);
   std::string description, packet;
@@ -252,6 +265,7 @@ void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& nat
                                    timing ? timing->source_us : 0, &unavailable);
   if (unavailable) { GpuCaptureFailed(); return; }
   if (!info) { starved_[surface] = true; return; }
+  info->adverts_hidden = TakenAfterHiding();
   std::string description, packet;
   if (!PackFrame(*info, &description) || !PackExtension({Feature::kStream, info->token, "frame", description}, &packet) ||
       !resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)}, pictures_.GpuHandles(info->token))) {

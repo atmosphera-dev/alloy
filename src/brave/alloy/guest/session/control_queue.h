@@ -57,9 +57,14 @@ class ControlQueue {
       }
     }
     // Only the latest state matters. It joins the back of the queue, so it
-    // never overtakes the events that caused it.
-    if (envelope.message == Message::kNavigationState)
+    // never overtakes the events that caused it. One that the app has to hear
+    // before it hears that the page is hidden stays.
+    if (envelope.message == Message::kNavigationState) {
+      for (auto it = first; it != pending_.end(); ++it)
+        if (it->message == Message::kAdvertsHidden && it->owner.view == envelope.owner.view)
+          first = it;
       EraseUnsent(first, Message::kNavigationState, envelope.owner.view);
+    }
     pending_.push_back(std::move(envelope));
   }
  private:

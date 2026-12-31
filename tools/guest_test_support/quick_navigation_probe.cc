@@ -107,6 +107,7 @@ class View final : public AlloyGuestViewHandler, public AlloyGuestDevToolsHandle
     fields->SetBool("loading", is_loading);
     Emit("state", name_, fields);
   }
+  void OnRendererGone(CefRefPtr<AlloyGuestView>, uint64_t) override { Emit("gone", name_); }
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {}
 
   void OnMessage(const void* message, size_t size) override {

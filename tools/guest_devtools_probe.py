@@ -20,7 +20,7 @@ from guest_lock_probe import (
     Members, abort_account, assert_no_runtime_entries, disposable_account,
     inventory_equal, protected, root_inventory, run, scratch_of, snapshot,
 )
-from guest_test_support.session import RENDERER_CRASH_ABORT, Client
+from guest_test_support.session import Client
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -47,18 +47,26 @@ const attempt = url => fetch(url, {mode: 'no-cors', cache: 'no-store'})
 </script>'''
 
 
+class Requests(list):
+    """The host and path of each request. /held is answered once |release| is set."""
+    def __init__(self):
+        super().__init__()
+        self.release = threading.Event()
+
+
 @contextmanager
 def fixture_server():
-    requests = []
+    requests = Requests()
     closing = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             path = urlsplit(self.path).path
             requests.append((self.headers.get('Host', '').rsplit(':', 1)[0], path))
-            if path == '/held':  # Never answered, so the page keeps loading.
-                closing.wait()
-                return
+            if path == '/held':  # The page keeps loading until then.
+                requests.release.wait()
+                if closing.is_set():
+                    return
             body, kind = {'/page': (PAGE, 'text/html; charset=utf-8')}.get(
                 path, ('body of ' + path, 'text/plain'))
             body = body.encode()
@@ -79,6 +87,7 @@ def fixture_server():
             yield server.server_port, requests
         finally:
             closing.set()
+            requests.release.set()
             server.shutdown()
             thread.join()
 
@@ -380,8 +389,10 @@ def renderer_gone(channel, view, base, requests):
     after = guest.command('navigate', view=view, url=base + '/held')
     wait_until(lambda: any(path == '/held' for _, path in requests), 'the page is loading')
     assert lose_page(after) == second
+    # The request outlives the page that it leaves.
+    requests.release.set()
     ended = client.wait('guest', 'load', lambda row: row['view'] == view and row['request'], after=after)
-    assert ended['status'] == RENDERER_CRASH_ABORT, ended
+    assert ended['status'] == 200 and channel.evaluate('document.body.innerText') == 'body of /held', ended
     assert [event for event, _ in seen(after)] == ['renderer-gone', 'load'], seen(after)
     return dict(lost=[first, second], again=reload())
 

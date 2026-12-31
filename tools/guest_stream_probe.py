@@ -19,7 +19,6 @@ import zlib
 
 from guest_test_support.display import environment
 from guest_test_support.session import OwnedProcesses
-from guest_test_support.session import RENDERER_CRASH_ABORT
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -1011,7 +1010,7 @@ def worker_renderers(processes):
 
 
 def cross_site_crash(out, evidence, base, server):
-    """A late native commit remains usable after its sole outcome reports A's crash."""
+    """A load that waits for its server outlives the crash of the page before, and reports itself once."""
     evidence.mkdir()
     client = Client(out, evidence)
     before = pending = None
@@ -1048,9 +1047,9 @@ def cross_site_crash(out, evidence, base, server):
         poll = select.poll()
         poll.register(handle, select.POLLIN)
         assert poll.poll(30000), 'Original A renderer did not exit'
-        outcome = client.wait('load', lambda v: v['view'] == first['view'], after=after, timeout=30)
-        assert outcome['status'] == RENDERER_CRASH_ABORT and outcome['document'] > first['document'], outcome
-        receipt['outcome'] = outcome
+        # The guest knows of the crash, and the request is still open.
+        client.wait('configured', lambda v: v['generation'] > first_frame['generation'], after=after, timeout=30)
+        assert not [v for v in client.events[after:] if v['event'] == 'load'], client.events[after:]
         server.cross_site_release.set()
         # An HTTP marker emitted by B's real JS proves native commitment even
         # on the red build where NativeView suppresses its public title/frames.
@@ -1058,6 +1057,9 @@ def cross_site_crash(out, evidence, base, server):
         committed = worker_renderers(pending)
         assert len(committed) == 1 and committed[0][0] in others, committed
         receipt['committed_renderer'] = dict(committed[0][0], role='renderer')
+        outcome = client.wait('load', lambda v: v['view'] == first['view'], after=after, timeout=30)
+        assert outcome['status'] == 200 and outcome['document'] > first['document'], outcome
+        receipt['outcome'] = outcome
         title = client.wait('title', lambda v: v['title'] == 'CUSTODY_B' and
                             v['document'] == outcome['document'], after=after, timeout=30)
         frame = client.wait('frame', lambda v: v['document'] == title['document'] and

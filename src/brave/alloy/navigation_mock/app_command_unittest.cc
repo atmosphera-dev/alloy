@@ -8,6 +8,7 @@
 #include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/navigator.h"
 #include "content/public/common/content_features.h"
+#include "content/public/test/mock_render_process_host.h"
 #include "content/public/test/navigation_simulator.h"
 #include "content/test/navigation_simulator_impl.h"
 #include "content/test/test_render_frame_host.h"
@@ -35,6 +36,14 @@ class AppCommandTest : public RenderViewHostImplTestHarness {
   int64_t request() { return root()->navigation_request()->GetNavigationId(); }
   bool Step(Action action) { return controller().AlloyNavigateHistory(action, base::DoNothing()); }
   bool IgnoresPage(bool gesture) { return Navigator::ShouldIgnoreIncomingRendererRequest(root(), gesture); }
+  void AskBeforeLeaving() {
+    main_test_rfh()->SuddenTerminationDisablerChanged(
+        true, blink::mojom::SuddenTerminationDisablerType::kBeforeUnloadHandler);
+  }
+  void Die() {
+    static_cast<MockRenderProcessHost*>(main_test_rfh()->GetProcess())->SimulateCrash();
+    base::RunLoop().RunUntilIdle();
+  }
   // A page whose frame has moved once, so that a step back only moves the frame.
   void ShowPageWithMovedFrame() {
     NavigateAndCommit(kPage);
@@ -122,8 +131,7 @@ TEST_F(AppCommandTest, ItGoesOnWhenThePageThatItAskedIsGone) {
   Load(kNext);
   auto next = NavigationSimulator::CreateFromPending(controller());
   next->ReadyToCommit();
-  main_test_rfh()->SuddenTerminationDisablerChanged(
-      true, blink::mojom::SuddenTerminationDisablerType::kBeforeUnloadHandler);
+  AskBeforeLeaving();
   Load(kLast);
   ASSERT_EQ(root()->navigation_request()->state(), NavigationRequest::WAITING_FOR_RENDERER_RESPONSE);
   next->Commit();
@@ -131,6 +139,30 @@ TEST_F(AppCommandTest, ItGoesOnWhenThePageThatItAskedIsGone) {
   ASSERT_TRUE(root()->navigation_request());
   EXPECT_EQ(root()->navigation_request()->GetURL(), kLast);
   EXPECT_GT(root()->navigation_request()->state(), NavigationRequest::WAITING_FOR_RENDERER_RESPONSE);
+}
+
+TEST_F(AppCommandTest, ItGoesOnWhenThePageDies) {
+  const GURL other = kPage.Resolve("other");  // Of the same site, so in the same process.
+  for (const bool asks : {false, true}) {
+    NavigateAndCommit(kPage);
+    if (asks) AskBeforeLeaving();
+    Load(other);
+    ASSERT_EQ(root()->navigation_request()->state() == NavigationRequest::WAITING_FOR_RENDERER_RESPONSE, asks);
+    const int64_t before = request();
+    Die();
+    ASSERT_TRUE(root()->navigation_request()) << asks;
+    EXPECT_EQ(request(), before);
+    EXPECT_GT(root()->navigation_request()->state(), NavigationRequest::WAITING_FOR_RENDERER_RESPONSE);
+    NavigationSimulator::CreateFromPending(controller())->Commit();
+    EXPECT_EQ(contents()->GetLastCommittedURL(), other);
+  }
+}
+
+TEST_F(AppCommandTest, OtherNavigationsOfTheBrowserEndWhenThePageDies) {
+  NavigateAndCommit(kPage);
+  Load(kPage.Resolve("other"), /*by_app=*/false);
+  Die();
+  EXPECT_FALSE(root()->navigation_request());
 }
 }  // namespace
 }  // namespace content

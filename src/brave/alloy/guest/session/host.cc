@@ -92,6 +92,7 @@
 #include "components/input/input_router.h"
 #include "components/input/render_widget_host_input_event_router.h"
 #include "content/browser/gpu/gpu_process_host.h"
+#include "content/browser/renderer_host/navigation_request.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_impl.h"
 #include "content/browser/renderer_host/render_widget_host_view_base.h"
@@ -725,9 +726,9 @@ class NativeView final : public CefClient,
       certificate_events_.document_shown({});
     }
     StreamLost(true);
-    // Native completion can follow crash retirement, or a committed page can
-    // die before DidFinishLoad. Both use the same original outcome exactly once.
-    CompleteNavigation(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED);
+    // A navigation that still runs may go on in another renderer. It says itself
+    // how it ends. This is for a page that came and died before its load ended.
+    if (pending_.empty()) CompleteNavigation(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED);
   }
   void DidStartNavigation(content::NavigationHandle* navigation) override {
     if (closing_ || !navigation->IsInPrimaryMainFrame())
@@ -832,6 +833,15 @@ class NativeView final : public CefClient,
       }
     }
     media_.OwnerChanged(owner_, DocumentReady());
+    if (static_cast<content::NavigationRequest*>(navigation)->alloy_begins_again()) {
+      // The cached page is gone. The same command loads it anew in a moment.
+      outcome_.Retire();
+      auto* tag = NavigationTag::GetForNavigationHandle(*navigation);
+      tag->attempt->completion = UnstartedCompletion(
+          {owner_.view, 0, tag->attempt->request, owner_.generation});
+      unstarted_ = tag->attempt;
+      return;
+    }
     if (!navigation->HasCommitted() || navigation->GetNetErrorCode() != net::OK) {
       CompleteNavigation(EndStatus(navigation));
       return;
@@ -1114,9 +1124,11 @@ class NativeView final : public CefClient,
         : attempt(std::move(attempt)) {}
     NAVIGATION_HANDLE_USER_DATA_KEY_DECL();
   };
+  base::OnceCallback<void(int)> UnstartedCompletion(const Owner& original) {
+    return base::BindOnce(&NativeView::EmitUnstarted, weak_.GetWeakPtr(), original);
+  }
   std::shared_ptr<NavigationAttempt> MakeAttempt(const Owner& original) {
-    return std::make_shared<NavigationAttempt>(original.request, base::BindOnce(
-        &NativeView::EmitUnstarted, weak_.GetWeakPtr(), original));
+    return std::make_shared<NavigationAttempt>(original.request, UnstartedCompletion(original));
   }
   // One unstarted request at a time: a newer one ends the older one here.
   void BeginAttempt(const std::shared_ptr<NavigationAttempt>& attempt) {

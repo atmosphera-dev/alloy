@@ -7,17 +7,19 @@ After each group of commands the app's requests must have completed once each, a
 their status, the latest state, the title with its document and the page itself must
 tell the same story. No result depends on how long something takes."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import queue
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -25,8 +27,10 @@ import threading
 import time
 import traceback
 
+from guest_stream_probe import worker_renderers
 from guest_test_support.display import environment
 from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
+from guest_test_support.session import OwnedProcesses
 from workspace import temp_path, validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -35,15 +39,18 @@ DATA = REPO / 'tools/testdata/alloy-data'
 WAIT = 60  # Only ends a stuck case.
 PAUSES = (0, 1, 5, 20)  # Milliseconds between the commands.
 SITE, LISTED, NOBODY = 'news.localhost', 'listed.localhost', 'nobody.localhost'
-ABORTED, REFUSED, BLOCKED = -3, -102, -20
+ABORTED, REFUSED, BLOCKED, CRASHED = -3, -102, -20, -10000
 
 
+HELD_BACK = defaultdict(threading.Event)  # By the query of a page that waits.
+WORKER = '<script>window.worker=new Worker(URL.createObjectURL(new Blob([])))</script>'
 SCRIPTS = {
     '/self': "<script>let n=0;setInterval(()=>{location.href='/self?'+n+++Math.random()},3)</script>",
     '/again': '<script>setInterval(()=>location.reload(),3)</script>',
     '/stops': '<script>setInterval(()=>window.stop(),3)</script>',
     '/pushes': "<script>let n=0;setInterval(()=>history.pushState(0,'','/pushes?'+n++),3)</script>",
     '/asks': "<script>addEventListener('beforeunload',()=>{})</script>",
+    '/page-with-worker': WORKER, '/asks-with-worker': "<script>onbeforeunload=()=>{}</script>" + WORKER,
     '/framed': '<iframe src="/page?in-frame"></iframe>'}
 
 
@@ -56,6 +63,8 @@ def site():
             path, _, query = self.path.partition('?')
             if path == '/slow':
                 time.sleep(0.05)
+            if path == '/held':
+                HELD_BACK[query].wait(WAIT)
             if path == '/redirect':
                 self.send_response(302)
                 self.send_header('Location', '/page?' + query)
@@ -103,6 +112,7 @@ def site():
 class Guest:
     def __init__(self, binary, library, root, data):
         self.events, self.incoming, self.completions = [], queue.Queue(), Counter()
+        self.library, self.given_up = library, 0
         self.stderr = (root / 'stderr.log').open('x')
         self.process = subprocess.Popen([binary, 'memory', str(data)], cwd=library, text=True, bufsize=1,
                                         env=environment(root / 'env', library), stdin=subprocess.PIPE,
@@ -172,9 +182,11 @@ class Kind:
 
     |start| is the page that the view shows first, |then| a command after it, and |history| the path of pages before
     and after the present one. |ends| says which of these the view may show in the end, and @ stands for the pages
-    that the commands name."""
-    def __init__(self, *commands, start=None, then=None, history=None, ends='@'):
+    that the commands name. |dies| says when all renderers are killed: 'before' the command or 'after' it. With
+    'alone' only the one of the page is, and the server does not answer the command before the app knows."""
+    def __init__(self, *commands, start=None, then=None, history=None, ends='@', dies=None):
         self.commands, self.start, self.then, self.history, self.ends = commands, start, then, history, ends.split()
+        self.dies = dies
 
 
 KINDS = {'page, page': Kind(GO, GO), 'ten pages': Kind(*[GO] * 10),
@@ -210,6 +222,13 @@ KINDS |= {'the page goes on after a click, page': Kind('page:/page?own-@', GO),
           'the page goes on after a click, back': Kind('page:/page?own-@', 'back', history='/page', ends='two three'),
           'the page goes on after a click, reload': Kind('page:/page?own-@', 'reload', history='/page',
                                                          ends='three @')}
+for asks, path in (('', '/page'), (' (the page asks before it is left)', '/asks')):
+    KINDS |= {f'the page dies, page{asks}': Kind(GO, start=f'{path}?@', dies='before'),
+              f'page, the page dies{asks}': Kind(GO, start=f'{path}?@', dies='after'),
+              f'page to wait for, the page dies{asks}': Kind('go:/held?@', start=f'{path}-with-worker?@', dies='alone'),
+              f'the page dies, reload{asks}': Kind('reload', history=path, ends='three', dies='before'),
+              f'the page dies, back{asks}': Kind('back', history=path, ends='two', dies='before'),
+              f'back, the page dies{asks}': Kind('back', history=path, ends='two', dies='after')}
 # What a page at such an address ends with. The others end with 200.
 STATUS = {'/download': ABORTED, f'http://{NOBODY}': REFUSED, f'http://{LISTED}': BLOCKED}
 HELD = socket.socket()
@@ -348,13 +367,57 @@ def rest(guest, view):
     return page
 
 
+def with_worker(processes):
+    """The process, as a file descriptor, of the page that has a worker."""
+    end = time.monotonic() + WAIT
+    while time.monotonic() < end:
+        if found := worker_renderers(processes):
+            return found[0][1]
+        time.sleep(0.01)
+    raise AssertionError('no page has a worker')
+
+
+def around_the_end(guest, kind, command, pause):
+    """Gives a command around the end of the page's process. Returns how it completed."""
+    after, processes = len(guest.events), OwnedProcesses(guest.process.pid, guest.library)
+    try:
+        if kind.dies == 'before':
+            processes.kill_all('renderer')
+            time.sleep(pause / 1000)
+        page = with_worker(processes) if kind.dies == 'alone' else None
+        guest.send('run', 0, f'v={command}')
+        request = guest.wait('asked', 'v', after=after)['request']
+        if kind.dies == 'after':
+            time.sleep(pause / 1000)
+            processes.kill_all('renderer')
+        if kind.dies == 'alone':
+            time.sleep(pause / 1000)
+            signal.pidfd_send_signal(page, signal.SIGKILL)
+            guest.wait('gone', 'v', after=after)
+            HELD_BACK[command.partition('?')[2]].set()
+        return guest.wait('load', 'v', lambda row: row['request'] == request, after)
+    finally:
+        processes.close()
+
+
 def group(guest, port, kind, number, pause):
     commands = commands_of(kind, port, number)
     views = sorted({view for view, _ in commands})
     names = prepare(guest, port, kind, number)
     guest.look(views[0])
     after = len(guest.events)
-    guest.send('run', pause * 1000, *(f'{view}={command}' for view, command in commands))
+    if kind.dies:
+        rest(guest, 'v')
+        after = len(guest.events)
+        status = around_the_end(guest, kind, commands[0][1], pause)['status']
+        guest.given_up += status == CRASHED
+        if kind.dies == 'after' or kind.dies == 'before' and status == CRASHED:
+            # The page has ended, before or after the command had. The next one brings a new one.
+            guest.wait('gone', 'v', after=after)
+            later = guest.load('v', address(port, '/page?later-@', number))['status']
+            return None if later == 200 else f'the command after the end ended with {later}'
+    else:
+        guest.send('run', pause * 1000, *(f'{view}={command}' for view, command in commands))
     found = []
     for view in views:
         mine = [command for each, command in commands if each == view]
@@ -379,8 +442,9 @@ def group(guest, port, kind, number, pause):
     return found[0] if found else None
 
 
-def run_kind(context, name, pause, count):
-    """How often each thing went wrong in |count| groups, and the events of the first one."""
+def run_kind(context, name, pause, numbers):
+    """How often each thing went wrong in the groups of these |numbers|, and the events of the first one. No other run
+    has the same numbers, as all of them ask one server at the same time."""
     root = Path(tempfile.mkdtemp(prefix='quick-', dir=temp_path(WORK)))
     data, wrong, example, guest = root / 'data', Counter(), None, None
     shutil.copytree(DATA, data)
@@ -393,7 +457,7 @@ def run_kind(context, name, pause, count):
             guest.send('view', view)
             guest.wait('ready', view)
             guest.load(view, f'http://{SITE}:{context["port"]}/page?start')
-        for number in range(count):
+        for number in numbers:
             after = len(guest.events)
             error = group(guest, context['port'], KINDS[name], number, pause)
             if error:
@@ -410,7 +474,8 @@ def run_kind(context, name, pause, count):
         if guest:
             guest.close()
         shutil.rmtree(root, ignore_errors=True)
-    return dict(kind=name, pause=pause, count=count, wrong=dict(wrong), example=example)
+    return dict(kind=name, pause=pause, count=len(numbers), wrong=dict(wrong), example=example,
+                given_up=guest.given_up if guest else 0)
 
 
 def burn():
@@ -456,8 +521,8 @@ def main(argv=None):
     closed_port()  # Before several threads ask for it.
     with site() as port, busy(args.busy), ThreadPoolExecutor(args.jobs) as pool:
         context = dict(binary=binary, library=library, port=port)
-        runs = [pool.submit(run_kind, context, name, pause, args.count)
-                for name in args.kind or KINDS for pause in PAUSES]
+        runs = [pool.submit(run_kind, context, name, pause, range(run * args.count, (run + 1) * args.count))
+                for run, (name, pause) in enumerate(itertools.product(args.kind or KINDS, PAUSES))]
         rows = [run.result() for run in runs]
     binary.unlink()
     (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
@@ -469,7 +534,8 @@ def main(argv=None):
         reasons = sum((Counter(row['wrong']) for row in mine), Counter())
         print('PASS' if not sum(lost) else 'FAIL', name, '| wrong of', args.count, 'with',
               ', '.join(f'{pause} ms: {number}' for pause, number in zip(PAUSES, lost)),
-              '|' if reasons else '', '; '.join(f'{text} ({number})' for text, number in reasons.items()), flush=True)
+              '|' if reasons else '', '; '.join(f'{text} ({number})' for text, number in reasons.items()),
+              f'| ended with the page {[row["given_up"] for row in mine]}' if KINDS[name].dies else '', flush=True)
     if bad:
         raise SystemExit(1)
     print('GUEST_QUICK_NAVIGATION_PASS')

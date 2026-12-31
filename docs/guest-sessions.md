@@ -65,23 +65,22 @@ close. A request cancelled before native start reports `ERR_ABORTED` (-3) and
 document 0; it is not attributed to the current document. Native-initiated
 loads retain their document reports with request 0. Title and frame events
 remain keyed by document.
-A navigation racing an external kill either loads or completes with
+A request that is on its way when the renderer of the page ends goes on in a new
+renderer and completes with its own result. Only when its page had already been handed
+to the renderer that ended does it complete with
 `ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED` (-10000), distinguishable from native
 app/user cancellation (`ERR_ABORTED`, -3). The constant is declared in
 `include/internal/alloy_guest_navigation_types.h` for C and C++ consumers.
 The app receives an actual outcome, not just the earlier queue acknowledgement.
-There is no automatic retry: after a crash abort the next app-requested navigation
+There is no automatic retry after that: the next app-requested navigation
 loads in a new renderer. A replacement document or closed view still retires
 the original intent explicitly. No process-readiness check can serialize a
 navigation with a kill sent outside the browser before that process exits.
-Native document adoption is independent of that single-use outcome: a pending
-cross-site renderer can still commit after the old primary crashes. Its matching
-document, title and stream become live without a second completion callback.
 
 `OnRendererGone(view, document)` reports that the page's renderer ended, also
 while the page was idle and no request is there to complete. The view stays open;
 `Reload` or `Navigate` loads in a new renderer. A request that was still loading
-completes after this call. Closing a view does not cause it, and the crash of a
+goes on or completes after this call, see above. Closing a view does not cause it, and the crash of a
 cross-site frame inside the page is not reported.
 
 ## When the advertisements of a page are hidden
@@ -168,8 +167,7 @@ not load a failed address again by itself.
 
 Chromium's history rules apply. `GoBack()` and `GoForward()` skip entries that a
 page added by itself until the user has interacted with the page. If Chromium
-drops a cached page while restoring it, the request completes with `ERR_ABORTED`
-and the page then loads normally, reported with request 0.
+drops a cached page while restoring it, the same request loads the page normally.
 
 `OnNavigationStateChanged(view, url, can_go_back, can_go_forward, is_loading)`
 supplies what an address bar and its buttons need. The first call follows

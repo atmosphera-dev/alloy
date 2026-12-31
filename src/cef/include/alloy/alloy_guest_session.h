@@ -141,8 +141,10 @@ class AlloyGuestViewHandler : public virtual CefBaseRefCounted {
   /// |document| is the document that was lost, zero if the view had none. The
   /// view stays open: the last picture is out of date, input is refused, and a
   /// new Navigate or Reload loads in a new renderer. A request that was still
-  /// loading also completes with ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, after
-  /// this call. A crash of a cross-site frame inside the page is not reported.
+  /// loading goes on in a new renderer, or completes with
+  /// ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED after this call if its page was in
+  /// the renderer that ended. A crash of a cross-site frame inside the page is
+  /// not reported.
   ///
   /*--cef()--*/
   virtual void OnRendererGone(CefRefPtr<AlloyGuestView> view,

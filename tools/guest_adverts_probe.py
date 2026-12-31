@@ -423,9 +423,9 @@ def killed_frame(start, port, _data, _counts):
             assert guest.process.poll() is None and time.monotonic() < end, 'no renderer for the frame'
             owned, now = renderers()
             new = [fd for pid, fd in now.items() if pid not in before]
-            killed = time.monotonic() * 1000  # The clock of the app's events.
             for fd in new:
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
+            killed = time.monotonic() * 1000  # The clock of the app's events.
             owned.close()
         guest.wait_any(('hidden', 'gone'), after)
         end = next(row for row in guest.events[after:] if row['event'] in ('hidden', 'gone'))

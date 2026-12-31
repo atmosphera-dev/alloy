@@ -26,6 +26,23 @@ class MuxTiming(unittest.TestCase):
         self.assertEqual(mux_timing.rescale(-500, Fraction(1, 1000000), Fraction(1, 1000)), -1)
         self.assertEqual(mux_timing.check_frames(self.ids, self.supplied, self.timing, '1/1000', 10500, 10000), 1000)
 
+    def test_file_time_is_the_nearest_millisecond_and_advances(self):
+        times, previous = [], None
+        for pts in (0, 16499, 33500, 69786, 70445, 87575):
+            previous = mux_timing.file_time_us(pts, previous)
+            times.append(previous)
+        self.assertEqual(times, [0, 16000, 34000, 70000, 71000, 88000])
+
+    def test_pictures_within_one_millisecond_need_their_own_ticks(self):
+        supplied = [dict(index=index, ready_app_us=10000 + pts, pts_us=pts, numbered=False, number=0)
+                    for index, pts in enumerate((0, 69786, 70445))]
+        def check(ticks):
+            timing = dict(streams=[dict(time_base='1/1000')], frames=[dict(pts=tick) for tick in ticks])
+            return mux_timing.check_frames([None] * 3, supplied, timing, '1/1000', 10000, 10000)
+        self.assertEqual(check((0, 70, 71)), 555)
+        with self.assertRaisesRegex(ValueError, 'PTS 70 != 71'):
+            check((0, 70, 70))
+
     def test_wrong_tick_preserves_order_and_can_pass_old_error_band(self):
         self.timing['frames'][3]['pts'] -= 1
         with self.assertRaisesRegex(ValueError, 'PTS'):

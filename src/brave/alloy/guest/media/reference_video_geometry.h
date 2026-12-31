@@ -3,6 +3,7 @@
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_VIDEO_GEOMETRY_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_VIDEO_GEOMETRY_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -24,6 +25,14 @@ inline std::optional<RecordingSize> NativeRecordingSize(int width, int height, s
   RecordingSize size{width, height};
   if (stride < size.RowBytes()) return std::nullopt;
   return size;
+}
+
+// The time of a picture in the file. FFmpeg's Matroska output counts whole
+// milliseconds, so two pictures that arrive within one would get the same time.
+// Takes the nearest one like FFmpeg, but at least one after |previous_us|.
+inline uint64_t RecordingFileTime(uint64_t pts_us, std::optional<uint64_t> previous_us) {
+  const uint64_t nearest_us = (pts_us + 500) / 1000 * 1000;
+  return previous_us ? std::max(nearest_us, *previous_us + 1000) : nearest_us;
 }
 
 class RecordingGeometry {

@@ -45,7 +45,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return endpoint_.call(Feature::kAccessibility, std::move(operation), {},
         [weak](ProviderResult result, uint64_t, std::string) {
       if (result != ProviderResult::kOk && result != ProviderResult::kCancelled)
-        if (auto state = weak.lock()) state->Later([state = state.get()] { state->Fail(); });
+        if (auto state = weak.lock()) state->Unavailable();
     });
   }
   // The order of these calls is the order in which the guest gets them.
@@ -78,7 +78,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return endpoint_.interact(Feature::kAccessibility, original, "action", std::move(input));
   }
   void Event(Owner owner, std::string operation, std::string payload) override {
-    if (operation != "update-part") { Later([this] { Fail(); }); return; }
+    if (operation != "update-part") { Unavailable(); return; }
     std::vector<std::string> fields;
     uint64_t sequence = 0, total = 0, offset = 0;
     bool invalid = !UnpackFields(payload, 4, &fields) ||
@@ -99,7 +99,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       ReadUpdate(*payload, sequence);
     });
   }
-  void Resource(stream::Resource) override { Later([this] { Fail(); }); }
+  void Resource(stream::Resource) override { Unavailable(); }
   void OwnerChanged(Owner owner) override {
     {
       std::lock_guard lock(mutex_);
@@ -129,6 +129,12 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     std::lock_guard lock(mutex_);
     if (retired_) return;
     work_.push_back(std::move(work)); work_ready_.notify_one();
+  }
+  // Parts are collected on this side. What comes after the failure is not touched by it,
+  // however late the reader is.
+  void Unavailable() {
+    { std::lock_guard lock(mutex_); parts_.Clear(); }
+    Later([this] { Fail(); });
   }
   // ---- The reader.
   void Read() {
@@ -200,11 +206,17 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     recovery_ = recovery;
     std::weak_ptr<State> weak = shared_from_this();
     // The guest orders its complete snapshot before this reply, and the reader keeps that order.
-    auto complete = [weak, recovery](ProviderResult result, uint64_t, std::string value) {
-      if (auto state = weak.lock())
-        state->Later([state = state.get(), recovery, result, value = std::move(value)] {
-          state->CompleteResync(recovery, result, value);
-        });
+    auto complete = [weak, recovery, owner](ProviderResult result, uint64_t, std::string value) {
+      auto state = weak.lock();
+      if (!state) return;
+      {
+        // All parts of the snapshot came before this. The rest of one is no use.
+        std::lock_guard lock(state->mutex_);
+        if (state->owner_ == owner) state->parts_.Clear();
+      }
+      state->Later([state = state.get(), recovery, result, value = std::move(value)] {
+        state->CompleteResync(recovery, result, value);
+      });
     };
     if (!endpoint_.owned_call || !endpoint_.owned_call(Feature::kAccessibility, owner,
         "resync", {}, complete)) complete(ProviderResult::kUnavailable, 0, {});
@@ -227,7 +239,6 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   void Fail() {
     recovery_.reset();
-    { std::lock_guard lock(mutex_); parts_.Clear(); }
     std::lock_guard lock(model_mutex_); projection_.Fail(); Learned();
   }
   // ---- The app's sequence.
@@ -262,6 +273,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       }
     }
     reader.join();
+    { std::lock_guard lock(model_mutex_); projection_.Clear(); }  // The app may keep the endpoint.
     handler_->OnClosed(); handler_ = nullptr;
     std::lock_guard lock(mutex_); done_ = true; ended_.notify_all();
   }

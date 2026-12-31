@@ -94,15 +94,18 @@ class GuestAccessibilityClientBase : public testing::Test {
   // An update that the model takes, sent as the guest does.
   std::string Update(int sequence, bool snapshot, const std::string& attributes = "{}",
                      Owner owner = {1, 1, 1, 1}) {
-    const std::string json = R"({"sequence":")" + std::to_string(sequence) + R"(","snapshot":)" +
+    const auto json = Json(sequence, snapshot, attributes);
+    Part(std::to_string(sequence), std::to_string(json.size()), "0", json, owner);
+    return json;
+  }
+  static std::string Json(int sequence, bool snapshot, const std::string& attributes = "{}") {
+    return R"({"sequence":")" + std::to_string(sequence) + R"(","snapshot":)" +
         (snapshot ? "true" : "false") + R"(,"document":"1","geometry":"1","capture_us":"7","scale":1.0,)"
         R"("root_tree":"t","view_focused":true,"events":[],"removed":[],"trees":[{"id":"t","generation":"1",)"
         R"("parent":"","focused_tree":"","root":1,"focus":0,"loaded":true,"nodes":[{"id":1,"generation":"1",)"
         R"("role":"button","name":"n\u00e9 \ud83d\ude00","value":"","description":"","child_tree":"","ignored":false,)"
         R"("bounds_available":true,"bounds":[0.0,1.5,40.0,2.0],"children":[],"states":[],"actions":["focus"],)"
         R"("attributes":)" + attributes + "}]}]}";
-    Part(std::to_string(sequence), std::to_string(json.size()), "0", json, owner);
-    return json;
   }
   // The client reads updates on a thread of its own.
   bool Until(const std::function<bool()>& reached) {
@@ -198,6 +201,22 @@ TEST_F(GuestAccessibilityClientBase, AnUpdateIsNotGivenOutBeforeItsElementsAreKn
   handler_->Hold(false);
   ASSERT_TRUE(handler_->WaitUpdates(2));
   EXPECT_EQ((std::vector<uint64_t>{5, 5}), acted);
+}
+
+// The reader can be behind. A failure ends what came before it, not what comes after.
+TEST_F(GuestAccessibilityClientBase, AFailureLeavesLaterPartsAlone) {
+  { std::lock_guard lock(mutex_); reader_held_ = true; }
+  Update(1, true);
+  ASSERT_TRUE(WaitCalls({"start", "taken 1"}));
+  Part("2", "100", "0", "the beginning of an update that never ends");
+  sink_->Event(owner_, "unavailable", {});
+  const auto json = Json(3, true);
+  Part("3", std::to_string(json.size()), "0", json.substr(0, 50));
+  { std::lock_guard lock(mutex_); reader_held_ = false; cv_.notify_all(); }
+  ASSERT_TRUE(handler_->WaitUnavailable());
+  Part("3", std::to_string(json.size()), "50", json.substr(50));
+  EXPECT_TRUE(WaitCalls({"start", "taken 1", "taken 3"}));
+  EXPECT_EQ(requests(), 0);
 }
 
 TEST_F(GuestAccessibilityClientBase, AnUnreadableSnapshotDoesNotLeaveTheGuestWaiting) {

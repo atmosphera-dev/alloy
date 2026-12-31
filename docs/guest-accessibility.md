@@ -85,6 +85,11 @@ updates of a frame; after that it is 150 ms. What changed meanwhile comes with t
 one. Changes of the focused element, actions and `Resync()` do not wait. A page that
 does not change sends nothing.
 
+When the load has ended, one more update has `loaded: true`: when all is there, after
+`Stop()` or `window.stop()`, and when the connection broke in the middle of the page.
+Chromium does not stop frames from another site together with the page. Such a frame goes
+on loading, and its own tree keeps `loaded: false` until it is done.
+
 ## Coordinates and focus
 
 Bounds are root-view-relative DIP after native offset-container, scroll and

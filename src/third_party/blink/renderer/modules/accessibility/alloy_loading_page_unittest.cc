@@ -9,13 +9,18 @@
 #include <vector>
 
 #include "base/time/time.h"
+#include "net/base/net_errors.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/platform/web_navigation_body_loader.h"
+#include "third_party/blink/public/platform/web_url_error.h"
 #include "third_party/blink/renderer/core/accessibility/ax_context.h"
 #include "third_party/blink/renderer/core/dom/document.h"
 #include "third_party/blink/renderer/core/dom/element.h"
 #include "third_party/blink/renderer/core/frame/frame_test_helpers.h"
 #include "third_party/blink/renderer/core/frame/local_frame.h"
 #include "third_party/blink/renderer/core/html_names.h"
+#include "third_party/blink/renderer/core/loader/document_loader.h"
+#include "third_party/blink/renderer/core/loader/frame_loader.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_request.h"
 #include "third_party/blink/renderer/core/testing/sim/sim_test.h"
 #include "third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h"
@@ -71,7 +76,7 @@ class AlloyLoadingPageTest : public SimTest {
     if (picture_) {
       picture_->Complete();
     }
-    if (page_) {
+    if (page_ && !stopped_) {
       page_->Finish();
     }
     SimTest::TearDown();
@@ -147,6 +152,7 @@ class AlloyLoadingPageTest : public SimTest {
   std::optional<SimSubresourceRequest> picture_;
   std::unique_ptr<AXContext> context_;
   int drawn_ = 0;
+  bool stopped_ = false;
 };
 
 TEST_F(AlloyLoadingPageTest, AChangeSoonAfterAnUpdateIsSent) {
@@ -232,6 +238,46 @@ TEST_F(AlloyLoadingPageTest, AnUpdateThatCannotBeSentIsNoEndlessTask) {
   Say("second", "Later");
   Pass(base::Seconds(1));
   EXPECT_TRUE(App().Has("Later"));
+}
+
+// Half of a page, and then nothing more comes.
+TEST_F(AlloyLoadingPageTest, AStoppedPageSaysThatItsLoadHasEnded) {
+  Show(true);
+  stopped_ = true;
+  GetDocument().GetFrame()->Loader().StopAllLoaders(/*abort_client=*/true);
+  ASSERT_TRUE(GetDocument().IsLoadCompleted());
+  Pass(base::Seconds(1));
+  EXPECT_TRUE(App().loaded_);
+  EXPECT_EQ(1, App().sent_);
+}
+
+TEST_F(AlloyLoadingPageTest, APageWhoseConnectionBreaksSaysThatItsLoadHasEnded) {
+  Show(true);
+  stopped_ = true;
+  static_cast<WebNavigationBodyLoader::Client*>(GetDocument().Loader())
+      ->BodyLoadingFinished(
+          base::TimeTicks::Now(), 0, 0, 0,
+          WebURLError(net::ERR_CONTENT_LENGTH_MISMATCH, GetDocument().Url()));
+  ASSERT_FALSE(GetDocument().IsLoadCompleted());
+  Pass(base::Seconds(1));
+  EXPECT_TRUE(App().loaded_);
+  EXPECT_EQ(1, App().sent_);
+  // The page is still there and can change.
+  Say("second", "Later");
+  Pass(base::Seconds(1));
+  EXPECT_TRUE(App().Has("Later"));
+}
+
+TEST_F(AlloyLoadingPageTest, APageThatIsWrittenAnewIsLoadingAgain) {
+  Show(true);
+  stopped_ = true;
+  GetDocument().GetFrame()->Loader().StopAllLoaders(/*abort_client=*/true);
+  EXPECT_TRUE(AXObjectCacheImpl::HasLoadEnded(GetDocument()));
+  GetDocument().OpenForNavigation(kForceSynchronousParsing,
+                                  AtomicString("text/html"),
+                                  AtomicString("UTF-8"));
+  EXPECT_FALSE(AXObjectCacheImpl::HasLoadEnded(GetDocument()));
+  GetDocument().CancelParsing();
 }
 
 }  // namespace

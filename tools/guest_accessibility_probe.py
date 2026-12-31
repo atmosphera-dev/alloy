@@ -714,6 +714,66 @@ def updates_while_loading(out, evidence, base, server, rounds=15):
     return results
 
 
+def ended_loads(out, evidence, base, server, rounds=30):
+    """After a load has ended, in whatever way, the last tree says so. Every part runs."""
+    evidence.mkdir()
+    results = {}
+
+    def part(name, end, hang, do='still', times=rounds, all_frames=True):
+        page = LatePage(out, evidence / name, base, server)
+        good = 0
+        try:
+            for turn in range(times):
+                server.page_release.clear()
+                page.load(do, hang)
+                end(page, turn)
+                only = None if all_frames else page.client.update['root_tree']
+                arrived = page.true(lambda: page.loaded(only), 5)
+                page.quiet(0.5)
+                good += arrived and page.loaded(only)
+            page.client.close()
+        finally:
+            page.dispose()
+        results[name] = [good, times]
+        print('ENDED', name, f'{good} of {times}', flush=True)
+
+    def stop(page):
+        assert page.client.command({'op': 'stop'})['ok']
+
+    def quiet_stop(page, _):
+        page.settled(1)
+        stop(page)
+
+    def early_stop(page, turn):
+        page.quiet(turn % 10 / 20)
+        stop(page)
+
+    def soon_after_a_change(page, _):
+        assert page.has('Early', 30)
+        page.quiet(0.12)
+        stop(page)
+
+    def by_the_page(page, _):
+        assert page.true(lambda: receipt(server, '/order', {'step': ['stopped']}), 30)
+
+    def error(page, _):
+        page.settled(1)
+        server.page_release.set()
+
+    part('half', quiet_stop, 'half')
+    part('half-early', early_stop, 'half')
+    part('picture', quiet_stop, 'picture', times=10)
+    part('changed', soon_after_a_change, 'picture', 'two', times=10)
+    part('page-half', by_the_page, 'half', 'stop')
+    part('page-picture', by_the_page, 'picture', 'stop', times=10)
+    part('frame', quiet_stop, 'in-frame', times=10)
+    # Chromium stops the process of the page only. A frame from another site goes on, and says so.
+    part('other-site', quiet_stop, 'in-other-site', times=10, all_frames=False)
+    part('error', error, 'broken')
+    assert all(good == times for good, times in results.values()), results
+    return results
+
+
 def resync(out, evidence, base, server):
     """The app gets what Alloy has at once, and from each frame that can answer what it shows now."""
     evidence.mkdir()
@@ -1266,7 +1326,7 @@ def main():
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
-                                           'updates-while-loading', 'resync', 'busy-frames', 'starts', 'popup-starts',
+                                           'updates-while-loading', 'ended-loads', 'resync', 'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -1291,6 +1351,7 @@ def main():
         'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
         'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
         'updates-while-loading': lambda: updates_while_loading(out, evidence / 'updates-while-loading', base, server),
+        'ended-loads': lambda: ended_loads(out, evidence / 'ended-loads', base, server),
         'resync': lambda: resync(out, evidence / 'resync', base, server),
         'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',

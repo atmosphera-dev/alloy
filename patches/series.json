@@ -1877,6 +1877,11 @@
       "patch": "chromium/0380-loading-pages-stay-current.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0381-tell-when-a-load-ends-early.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

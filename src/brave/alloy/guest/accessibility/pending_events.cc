@@ -34,7 +34,7 @@ PendingEvents::Key PendingEvents::KeyOf(const Event& event) {
   return {event.tree, event.event.id, static_cast<int>(event.event.event_type), event.event.action_request_id};
 }
 void PendingEvents::Add(const ui::AXTreeID& tree, const ui::AXEvent& event, const Alive& alive) {
-  Event value{tree, event};
+  Event value{tree, event, alive(tree, event.id)};
   auto [last, first] = last_.try_emplace(KeyOf(value), next_);
   if (!first) events_.erase(std::exchange(last->second, next_));
   events_.emplace(next_++, std::move(value));
@@ -52,7 +52,8 @@ base::ListValue PendingEvents::Take(const Alive& alive) {
 void PendingEvents::Clear() { events_.clear(); last_.clear(); enough_ = 256; }
 void PendingEvents::Forget(const Alive& alive) {
   std::erase_if(events_, [&](const auto& item) {
-    if (alive(item.second.tree, item.second.event.id)) return false;
+    const auto now = alive(item.second.tree, item.second.event.id);
+    if (now && now == item.second.identity) return false;
     last_.erase(KeyOf(item.second)); return true;
   });
 }

@@ -111,6 +111,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       recovery_.reset();
       std::lock_guard lock(model_mutex_);
       projection_.SetOwner(owner);
+      Learned();
     });
   }
   void ViewRetired(uint64_t) override {}
@@ -140,12 +141,14 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         work = std::move(work_.front()); work_.pop_front();
       }
       work();
-      std::optional<Owner> owner;
-      bool ready;
-      { std::lock_guard lock(model_mutex_); owner = projection_.owner(); ready = projection_.ready(); }
-      { std::lock_guard lock(mutex_); known_ = ready && owner == owner_; }
       Wake();
     }
+  }
+  // After each change of the model, before anybody else can use it: the app may act on an
+  // element as soon as it hears of it.
+  void Learned() {
+    std::lock_guard lock(mutex_);
+    known_ = projection_.ready() && projection_.owner() == owner_;
   }
   bool Current(const Owner& owner) {
     std::lock_guard lock(mutex_);
@@ -162,6 +165,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(model_mutex_);
       result = projection_.Adopt(std::move(*data));
+      Learned();
     }
     if (result == Projection::Result::kUnavailable) recovery_.reset();
     // A slow handler does not hold the guest up: the model has the update now, and what comes
@@ -172,7 +176,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   void RequestResync() {
     {
       std::lock_guard lock(model_mutex_);
-      if (!projection_.RequestResync()) return;
+      const bool asked = projection_.RequestResync();
+      Learned();
+      if (!asked) return;
     }
     SendResync();
   }
@@ -222,7 +228,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   void Fail() {
     recovery_.reset();
     { std::lock_guard lock(mutex_); parts_.Clear(); }
-    std::lock_guard lock(model_mutex_); projection_.Fail();
+    std::lock_guard lock(model_mutex_); projection_.Fail(); Learned();
   }
   // ---- The app's sequence.
   void Wake() {
@@ -268,7 +274,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::optional<Owner> owner_;
   bool known_ = false;  // The model has the trees of |owner_|.
   bool started_ = false, retired_ = false, done_ = false, paused_ = false;
-  std::mutex model_mutex_;  // Held while a tree is checked or copied. Never with |mutex_|.
+  std::mutex model_mutex_;  // Held while a tree is checked or copied. Taken before |mutex_|.
   Projection projection_;
   std::mutex delivery_mutex_;
   std::condition_variable delivery_ready_;

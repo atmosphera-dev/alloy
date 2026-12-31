@@ -29,10 +29,7 @@ Connector::Connector(Owner owner, CefRefPtr<CefBrowser> browser,
       owner_(owner), browser_(browser), geometry_(std::move(geometry)),
       clock_(std::move(clock)), event_(std::move(event)),
       referee_(std::move(referee)), in_order_(std::move(in_order)),
-      alive_([this](const ui::AXTreeID& id, int node) {
-        const auto* tree = trees_.Find(id);
-        return tree && tree->GetFromId(node);
-      }) {}
+      alive_([this](const ui::AXTreeID& id, int node) { return trees_.Incarnation(id, node); }) {}
 Connector::~Connector() = default;
 void Connector::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;

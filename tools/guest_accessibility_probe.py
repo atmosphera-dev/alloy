@@ -837,6 +837,8 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         page.load('twenty', 'nothing')
         page.settled()
         known = elements(page.client.trees.values())
+        target, _ = page.client.node('Late button')
+        button = tuple(target[key] for key in ('tree', 'tree_generation', 'node', 'node_generation'))
         silent = pause(page)
         server.hold_page.set()
         assert page.true(lambda: receipt(server, '/order', {'step': ['twenty']}), 30)
@@ -845,7 +847,7 @@ def paused_updates(out, evidence, base, server, rounds=1000):
         assert 'Change 20' in names(first), 'the page of before'
         # The text has other elements now, everything else is what it was.
         assert len(elements(first['trees']) & known) >= len(known) - 1, 'elements have another identity'
-        assert elements(first['trees']) >= {item for item in known if item[2] == page.client.node('Late button')[0]['node']}
+        assert button in elements(first['trees']), 'the button has another identity'
 
     def nothing_new(page):
         page.load('still', 'nothing')
@@ -917,7 +919,9 @@ def paused_updates(out, evidence, base, server, rounds=1000):
             assert page.client.command({'op': 'resync'})['ok']
         silent()
         known = list(page.client.trees.values())
-        assert set(descriptions(known, [resume(page), *page.quiet(3)])) == set(page.client.trees), 'not every frame answered'
+        assert len(known) == 2, len(known)
+        assert set(descriptions(known, [resume(page), *page.quiet(3)])) == {tree['id'] for tree in known}, \
+            'not every frame answered'
 
     def often(page):
         """The last call counts, whatever else happens meanwhile."""

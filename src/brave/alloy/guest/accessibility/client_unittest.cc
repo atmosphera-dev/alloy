@@ -20,6 +20,7 @@ namespace {
 class Handler final : public AlloyGuestAccessibilityHandler {
  public:
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    if (in_update_) in_update_();
     std::unique_lock lock(mutex_); ++updates_; last_ = update; cv_.notify_all();
     cv_.wait(lock, [this] { return !held_; });
   }
@@ -35,6 +36,8 @@ class Handler final : public AlloyGuestAccessibilityHandler {
     std::unique_lock lock(mutex_);
     return cv_.wait_for(lock, std::chrono::seconds(5), [&] { return updates_ >= count; }) ? last_ : nullptr;
   }
+  // Runs in OnUpdate. Set it before an update can come.
+  std::function<void()> in_update_;
   void Hold(bool held) { std::lock_guard lock(mutex_); held_ = held; cv_.notify_all(); }
   int unavailable() { std::lock_guard lock(mutex_); return unavailable_; }
   int updates() { std::lock_guard lock(mutex_); return updates_; }
@@ -75,16 +78,22 @@ class GuestAccessibilityClientBase : public testing::Test {
   }
   void TearDown() override {
     if (handler_) handler_->Hold(false);
+    { std::lock_guard lock(mutex_); reader_held_ = false; cv_.notify_all(); }
     if (sink_) { sink_->Retire(); sink_->Wait(); }
   }
   void Part(const std::string& sequence, const std::string& total,
             const std::string& offset, const std::string& content) {
+    Part(sequence, total, offset, content, owner_);
+  }
+  void Part(const std::string& sequence, const std::string& total,
+            const std::string& offset, const std::string& content, Owner owner) {
     std::string packed;
     ASSERT_TRUE(PackFields({sequence, total, offset, content}, &packed));
-    sink_->Event(owner_, "update-part", std::move(packed));
+    sink_->Event(owner, "update-part", std::move(packed));
   }
   // An update that the model takes, sent as the guest does.
-  std::string Update(int sequence, bool snapshot, const std::string& attributes = "{}") {
+  std::string Update(int sequence, bool snapshot, const std::string& attributes = "{}",
+                     Owner owner = {1, 1, 1, 1}) {
     const std::string json = R"({"sequence":")" + std::to_string(sequence) + R"(","snapshot":)" +
         (snapshot ? "true" : "false") + R"(,"document":"1","geometry":"1","capture_us":"7","scale":1.0,)"
         R"("root_tree":"t","view_focused":true,"events":[],"removed":[],"trees":[{"id":"t","generation":"1",)"
@@ -92,7 +101,7 @@ class GuestAccessibilityClientBase : public testing::Test {
         R"("role":"button","name":"n\u00e9 \ud83d\ude00","value":"","description":"","child_tree":"","ignored":false,)"
         R"("bounds_available":true,"bounds":[0.0,1.5,40.0,2.0],"children":[],"states":[],"actions":["focus"],)"
         R"("attributes":)" + attributes + "}]}]}";
-    Part(std::to_string(sequence), std::to_string(json.size()), "0", json);
+    Part(std::to_string(sequence), std::to_string(json.size()), "0", json, owner);
     return json;
   }
   // The client reads updates on a thread of its own.
@@ -119,7 +128,7 @@ class GuestAccessibilityClientBase : public testing::Test {
   std::condition_variable cv_;
   bool reader_held_ = false;
   std::vector<std::string> calls_;
-  const Owner owner_{1, 1, 1, 1};
+  const Owner owner_{1, 1, 1, 1}, next_{1, 2, 2, 2};
   CefRefPtr<AlloyGuestAccessibility> client_;
   CefRefPtr<Handler> handler_;
   std::shared_ptr<ExtensionSink> sink_;
@@ -171,6 +180,24 @@ TEST_F(GuestAccessibilityClientBase, TheSessionGoesOnWhileATreeIsRead) {
   EXPECT_TRUE(WaitRequests(1));
   // What waited for the reader belonged to the old document, and nobody missed it.
   EXPECT_TRUE(WaitCalls({"start", "taken 1"}));
+}
+
+// An app may act on an element as soon as it hears of it.
+TEST_F(GuestAccessibilityClientBase, AnUpdateIsNotGivenOutBeforeItsElementsAreKnown) {
+  std::vector<uint64_t> acted;
+  handler_->in_update_ = [&] { acted.push_back(Act()); };
+  handler_->Hold(true);
+  Update(1, true);
+  ASSERT_TRUE(handler_->WaitUpdates(1));
+  // The app is busy while the page is replaced. The reader has the new tree, and stands still.
+  sink_->OwnerChanged(next_);
+  ASSERT_TRUE(WaitCalls({"start", "taken 1"}));
+  { std::lock_guard lock(mutex_); reader_held_ = true; }
+  Update(2, true, "{}", next_);
+  ASSERT_TRUE(WaitCalls({"start", "taken 1", "taken 2"}));
+  handler_->Hold(false);
+  ASSERT_TRUE(handler_->WaitUpdates(2));
+  EXPECT_EQ((std::vector<uint64_t>{5, 5}), acted);
 }
 
 TEST_F(GuestAccessibilityClientBase, AnUnreadableSnapshotDoesNotLeaveTheGuestWaiting) {

@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <tuple>
+#include <utility>
 #include "base/values.h"
 #include "ui/accessibility/ax_event.h"
 #include "ui/accessibility/ax_tree_id.h"
@@ -16,7 +18,9 @@ namespace alloy::guest::accessibility {
 // history: of the same event only the last one stays, and none of an element that is gone.
 class PendingEvents {
  public:
-  using Alive = std::function<bool(const ui::AXTreeID& tree, int node)>;
+  // Which tree and which element that is now, or nothing. Chromium uses numbers again.
+  using Identity = std::optional<std::pair<uint64_t, uint64_t>>;
+  using Alive = std::function<Identity(const ui::AXTreeID& tree, int node)>;
   PendingEvents();
   ~PendingEvents();
   void Add(const ui::AXTreeID& tree, const ui::AXEvent& event, const Alive& alive);
@@ -26,7 +30,7 @@ class PendingEvents {
   size_t size() const { return events_.size(); }
 
  private:
-  struct Event { ui::AXTreeID tree; ui::AXEvent event; };
+  struct Event { ui::AXTreeID tree; ui::AXEvent event; Identity identity; };
   // Tree, node, kind and action request.
   using Key = std::tuple<ui::AXTreeID, int, int, int>;
   static Key KeyOf(const Event& event);

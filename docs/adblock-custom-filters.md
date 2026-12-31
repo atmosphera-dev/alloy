@@ -19,6 +19,13 @@ contexts use their original profile's encrypted custom-filter storage. Calls
 resolve the existing native AdBlock broker/provider and retain its admission,
 generation and teardown behavior. The caller owns input/output plaintext strings.
 
+A filter can name a whole site, for example `||example.org^`. In the aggressive
+mode its pages then do not open: the load ends with `ERR_BLOCKED_BY_CLIENT` and
+the view shows a page that offers to go on anyway. In the standard mode they open
+with a temporary storage of their own. This check, and "don't warn again", use the
+filters of the page's own context only. Up to 0.3.6 whole pages followed the
+filters of the plain profile in every context.
+
 Set replaces the complete native custom-filter list; an empty string clears it.
 True acknowledges native
 mutation admission, not completed encrypted I/O or an asynchronous engine rebuild.

@@ -13,6 +13,7 @@
 #include "brave/alloy/guest/accessibility/projection.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/stream/input.h"
+#include "brave/alloy/thread_name.h"
 #include "cef/libcef/common/values_impl.h"
 namespace alloy::guest::accessibility {
 namespace {
@@ -138,6 +139,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   // ---- The reader.
   void Read() {
+    ALLOY_NAME_THIS_THREAD("AlloyAccessRead");
     for (;;) {
       std::function<void()> work;
       {
@@ -247,6 +249,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     delivery_due_ = true; delivery_ready_.notify_one();
   }
   void Run() {
+    ALLOY_NAME_THIS_THREAD("AlloyAccess");
     std::thread reader([this] { Read(); });
     for (bool more = false;;) {
       if (!more) {

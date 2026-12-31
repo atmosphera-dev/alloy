@@ -290,7 +290,8 @@ def sound(app, base, seconds, rounds):
     result['last'] = last
     names = {name for role, name, *_ in threads(root).values() if role == 'app'}
     result['names'] = sorted(names)
-    missing = {'AlloySession', 'AlloySupervisor', 'AlloyStream', 'AlloyMedia', 'AlloyIntegrate'} - names
+    missing = {'AlloySession', 'AlloySupervisor', 'AlloyStream', 'AlloyMedia', 'AlloyIntegrate',
+               'AlloyAccess', 'AlloyAccessRead'} - names
     assert not missing, f'threads without a name of their own: {missing} not in {names}'
     app.must('close')
     return result

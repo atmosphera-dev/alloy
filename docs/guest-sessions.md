@@ -226,7 +226,8 @@ The supervisor and the init of the enclosure look for ended children 10 times a 
 
 Alloy's threads in the app's process have names that begin with `Alloy`, for tools:
 `AlloySession`, `AlloySupervisor`, `AlloyStream`, `AlloyMedia`, `AlloyIntegrate`,
-`AlloyDevTools`, `AlloyGpuFences` and `AlloyCapture`.
+`AlloyAccess`, `AlloyAccessRead`, `AlloyDevTools`, `AlloyGpuFences` and
+`AlloyCapture`.
 
 ## Process and extension boundary
 

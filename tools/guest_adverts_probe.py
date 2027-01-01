@@ -49,6 +49,11 @@ MOVES = '<style>@keyframes m{to{transform:translateX(200px)}}</style><div style=
         'width:50px;height:50px;background:#080;animation:m .5s linear infinite alternate"></div>'
 LATE = "<script>document.addEventListener('DOMContentLoaded',()=>requestAnimationFrame(()=>{const t=" \
        "performance.now();while(performance.now()<t+300);}))</script>"
+# A frame that lets the server clear what it has stored, and tells its page what it had before and after.
+CLEARS = """<script>(async()=>{const has=()=>{try{return document.cookie+localStorage.length}catch{return 0}};
+document.cookie='a=1';try{localStorage.a=1}catch{}const before=has();await fetch('/clear');
+parent.postMessage(before+'-'+has(),'*')})()</script>"""
+CLEARING = "<script>onmessage=e=>{location.hash=e.data}</script><iframe %s src=%s/clears></iframe>"
 FRAME = '<iframe style="position:absolute;left:{x}px;top:0;border:0" width=300 height=300 src="{url}"></iframe>'
 
 
@@ -77,6 +82,9 @@ def pages(port):
         '/frame-of-other': '<p>Words</p>' + FRAME.format(x=0, url=other + '/inner'),
         '/frame-loops': advert() + FRAME.format(x=300, url=other + '/inner-loops') + '<script src=/slow?1></script>',
         '/frame-loops-first': advert() + FRAME.format(x=300, url=other + '/inner-hangs'),
+        '/clears': CLEARS, '/clear': '<p>Cleared</p>',
+        '/clearing-frame': CLEARING % ('', other), '/clearing-own-frame': CLEARING % ('', ''),
+        '/clearing-nonce-frame': CLEARING % ('credentialless', other),
         '/hides-frame': f'<div class=ProbeAd {BOX}>ADVERT<iframe src="{other}/inner"></iframe></div>',
     }
 
@@ -106,6 +114,8 @@ def site():
             if kind == 'text/html' and path != '/slow':
                 body = f'<!doctype html><title>{path}</title>{READ}{body}'
             self.send_header('Content-Type', kind if path != '/slow' else 'text/javascript')
+            if path in ('/clear', '/clears'):
+                self.send_header('Clear-Site-Data', '"cookies", "storage"')
             if path != '/endless':
                 self.send_header('Content-Length', str(len(body.encode())))
             self.end_headers()
@@ -499,7 +509,25 @@ def many(start, port, _data, counts):
     return dict(events=len(guest.rows('hidden')), loaded=len(guest.rows('load', status=200)))
 
 
-CASES = {'read-at-once': read_at_once, 'read-tree': read_tree, 'every-kind': every_kind,
+def clears_site_data(start, port, _data, _counts):
+    """A server may clear the data of its site, also in a frame with storage of its own: Chromium 158 took the
+    partition of such a frame for a mistake and ended the whole session. What a frame of another site had before and
+    after is only noted."""
+    guest = start()
+    guest.view()
+    told = {}
+    for path in ('/clearing-own-frame', '/clearing-frame', '/clearing-nonce-frame'):
+        url = f'http://{SITE}:{port}{path}'
+        _, after = guest.go(url)
+        told[path] = guest.wait('state', matches=lambda row: '#' in row['url'], after=after)['url'].partition('#')[2]
+    guest.settle()
+    guest.quit()
+    assert told['/clearing-own-frame'] == 'a=11-0', told
+    return told
+
+
+CASES = {'clears-site-data': clears_site_data,
+         'read-at-once': read_at_once, 'read-tree': read_tree, 'every-kind': every_kind,
          'state-first': state_first, 'hangs': hangs, 'leaves': leaves, 'killed-frame': killed_frame,
          'frames': frames, 'late-lists': late_lists, 'popup': popup, 'many': many}
 

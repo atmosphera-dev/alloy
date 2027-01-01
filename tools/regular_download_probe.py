@@ -88,6 +88,13 @@ const answer = what => ask[what]().catch(error => error.name).then(text => conso
 {BUTTON % 'answer(next)'}"""
 SCRIPTS = {
     'none': '',
+    'clears': """const has=()=>{try{return document.cookie+localStorage.length}catch{return 0}};
+        document.cookie='a=1';try{localStorage.a=1}catch{}const before=has();
+        fetch('/clear').then(()=>parent.postMessage(before+'-'+has(),'*'));""",
+    **{f'clearing{kind}': f"""onmessage=event=>console.log('cleared '+event.data);
+        const f=document.createElement('iframe');f.credentialless={str(bool(kind)).lower()};
+        f.src=`http://{OTHER}:${{location.port}}/page?kind=clears`;document.body.append(f)"""
+       for kind in ('', '-nonce')},
     'ask': ASK,
     'several': BUTTON % (f"for(let i=0;i<{SEVERAL};++i){{const a=document.createElement('a');"
                          f"a.href='/{SECRET_PATH}/bytes?'+i;a.download='{SECRET_NAME}-'+i+'.bin';a.click()}}"),
@@ -182,6 +189,8 @@ def site_server():
             if url.path == '/page':
                 script = SCRIPTS[parse_qs(url.query).get('kind', ['none'])[0]]
                 self.reply((PAGE % script).encode(), 'text/html')
+            elif url.path == '/clear':
+                self.reply(b'', 'text/plain', Clear_Site_Data='"cookies", "storage"')
             elif url.path == '/worker.js':
                 self.reply(WORKER.encode(), 'text/javascript')
             elif url.path in ('/icon.png', '/image.png'):
@@ -1535,6 +1544,20 @@ def side_by_side(case, app):
 MENU_ID_BACK, MENU_ID_PRINT, MENU_ID_VIEW_SOURCE = 100, 131, 132
 
 
+def clears_site_data(case, app):
+    """A server clears the data of its site, in a frame of another site. Chromium 158 took the partition of a frame
+    with a nonce for a mistake and ended the app. A credentialless frame has one, and in memory and encrypted profiles
+    every frame of another site. What the frames had before and after is only noted."""
+    case.context(app)
+    told = {}
+    for kind in ('clearing', 'clearing-nonce'):
+        case.view(app, kind, name=kind)
+        told[kind] = app.wait('console', kind, lambda row: row['text'].startswith('cleared '))['text']
+        app.answers(kind)
+    app.quit()
+    return told
+
+
 def view_source(case, app):
     """The page source reaches the app, and neither a file nor another program."""
     opened = case.root / 'opened'
@@ -1702,6 +1725,7 @@ CASES = {
     'record-decayed': record_removed('decay'),
     'record-details': record_details,
     'side-by-side': side_by_side,
+    'clears-site-data': clears_site_data,
     'view-source': view_source,
     'media-links': media_links,
     'idle-without-folder': idle_without_folder,

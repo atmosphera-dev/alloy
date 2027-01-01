@@ -70,3 +70,9 @@ path = "patches/series.json"
 precedence = "override"
 SPDX-License-Identifier = "LGPL-3.0-or-later"
 SPDX-FileCopyrightText = "Alex Indigo"
+
+[[annotations]]
+path = "docs/images/alloy-logo.webp"
+precedence = "override"
+SPDX-License-Identifier = "Apache-2.0"
+SPDX-FileCopyrightText = "Alex Indigo"

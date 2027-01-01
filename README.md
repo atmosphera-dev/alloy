@@ -1,5 +1,9 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<p align="center">
+  <img src="docs/images/alloy-logo.webp" alt="Alloy logo: a browser window that melts into liquid metal" width="200">
+</p>
+
 # Alloy
 
 Alloy is an embeddable browser engine built on Chromium, Brave and the

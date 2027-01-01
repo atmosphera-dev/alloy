@@ -1922,6 +1922,11 @@
       "patch": "chromium/0386-clear-site-data-in-a-nonce-partition.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0367-later-checks-do-not-end-the-product.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

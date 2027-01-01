@@ -6,6 +6,7 @@
 #include "include/cef_api_hash.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_preference.h"
 #include "include/base/cef_callback.h"
@@ -22,6 +23,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -115,7 +117,7 @@ class DamageHandler final : public AlloyProfileLockHandler {
 };
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
                        public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler,
-                       public CefLoadHandler, public CefRequestHandler {
+                       public CefLoadHandler, public CefRequestHandler, public CefDownloadHandler {
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
       : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
@@ -124,6 +126,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
         measured_(phase_ == "data-measured") {
     if (data_) {
       if (const char* reset = std::getenv("ALLOY_ENCRYPTED_RESET")) reset_ = reset;
+      if (const char* password = std::getenv("ALLOY_ENCRYPTED_PASSWORD")) password_ = password;
       OpenDataProfiles(path);
       return;
     }
@@ -152,6 +155,26 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, const CefString&,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    const char* path = std::getenv("ALLOY_ENCRYPTED_DOWNLOAD");
+    if (!path) return false;
+    callback->Continue(path, false);
+    return true;
+  }
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                         CefRefPtr<CefDownloadItemCallback>) override {
+    if (!download_started_ && item->IsInProgress() && item->GetReceivedBytes() > 0) {
+      download_started_ = true;
+      std::puts("ENCRYPTED_EVENT {\"event\":\"download-started\"}");
+    }
+    if (!download_ended_ && !item->IsInProgress()) {
+      download_ended_ = true;
+      std::printf("ENCRYPTED_EVENT {\"event\":\"download-ended\",\"complete\":%s,\"bytes\":%lld}\n",
+                  item->IsComplete() ? "true" : "false", static_cast<long long>(item->GetReceivedBytes()));
+    }
+  }
   // No test ends a renderer, so the browser did, or it crashed.
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int code,
                                  const CefString&) override {
@@ -345,9 +368,9 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     const char* other = std::getenv("ALLOY_ENCRYPTED_OTHER");
     const bool create = phase_ == "data-create";
     const auto open = [this, create](const std::string& target) {
-      auto profile = create ? AlloyCreateProfile(target, kPassword) : AlloyOpenProfile(target);
+      auto profile = create ? AlloyCreateProfile(target, password_) : AlloyOpenProfile(target);
       const auto start = std::chrono::steady_clock::now();
-      const bool open = profile && (create || profile->UnlockWithPassword(kPassword));
+      const bool open = profile && (create || profile->UnlockWithPassword(password_));
       refused_ = damaged_ && !open;
       Check(open || refused_, "data profile unlocked");
       std::printf("ENCRYPTED_EVENT {\"event\":\"%s\",\"milliseconds\":%lld}\n",
@@ -423,6 +446,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
         Check(profile->SetDecaySettings(2, ALLOY_DECAY_SINCE_LAST_VISIT), "data decay setting");
         std::puts("ENCRYPTED_EVENT {\"event\":\"decay-policy\"}");
       }).detach();
+    } else if (command.starts_with("change-password")) {
+      ChangePassword(command.substr(std::string("change-password").size()));
     } else if (command == "relock") {
       Relock();
     } else if (command == "delete") {
@@ -454,6 +479,71 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     } else {
       Check(false, "known data command");
     }
+  }
+  // |ending| locks the profile meanwhile: by the app on UI, by the app on another thread,
+  // or by an event of the system, so many milliseconds after the call as follow a colon.
+  // The process then ends after the call and the lock.
+  void ChangePassword(const std::string& ending) {
+    const char* next = std::getenv("ALLOY_ENCRYPTED_NEXT");
+    Check(next, "next password");
+    auto done = std::make_shared<std::atomic<bool>>(false);
+    std::thread([self = CefRefPtr<Consumer>(this), password = password_, next = std::string(next), ending, done] {
+      const auto start = std::chrono::steady_clock::now();
+      const auto result = self->profile_->ChangePassword(password, next);
+      *done = true;
+      const auto milliseconds = MillisecondsSince(start);
+      CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<Consumer> self, std::string next, bool ends,
+                                           alloy_password_result_t result, long long milliseconds) {
+        // For an unlock later in this process.
+        if (result == ALLOY_PASSWORD_CHANGED) self->password_ = next;
+        std::printf("ENCRYPTED_EVENT {\"event\":\"password-change\",\"result\":%d,\"milliseconds\":%lld}\n",
+                    static_cast<int>(result), milliseconds);
+        if (ends) self->ChangeOrLockEnded();
+      }, self, next, !ending.empty(), result, milliseconds));
+    }).detach();
+    if (ending.empty()) {
+      // The state says nothing of the call for as long as it runs.
+      std::thread([profile = profile_, done] {
+        bool only_unlocked = true;
+        long looks = 0;
+        for (; !*done; ++looks) only_unlocked &= profile->GetState() == ALLOY_PROFILE_UNLOCKED;
+        std::printf("ENCRYPTED_EVENT {\"event\":\"password-change-state\",\"unlocked\":%s,\"looks\":%ld}\n",
+                    only_unlocked ? "true" : "false", looks);
+      }).detach();
+      return;
+    }
+    const auto colon = ending.find(':');
+    Check(colon != std::string::npos, "moment of the lock");
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::LockDuringChange, CefRefPtr<Consumer>(this),
+                                             ending.substr(0, colon)), std::atoi(ending.c_str() + colon + 1));
+  }
+  void LockDuringChange(const std::string& ending) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto locked = [self = CefRefPtr<Consumer>(this), start](auto result) {
+      std::printf("ENCRYPTED_EVENT {\"event\":\"locked\",\"result\":%d,\"milliseconds\":%lld}\n",
+                  static_cast<int>(result), MillisecondsSince(start));
+      self->ChangeOrLockEnded();
+    };
+    if (ending == "-and-lock") {
+      Check(profile_->LockAsync(new LockReply(locked)), "lock during a change accepted");
+    } else if (ending == "-and-sleep") {
+      Check(profile_->SetAutoLock(0, new DamageHandler(locked)), "sleep handler");
+      Check(profile_->NotifyLockSignal(ALLOY_LOCK_SLEEP), "sleep during a change accepted");
+    } else if (ending == "-and-block") {
+      std::thread([locked, profile = profile_] {
+        const bool done = profile->Lock();
+        CefPostTask(TID_UI, base::BindOnce([](std::function<void(alloy_site_settings_result_t)> locked, bool done) {
+          locked(done ? ALLOY_SETTINGS_OK : ALLOY_SETTINGS_IO);
+        }, std::function<void(alloy_site_settings_result_t)>(locked), done));
+      }).detach();
+    } else {
+      Check(false, "known ending of a change");
+    }
+  }
+  void ChangeOrLockEnded() {
+    if (++change_ends_ != 2) return;
+    Check(profile_->GetState() == ALLOY_PROFILE_LOCKED, "locked after a change and a lock");
+    CefQuitMessageLoop();
   }
   void Drop() { (this->*std::exchange(drop_, nullptr))(); }
   // Lets go of the context on another thread. That posts its end to browser UI, behind
@@ -513,7 +603,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       std::puts("ENCRYPTED_EVENT {\"event\":\"relock-locked\"}");
       // Unlocking blocks, so it never runs on browser UI.
       std::thread([self] {
-        Check(self->profile_->UnlockWithPassword(kPassword), "relock unlocked");
+        Check(self->profile_->UnlockWithPassword(self->password_), "relock unlocked");
         CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<Consumer> self) {
           Check(AlloyCreateEncryptedRequestContext(self->profile_, nullptr, new ContextReply(
               [self](auto result, auto context) {
@@ -667,6 +757,10 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   }
   const std::string phase_, first_, second_;
   const bool data_, damaged_, measured_;
+  // Of the profiles in the site-data phases.
+  std::string password_ = kPassword;
+  int change_ends_ = 0;
+  bool download_started_ = false, download_ended_ = false;
   void (Consumer::*drop_)() = nullptr;
   CefRefPtr<AlloyProfile> profile_, other_profile_;
   CefRefPtr<CefRequestContext> context_, other_context_;

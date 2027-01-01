@@ -9,6 +9,7 @@
 #include <optional>
 #include <thread>
 
+#include "base/functional/function_ref.h"
 #include "brave/alloy/site_records/key_source.h"
 #include "brave/alloy/site_records/record_file_system.h"
 #include "brave/alloy/site_records/site_record_decay.h"
@@ -22,6 +23,21 @@ std::optional<std::chrono::milliseconds> CleanupRetryPause(int failed_rounds);
 
 enum class ProfileState { kLocked, kUnlocked, kTransition, kError };
 
+// What came of changing a password. The old one counts unless it says otherwise.
+enum class PasswordChange {
+  // Only the new password opens the profile now.
+  kChanged,
+  // The current password is another one.
+  kWrong,
+  // The profile is not unlocked, or a lock came first.
+  kLocked,
+  // Anything else. state() is kError if data that waited could not be saved.
+  kFailed,
+  // The new password is in place, but after a loss of power it can be the old one.
+  // state() is kError.
+  kUncertain,
+};
+
 // A profile lifecycle, independent of Chromium Profile creation. It can be
 // opened while locked, before any browser context or private prefs are read.
 // Provider calls and filesystem teardown execute outside its lifecycle mutex.
@@ -34,6 +50,14 @@ class EncryptedProfile {
   ~EncryptedProfile();
   FileStatus Unlock(KeySource& source);
   FileStatus Lock();
+  // Wraps the profile key with a key from |next| instead of |current|. Takes as long
+  // as two unlocks. A lock does not wait for that, only for the short write at the end,
+  // and state() stays as it is. |admitted| is asked on the way, at last when nothing can
+  // come between its answer and the write: false means that a lock is on its way. It
+  // must return at once. Both passwords are wiped whatever comes of it. This object has
+  // to outlive the call.
+  PasswordChange ChangePassword(PasswordKeySource& current, PasswordKeySource& next,
+                                base::FunctionRef<bool()> admitted);
   bool unlocked() const;
   ProfileState state() const;
   std::shared_ptr<RecordFileSystem> files() const;
@@ -67,6 +91,8 @@ class EncryptedProfile {
   mutable std::mutex mutex_;
   bool busy_ = false;
   bool locking_ = false;
+  // Apart from |busy_|, which would refuse a lock and show in state().
+  bool changing_password_ = false;
   base::UnguessableToken operation_;
   std::shared_ptr<RecordFileSystem> files_;
   // Retain a locked, wiped coordinator so tests can observe actual buffers.

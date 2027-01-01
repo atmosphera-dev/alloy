@@ -124,6 +124,7 @@ source_set("profiles") {
   deps = [
     "//brave/third_party/argon2",
     "//dbus",
+    "//third_party/abseil-cpp:absl",
     "//third_party/boringssl",
   ]
 }
@@ -401,6 +402,7 @@ test("alloy_site_records_unittests") {
     "commit_barrier_unittest.cc",
     "encrypted_file_contents_unittest.cc",
     "encrypted_profile_unittest.cc",
+    "password_change_unittest.cc",
     "profile_auto_lock_unittest.cc",
     "linux_lock_signals_unittest.cc",
     "site_record_decay_unittest.cc",

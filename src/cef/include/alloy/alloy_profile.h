@@ -412,6 +412,37 @@ class AlloyProfile : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual bool DeleteAllSiteRecords(CefRefPtr<AlloyRecordDeletionCallback> callback) = 0;
+
+  ///
+  /// Change the password of this unlocked password profile from |current| to
+  /// |next|. Blocks about as long as two unlocks, so call it on an embedder
+  /// background thread, before or after CefInitialize.
+  ///
+  /// - CHANGED: only |next| opens the profile now. It stays unlocked, and its
+  ///   contexts and pages go on. A lock that came during the writing follows.
+  /// - WRONG: |current| is wrong or empty. Nothing changed.
+  /// - LOCKED: the profile is not unlocked, or a lock came first. Nothing changed.
+  /// - FAILED: |current| still counts. |next| is empty or malformed, the profile
+  ///   has no password, another call is running, or the disk is full. Normally the
+  ///   profile stays unlocked and unchanged. If data that waited to be written
+  ///   before could not be saved, GetState() is ERROR, as after any such failure.
+  /// - UNCERTAIN: |next| is in place, but the disk did not confirm it. After a loss
+  ///   of power it can be |current|, never none. GetState() is ERROR: lock and open
+  ///   again, and try |next| first, then |current|.
+  ///
+  /// A lock is accepted at any moment and does not wait for the two derivations,
+  /// only for the short write at the end. The state does not turn to TRANSITION
+  /// because of this call. |next| may equal |current|; it gets a new salt.
+  ///
+  /// The embedder owns clearing both input strings; Alloy wipes its copies. Only the
+  /// profile key is wrapped anew: whoever has an old copy of the profile and the old
+  /// password can still open that copy, and with it get the key, which stays the
+  /// same. Alloy does not limit wrong tries.
+  ///
+  /*--cef(optional_param=current,optional_param=next,
+          default_retval=ALLOY_PASSWORD_FAILED)--*/
+  virtual alloy_password_result_t ChangePassword(const CefString& current,
+                                                 const CefString& next) = 0;
 };
 
 ///

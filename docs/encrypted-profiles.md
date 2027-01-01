@@ -33,7 +33,9 @@ and native-store binding use the same original profile generation. See the
 [SDK index](experimental-api.md) and [mode selection](profile-modes.md).
 
 The states are LOCKED, UNLOCKED, TRANSITION and ERROR. LOCKED acknowledges that
-engine-owned keys and admitted file access are gone. An in-flight unlock keeps
+engine-owned keys and admitted file access are gone. Only a
+[change of the password](#changing-the-password) that is still deriving keeps its own
+copies a moment longer. An in-flight unlock keeps
 TRANSITION until its temporary keys are cleared. `Lock` during that operation
 requests cancellation and returns false rather than acknowledging destruction
 prematurely. A later completion cannot publish a cancelled unlock. State and
@@ -46,6 +48,46 @@ copies in a custom provider. Alloy's password conversion writes into a single
 owned buffer, rejects malformed UTF-16 and wipes that buffer; it does not use
 generic conversions that leave extra freed password strings behind. The
 one-shot password source wipes its own input on success, error and destruction.
+
+### Changing the password
+
+`ChangePassword(current, next)` gives an unlocked password profile another password. It
+blocks about as long as two unlocks, so call it on a background thread, before or after
+`CefInitialize`. The same password again is allowed and gets a new salt.
+
+| # | Result | Which password counts | The profile afterwards |
+|---:|---|---|---|
+| 1 | `CHANGED` | The new one | Stays unlocked, contexts and pages go on. If a lock came during the writing, it follows at once |
+| 2 | `WRONG` | The old one | Unchanged. Also for an empty or malformed `current` |
+| 3 | `LOCKED` | The old one | Locked, or about to be |
+| 4 | `FAILED` | The old one | Normally unlocked and unchanged: an empty or malformed `next`, a profile that has no password, a second call while one runs, a full disk. If the data that waited to be written before it could not be saved, `GetState()` is `ERROR`, as after any such failure |
+| 5 | `UNCERTAIN` | The new one is in place, but the disk did not confirm it: after a loss of power it can be the old one. Never none | `ERROR`: lock and open again. Try the new password first, then the old one |
+
+The call reads the present password first. Both keys from passwords are derived outside
+of all locks; the profile key is unwrapped, compared and wrapped again only inside the
+file layer. First everything that waits is saved, then the root goes out once more with
+the new bootstrap. So if the program or the computer stops in the middle, exactly one of
+the two passwords opens the profile. See
+[how it is published](encrypted-record-files.md#another-bootstrap).
+
+**A lock is accepted at any moment**, from the app and from Alloy, and the state does not
+turn to TRANSITION because of the call. A lock does not wait for the derivations. Whoever
+comes first wins: a lock before the writing gives `LOCKED`, and another unlock does not
+bring the change back. Later the lock waits for the one short write, and the call says
+`CHANGED`. After a lock that came first, the call still finishes the derivation it is in.
+Until it returns it holds its copies of the passwords and the key it is deriving, but
+never the profile key.
+
+Alloy wipes its copies of both passwords and all keys on every way out. The app clears
+its own strings. Alloy does not limit wrong tries; that is up to the app, as with
+`UnlockWithPassword`.
+
+**What a new password does not do.** Only the key is wrapped anew, the data is not
+encrypted again, and the profile key stays the same. The old bootstrap is in no file of
+the profile any more, but it can be left in old blocks of the disk, in a snapshot or in a
+backup. Somebody who has such an old copy and the old password can still open that copy,
+and with it the key, which also opens the profile of today. Tell the user so if the
+password was seen: only a new profile helps then.
 
 ## Key sources and hierarchy
 
@@ -129,7 +171,8 @@ password parameters must match exactly; other source kinds have zero KDF fields.
 Unknown versions, changed parameters and oversized descriptors are rejected
 before KDF work or provider callbacks. Both the wrapped key and authoritative
 root authenticate this descriptor. A changing bootstrap cannot bypass source
-authentication during an unlock.
+authentication during an unlock: one that was replaced between reading it and opening the
+profile fails the unlock, which can be repeated.
 
 Profile-private files live in a separate encrypted namespace with profile-derived
 keys. It has a reserved non-domain catalogue kind and opaque HMAC directory;
@@ -439,11 +482,18 @@ embedded sites, stores that stay in memory, and 300 sites, whose unlock and lock
 it reports. `--group` runs one part of it alone, here the one that damages every file:
 `tools/profile_encrypted.py --out <build output> --check site-data-whole --group each-file`.
 
+The group `password` changes the password while every store is written and a download
+runs, kills the process at several moments of it, and locks the profile meanwhile in three
+ways. Each time it checks that exactly one password opens, that it is the one the answer
+names, and that nothing a page was promised is lost.
+
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer
 before `CefInitialize`, including custom provider transport/refcounts, Unicode
 passwords, reopen, wrong credentials, cancellation, encrypted marker scans and
-a corrupted-root refusal that preserves the on-disk files. It also runs the
+a corrupted-root refusal that preserves the on-disk files. It kills a process that
+changes the password without a pause, at a random moment, 20 times
+(`tools/profile_store_probe.py --kills` for more). It also runs the
 generated C record-list callback after CEF initialization, including canonical
 domains, settings-only records, delete-all completion, owned snapshot lifetime,
 decay/idle configuration and locked cancellation.

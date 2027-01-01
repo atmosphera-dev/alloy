@@ -53,6 +53,20 @@ class WholeSiteDataTest(unittest.TestCase):
             self.assertEqual({'page-bucket':step, 'page-idb':'not started', 'worker-idb':'commit'},
                              json.loads(shown.stdout or 'null'), shown.stderr)
 
+    def test_an_answer_to_a_change_names_one_password(self):
+        for before in whole.PASSWORDS:
+            other = 3-before
+            self.assertEqual([other], [opens for opens in range(4) if whole.change_agrees(whole.CHANGED, before, opens)])
+            self.assertEqual([before], [opens for opens in range(4) if whole.change_agrees(whole.LOCKED_FIRST, before, opens)])
+            # No other answer may come of a lock, whatever opens.
+            self.assertFalse(any(whole.change_agrees(result, before, opens) for result in (1, 3, 4) for opens in range(4)))
+
+    def test_the_passwords_are_those_of_the_consumer(self):
+        source = (Path(whole.__file__).resolve().parents[1]/'src/brave/alloy/site_records/profile_api_consumer.cc').read_text()
+        for password in whole.PASSWORDS.values():
+            escaped = ''.join(chr(byte) if byte < 128 else f'\\x{byte:02x}' for byte in password.encode())
+            self.assertIn(f'"{escaped}"', source)
+
     def test_writers_follow_the_context_and_its_security(self):
         self.assertNotIn('worker-local', whole.writers(HTTPS))
         self.assertIn('serviceworker-idb', whole.writers(HTTPS))

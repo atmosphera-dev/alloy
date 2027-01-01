@@ -128,6 +128,10 @@ int main(int argc, char** argv) {
   check(profile->get_decay_settings(profile, &decay_period, &decay_clock) && decay_period == 6 &&
         decay_clock == ALLOY_DECAY_SINCE_LAST_VISIT, "decay-cold-policy");
   check(profile->set_decay_settings(profile, 0, ALLOY_DECAY_SINCE_LAST_VISIT), "decay-disable");
+  check(profile->change_password(profile, NULL, &wrong) == ALLOY_PASSWORD_WRONG, "change-null-current");
+  check(profile->change_password(profile, &password, NULL) == ALLOY_PASSWORD_FAILED, "change-null-next");
+  check(profile->change_password(profile, &password, &wrong) == ALLOY_PASSWORD_CHANGED, "change");
+  check(profile->change_password(profile, &wrong, &password) == ALLOY_PASSWORD_CHANGED, "change-back");
   check(profile->lock(profile), "password-lock-after-reopen"); drop(profile);
   alloy_profile_t* duplicate = alloy_create_profile(&path, &password);
   check(duplicate == NULL, "existing-path-refused"); drop(duplicate);

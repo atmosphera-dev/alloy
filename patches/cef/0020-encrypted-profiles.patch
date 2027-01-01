@@ -11,7 +11,7 @@
  }
 --- a/include/internal/cef_types.h
 +++ b/include/internal/cef_types.h
-@@ -4260,3 +4260,26 @@
+@@ -4260,3 +4260,57 @@
    ALLOY_NETWORK_STATE_CUT = 1,
  } alloy_network_state_t;
 +
@@ -37,6 +37,37 @@
 +  ALLOY_KEYRING_MISSING = 3,
 +  ALLOY_KEYRING_FAILED = 4,
 +} alloy_keyring_result_t;
++
++///
++/// EXPERIMENTAL: Result of AlloyProfile::ChangePassword.
++///
++typedef enum {
++  ///
++  /// Only the new password opens the profile now.
++  ///
++  ALLOY_PASSWORD_CHANGED = 0,
++
++  ///
++  /// The current password is wrong. Nothing changed.
++  ///
++  ALLOY_PASSWORD_WRONG = 1,
++
++  ///
++  /// The profile is not unlocked, or a lock came first. Nothing changed.
++  ///
++  ALLOY_PASSWORD_LOCKED = 2,
++
++  ///
++  /// Any other reason. The old password counts.
++  ///
++  ALLOY_PASSWORD_FAILED = 3,
++
++  ///
++  /// The new password is in place, but the disk did not confirm it: after a loss
++  /// of power it can be the old one. Never none.
++  ///
++  ALLOY_PASSWORD_UNCERTAIN = 4,
++} alloy_password_result_t;
  #endif
 --- a/tools/cef_parser.py
 +++ b/tools/cef_parser.py

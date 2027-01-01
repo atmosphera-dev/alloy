@@ -9,6 +9,8 @@
 #include <mutex>
 #include <optional>
 
+#include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
+
 namespace alloy::site_records {
 namespace {
 constexpr size_t kDescriptorSize = 56;
@@ -21,6 +23,98 @@ FileStatus ParseBootstrap(base::span<const uint8_t> bootstrap,
   return bootstrap.size() == kDescriptorSize + kEnvelopeSize
       ? DecodeKeySource(bootstrap.first(kDescriptorSize), parameters)
       : FileStatus::kIntegrity;
+}
+
+// Starts a bootstrap for |source|: a descriptor with a new random salt, and the key
+// that the source gives for it.
+FileStatus StartBootstrap(KeySource& source, std::vector<uint8_t>* descriptor,
+                          SecretKey* kek) {
+  KeySourceParameters parameters;
+  parameters.kind = source.kind();
+  auto status = RandomId(&parameters.salt);
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  *descriptor = EncodeKeySource(parameters);
+  KeySourceParameters validated;
+  status = DecodeKeySource(*descriptor, &validated);
+  return status == FileStatus::kOk ? source.Create(parameters, kek) : status;
+}
+
+// Completes it with the wrapped profile key.
+FileStatus FinishBootstrap(const SecretKey& kek, const SecretKey& profile_key,
+                           std::vector<uint8_t> descriptor,
+                           std::vector<uint8_t>* bootstrap) {
+  std::vector<uint8_t> envelope;
+  const auto status = WrapKey(kek, profile_key, descriptor, &envelope);
+  if (status == FileStatus::kOk) {
+    *bootstrap = std::move(descriptor);
+    bootstrap->insert(bootstrap->end(), envelope.begin(), envelope.end());
+  }
+  return status;
+}
+
+// Of a bootstrap that ParseBootstrap() has accepted. A wrong key and an altered
+// envelope both fail authentication.
+FileStatus UnwrapProfileKey(const SecretKey& kek, base::span<const uint8_t> bootstrap,
+                            SecretKey* profile_key) {
+  return UnwrapKey(kek, bootstrap.last(kEnvelopeSize), bootstrap.first(kDescriptorSize),
+                   profile_key);
+}
+
+// The result of a change that has not got as far as writing.
+PasswordChange Refusal(FileStatus status) {
+  return status == FileStatus::kDenied ? PasswordChange::kLocked : PasswordChange::kFailed;
+}
+
+PasswordChange ChangePasswordOf(RecordFileSystem& files, PasswordKeySource& current,
+                                PasswordKeySource& next,
+                                base::FunctionRef<bool()> admitted) {
+  if (!admitted()) {
+    return PasswordChange::kLocked;
+  }
+  const auto bootstrap = files.bootstrap();
+  KeySourceParameters parameters;
+  if (ParseBootstrap(bootstrap, &parameters) != FileStatus::kOk ||
+      parameters.kind != current.kind() || next.empty()) {
+    return PasswordChange::kFailed;
+  }
+  if (current.empty()) {
+    return PasswordChange::kWrong;
+  }
+  SecretKey kek;
+  auto status = current.Derive(parameters, &kek);
+  if (status != FileStatus::kOk) {
+    return PasswordChange::kFailed;
+  }
+  bool right = false;
+  status = files.CheckBootstrapKey(
+      [&](base::span<const uint8_t> present, SecretKey* profile_key) {
+        return UnwrapProfileKey(kek, present, profile_key);
+      }, &right);
+  kek.Clear();
+  if (status != FileStatus::kOk) {
+    return Refusal(status);
+  }
+  if (!right) {
+    return PasswordChange::kWrong;
+  }
+  // Spares a lock that came meanwhile the second half of these secrets.
+  if (!admitted()) {
+    return PasswordChange::kLocked;
+  }
+  std::vector<uint8_t> descriptor;
+  status = StartBootstrap(next, &descriptor, &kek);
+  if (status != FileStatus::kOk) {
+    return PasswordChange::kFailed;
+  }
+  status = files.ReplaceBootstrap(admitted,
+      [&](const SecretKey& profile_key, std::vector<uint8_t>* replacement) {
+        return FinishBootstrap(kek, profile_key, descriptor, replacement);
+      });
+  return status == FileStatus::kOk ? PasswordChange::kChanged
+         : status == FileStatus::kCommitUncertain ? PasswordChange::kUncertain
+                                                  : Refusal(status);
 }
 }  // namespace
 
@@ -189,20 +283,9 @@ void EncryptedProfile::BindNativeDecay(const std::shared_ptr<RecordFileSystem>& 
 
 FileStatus EncryptedProfile::Create(const base::FilePath& path, KeySource& source,
                                      std::unique_ptr<EncryptedProfile>* out) {
-  KeySourceParameters parameters;
-  parameters.kind = source.kind();
-  auto status = RandomId(&parameters.salt);
-  if (status != FileStatus::kOk) {
-    return status;
-  }
-  auto descriptor = EncodeKeySource(parameters);
-  KeySourceParameters validated;
-  status = DecodeKeySource(descriptor, &validated);
-  if (status != FileStatus::kOk) {
-    return status;
-  }
+  std::vector<uint8_t> descriptor;
   SecretKey kek;
-  status = source.Create(parameters, &kek);
+  auto status = StartBootstrap(source, &descriptor, &kek);
   if (status != FileStatus::kOk) {
     return status;
   }
@@ -211,16 +294,15 @@ FileStatus EncryptedProfile::Create(const base::FilePath& path, KeySource& sourc
   if (status != FileStatus::kOk) {
     return status;
   }
-  std::vector<uint8_t> envelope;
-  status = WrapKey(kek, profile_key, descriptor, &envelope);
+  std::vector<uint8_t> bootstrap;
+  status = FinishBootstrap(kek, profile_key, std::move(descriptor), &bootstrap);
   kek.Clear();
   if (status != FileStatus::kOk) {
     return status;
   }
-  descriptor.insert(descriptor.end(), envelope.begin(), envelope.end());
   auto profile = std::unique_ptr<EncryptedProfile>(new EncryptedProfile(path));
   status = RecordFileSystem::Create(path, std::move(profile_key),
-                                      std::move(descriptor), &profile->files_);
+                                      std::move(bootstrap), &profile->files_);
   if (status == FileStatus::kOk) {
     profile->StartDecay(profile->files_, {});
     profile->ObserveLeftovers(profile->files_);
@@ -276,11 +358,9 @@ FileStatus EncryptedProfile::Unlock(KeySource& source) {
       return result;
     }
     SecretKey profile_key;
-    result = UnwrapKey(kek, base::span(bootstrap).last(kEnvelopeSize),
-                        base::span(bootstrap).first(kDescriptorSize), &profile_key);
+    result = UnwrapProfileKey(kek, bootstrap, &profile_key);
     kek.Clear();
     if (result != FileStatus::kOk) {
-      // Wrong credentials or an altered envelope both fail authentication.
       return result;
     }
     result = RecordFileSystem::Open(path_, std::move(profile_key), &opened);
@@ -321,6 +401,33 @@ FileStatus EncryptedProfile::Unlock(KeySource& source) {
     busy_ = false;
   }
   return status;
+}
+
+PasswordChange EncryptedProfile::ChangePassword(PasswordKeySource& current,
+                                                PasswordKeySource& next,
+                                                base::FunctionRef<bool()> admitted) {
+  const absl::Cleanup wipe = [&] {
+    current.Clear();
+    next.Clear();
+  };
+  std::shared_ptr<RecordFileSystem> files;
+  {
+    std::lock_guard lock(mutex_);
+    if (!files_) {
+      return PasswordChange::kLocked;
+    }
+    if (changing_password_) {
+      return PasswordChange::kFailed;
+    }
+    changing_password_ = true;
+    // The change belongs to these files. After a lock and another unlock the profile
+    // has others, and these refuse.
+    files = files_;
+  }
+  const auto result = ChangePasswordOf(*files, current, next, admitted);
+  std::lock_guard lock(mutex_);
+  changing_password_ = false;
+  return result;
 }
 
 FileStatus EncryptedProfile::Lock() {

@@ -1007,6 +1007,33 @@ struct RecordFileSystem::Impl {
     return FileStatus::kOk;
   }
 
+  // Writes the next root. What it names is live, and |revision| goes up, only if the
+  // caller then says so.
+  FileStatus PublishRoot(const ObjectRef& next_catalogue,
+                         base::span<const uint8_t> bootstrap) {
+    Encoder body;
+    body.U32(1);
+    body.Token(profile);
+    body.U64(revision + 1);
+    body.Raw(catalogue_directory);
+    body.Ref(next_catalogue);
+    WipedPage root_page;
+    base::span(root_page.page).first(body.bytes.size()).copy_from(body.bytes);
+    return root->PublishRoot(profile_key, bootstrap, root_page.page);
+  }
+
+  // Whether anything waits for the next publication.
+  bool HasUnpublishedChanges() const {
+    return std::ranges::any_of(records, [](const auto& entry) {
+      const Record& record = *entry.second;
+      return !record.info.damaged &&
+             (record.dirty || std::ranges::any_of(record.files, [](const auto& open) {
+                const RecordFileState& file = *open.second;
+                return file.linked && (file.dirty || !file.pending_append.empty());
+              }));
+    });
+  }
+
   FileStatus CommitRoots(bool retiring_key) {
     auto status = Admission();
     if (status != FileStatus::kOk) {
@@ -1049,15 +1076,7 @@ struct RecordFileSystem::Impl {
     if (status != FileStatus::kOk) {
       return status;
     }
-    Encoder body;
-    body.U32(1);
-    body.Token(profile);
-    body.U64(revision + 1);
-    body.Raw(catalogue_directory);
-    body.Ref(next_catalogue);
-    WipedPage root_page;
-    base::span(root_page.page).first(body.bytes.size()).copy_from(body.bytes);
-    status = root->PublishRoot(profile_key, public_bootstrap, root_page.page);
+    status = PublishRoot(next_catalogue, public_bootstrap);
     if (status != FileStatus::kOk) {
       return status;
     }
@@ -1474,6 +1493,50 @@ std::vector<uint8_t> RecordFileSystem::bootstrap() const {
   std::lock_guard lock(impl_->mutex);
   return impl_->public_bootstrap;
 }
+FileStatus RecordFileSystem::CheckBootstrapKey(UnwrapBootstrap unwrap, bool* matches) {
+  *matches = false;
+  std::lock_guard lock(impl_->mutex);
+  const auto status = impl_->Admission();
+  if (status != FileStatus::kOk) return status;
+  SecretKey key;
+  // An envelope that opens is not enough: it must hold the key of these files.
+  *matches = unwrap(impl_->public_bootstrap, &key) == FileStatus::kOk &&
+             SameKey(key, impl_->profile_key);
+  return FileStatus::kOk;
+}
+
+FileStatus RecordFileSystem::ReplaceBootstrap(base::FunctionRef<bool()> admitted,
+                                              WrapBootstrap wrap) {
+  std::lock_guard lock(impl_->mutex);
+  // From here on a lock has to wait. One that came before this wins.
+  if (!admitted() || impl_->locking || !impl_->open) return FileStatus::kDenied;
+  // Files that an error has closed: its status would say something about this call.
+  if (impl_->Admission() != FileStatus::kOk) return FileStatus::kIo;
+  if (impl_->revision == kMaxPublications) return FileStatus::kInvalid;
+  std::vector<uint8_t> next;
+  auto status = wrap(impl_->profile_key, &next);
+  if (status != FileStatus::kOk) return status;
+  if (!HasRoomToPublishTwice(impl_->free_space ? impl_->free_space() : impl_->root->FreeSpace(),
+                             impl_->PromisedBytes(nullptr))) {
+    return FileStatus::kNoSpace;
+  }
+  // On its own, and first. If it fails, the files close like after any failed
+  // publication, and whichever root is in place has the old bootstrap. So that is
+  // never uncertain.
+  if (impl_->HasUnpublishedChanges() && impl_->Commit() != FileStatus::kOk) {
+    return FileStatus::kIo;
+  }
+  if (impl_->revision == kMaxPublications) return FileStatus::kInvalid;
+  // Nothing else is staged now, so a failure before the rename costs nothing: the
+  // old root goes on, and the files stay open.
+  status = impl_->PublishRoot(impl_->catalogue, next);
+  if (status == FileStatus::kOk) {
+    impl_->public_bootstrap = std::move(next);
+    ++impl_->revision;
+  }
+  return impl_->Observe(status);
+}
+
 FileStatus RecordFileSystem::Sync() {
   const auto before = impl_->mutex.completed();
   std::lock_guard lock(impl_->mutex);

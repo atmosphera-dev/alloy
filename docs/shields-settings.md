@@ -14,6 +14,32 @@ profile-wide seed from which a deleted identity can be reconstructed. Deleting
 a record removes its base metadata; a subsequent explicitly fresh acquisition
 gets a new random base. Other sites retain their own base values.
 
+## When a site gets its seed
+
+A seed is stored when a page of the site that did not fail is ready to commit, and
+nowhere before. So an address that showed no page leaves no seed, and no site record
+because of one: a name that does not exist, a refused connection, a bad certificate,
+a request that the app or the guard refused, an error status with an empty body, a
+load that was stopped, a site that only redirects, an address that becomes a
+download. What such a site stores itself, for example a cookie in that response,
+still makes its record.
+
+| # | Who asks | What it gets |
+|---|---|---|
+| 1 | The request of a top page, whose reduced `Accept-Language` has a noise value | The stored seed, or a passing one that belongs to this navigation and this site. Each site of a redirect has its own. It is only in memory |
+| 2 | A top page that did not fail, ready to commit | The stored seed. Without one, the passing seed of row 1 is stored, so the page and its request agree |
+| 3 | A top page that failed, and the frames in it | A passing identity. A stored seed is neither read nor changed |
+| 4 | Requests, frames and workers of a page that is there | The stored seed, which the page has made |
+| 5 | Something fetched ahead for a page of another site | The stored seed, or a passing one |
+
+If two views load a new site at once, the first one that commits stores its seed, and
+both pages use it. The request of the other view then had another noise value, once.
+
+One exception is left: a service worker that starts before its page commits makes the
+seed of its site if none is stored, for example because Shields was off until then.
+
+Stateless contexts and guests are unchanged: nothing in them outlives the context.
+
 Shields usage, manual-action, domain-count and reporting-revision projections
 are not functional settings. Alloy's native P3A compatibility entry points do
 not inspect sites, update preferences, retain metrics or schedule reports. Their

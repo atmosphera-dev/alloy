@@ -122,6 +122,33 @@ class ShieldsSettingsTest : public testing::Test {
   const GURL a_{"https://one.alpha.test/"}, b_{"https://beta.test/"};
 };
 
+TEST_F(ShieldsSettingsTest, ReadingASeedNeverMakesOneAndTheFirstStoredOneStays) {
+  base::test::ScopedFeatureList features;
+  features.InitAndDisableFeature(shields::features::kBraveFarblingTokenReset);
+  const base::Token passing(1, 2), later(3, 4);
+  EXPECT_EQ(passing, service_->ReadFarblingToken(a_, {}, passing));
+  shields::FarblingPRNG first, second, third;
+  ASSERT_TRUE(service_->MakePseudoRandomGeneratorForURL(a_, {}, &first, passing));
+  EXPECT_TRUE(Seed(a_).empty());
+  RecordInfo absent;
+  Flush();
+  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &absent));
+  // The page came: what its request had is stored as it is.
+  EXPECT_EQ(passing, service_->GetOrStoreFarblingToken(a_, {}, passing));
+  EXPECT_EQ(passing.ToString(), Seed(a_));
+  ASSERT_TRUE(service_->MakePseudoRandomGeneratorForURL(a_, {}, &second));
+  const auto noise = first();
+  EXPECT_EQ(noise, second());
+  // Another view was later. The stored one wins, for its page and its requests.
+  EXPECT_EQ(passing, service_->GetOrStoreFarblingToken(a_, {}, later));
+  EXPECT_EQ(passing, service_->ReadFarblingToken(a_, {}, later));
+  ASSERT_TRUE(service_->MakePseudoRandomGeneratorForURL(a_, {}, &third, later));
+  EXPECT_EQ(noise, third());
+  Flush(); Reopen();
+  EXPECT_EQ(passing, service_->GetFarblingToken(a_, {}));
+  EXPECT_TRUE(Seed(b_).empty());
+}
+
 TEST_F(ShieldsSettingsTest, RealNativeSettingsAndRandomSiteSeedsColdReopen) {
   base::test::ScopedFeatureList features;
   features.InitAndDisableFeature(shields::features::kBraveFarblingTokenReset);

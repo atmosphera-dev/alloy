@@ -1932,6 +1932,11 @@
       "patch": "cef/0390-find-scrolls-to-the-match.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0392-each-site-of-a-redirect-has-its-own-noise.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

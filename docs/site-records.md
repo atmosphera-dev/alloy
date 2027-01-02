@@ -92,6 +92,9 @@ waited. The site can be deleted all the same, as the list says once that has end
 after the next unlock. Several sites can be deleted in a row, without waiting for the
 answers.
 
+A site has no record while its first page still waits for the server. Deleting it then
+does not report OK and does not end the load: the page that comes is a first visit.
+
 Other records and explicitly selected external user files survive. The outer
 site's considered-first-party list belongs to its record; generated references
 to a deleted embedded site are removed too. A later record for the same domain
@@ -111,7 +114,8 @@ empty site set, then lifts the fence. Navigation admission itself is not blocked
 Record creation/writes during the fence are refused; the shared native settings
 journal also refuses preference mutations until retirement finishes. Reentrant
 listing from the callback is ordered before fence release. A later visit creates
-a fresh record with no old data. Profile-wide settings and key-source selection
+a fresh record with no old data. So does a first page of a new site that was still
+loading: it had nothing to delete. Profile-wide settings and key-source selection
 survive. This is not a loop over an initial snapshot while concurrent tabs keep
 creating records. Callback result and opaque `files_pending` semantics match
 single deletion; overlapping delete-all requests report CONFLICT.

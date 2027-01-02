@@ -1,0 +1,75 @@
+--- a/browser/net/brave_proxying_url_loader_factory.h
++++ b/browser/net/brave_proxying_url_loader_factory.h
+@@ -146,6 +146,9 @@
+     void OnTargetLost();
+     void OnRequestError(const network::URLLoaderCompletionStatus& status);
+     void HandleBeforeRequestRedirect();
++    // Before a top page follows a redirect: takes back the languages that the
++    // request named with the noise of the site it comes from.
++    void ForgetLanguagesOfLastSite();
+ 
+     // Terminates a request whose client violated the URLLoader contract for
+     // FollowRedirect(), and reports `reason` as a bad message if the client is
+@@ -196,6 +199,8 @@
+     // this class then synthesizes. Not to be confused with
+     // `deferred_redirect_url_` below.
+     GURL redirect_url_;
++    // The request handler set "Accept-Language" itself.
++    bool own_languages_ = false;
+ 
+     // The target of a redirect already forwarded to `target_client_` via
+     // OnReceiveRedirect(), but not yet followed. Must be set for a legitimate
+--- a/browser/net/brave_proxying_url_loader_factory.cc
++++ b/browser/net/brave_proxying_url_loader_factory.cc
+@@ -23,6 +23,7 @@
+ #include "brave/browser/net/url_context.h"
+ #include "brave/components/brave_shields/content/browser/adblock_stub_response.h"
+ #include "brave/components/brave_shields/core/common/features.h"
++#include "content/public/browser/alloy_document_identity.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -33,6 +34,7 @@
+ #include "mojo/public/cpp/system/string_data_source.h"
+ #include "net/base/completion_repeating_callback.h"
+ #include "net/cookies/site_for_cookies.h"
++#include "net/http/http_request_headers.h"
+ #include "net/http/http_util.h"
+ #include "net/url_request/redirect_info.h"
+ #include "net/url_request/redirect_util.h"
+@@ -318,7 +320,25 @@
+     pending_follow_redirect_params_ = std::move(params);
+   }
+ 
++  ForgetLanguagesOfLastSite();
+   RestartInternal();
++}
++
++template <template <typename> class T>
++void BraveProxyingURLLoaderFactory<
++    T>::InProgressRequest::ForgetLanguagesOfLastSite() {
++  if (!own_languages_ ||
++      request_.resource_type !=
++          static_cast<int>(blink::mojom::ResourceType::kMainFrame) ||
++      !content::AlloyNoiseWaitsForPage(*browser_context_)) {
++    return;
++  }
++  own_languages_ = false;
++  request_.headers.RemoveHeader(net::HttpRequestHeaders::kAcceptLanguage);
++  if (pending_follow_redirect_params_) {
++    pending_follow_redirect_params_->removed_headers.push_back(
++        net::HttpRequestHeaders::kAcceptLanguage);
++  }
+ }
+ 
+ template <template <typename> class T>
+@@ -620,6 +640,9 @@
+   }
+   const std::set<std::string>& removed_headers = ctx_->removed_headers();
+   const std::set<std::string>& modified_headers = ctx_->modified_headers();
++  if (modified_headers.contains(net::HttpRequestHeaders::kAcceptLanguage)) {
++    own_languages_ = true;
++  }
+ 
+   if (pending_follow_redirect_params_) {
+     pending_follow_redirect_params_->removed_headers.insert(

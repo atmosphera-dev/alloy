@@ -12,19 +12,24 @@
 #include <thread>
 #include <vector>
 
+#include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_profile.h"
 #include "include/alloy/alloy_request_context.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_registration.h"
+#include "include/cef_request_handler.h"
 #include "include/cef_task.h"
 
 namespace {
 
 constexpr char kPassword[] = "regular-devtools-probe";
+// The app refuses every request whose address contains this.
+constexpr char kRefused[] = "refused-by-the-app";
 using Fields = CefRefPtr<CefDictionaryValue>;
 
 class Task final : public CefTask {
@@ -89,6 +94,7 @@ std::map<std::string, CefRefPtr<View>> views;
 // Kept past the views, so that a message after the end would still be seen.
 std::vector<CefRefPtr<CefRegistration>> registrations;
 bool quitting = false;
+std::string downloads;  // Where files go that pages turn into.
 
 void QuitWhenClosed() {
   if (!quitting || !views.empty()) return;
@@ -98,17 +104,46 @@ void QuitWhenClosed() {
 }
 
 class View final : public CefClient,
+                   public CefDownloadHandler,
                    public CefFindHandler,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
-                   public CefRenderHandler {
+                   public CefRenderHandler,
+                   public CefRequestHandler,
+                   public CefResourceRequestHandler {
  public:
   explicit View(std::string name) : name_(std::move(name)) {}
 
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>, bool,
+      bool, const CefString&, bool&) override {
+    return this;
+  }
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback>) override {
+    return request->GetURL().ToString().find(kRefused) == std::string::npos
+               ? RV_CONTINUE
+               : RV_CANCEL;
+  }
+
+  bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>,
+                        const CefString& name,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    callback->Continue(downloads + "/" + name.ToString(), false);
+    return true;
+  }
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                         CefRefPtr<CefDownloadItemCallback>) override {
+    if (item->IsInProgress()) return;
+    EmitResult("downloaded", name_, item->IsComplete());
+  }
 
   void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&,
                     int active, bool last) override {
@@ -144,6 +179,15 @@ class View final : public CefClient,
     auto fields = Event("loaded", name_);
     fields->SetString("url", frame->GetURL());
     fields->SetInt("status", status);
+    Emit(fields);
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code,
+                   const CefString&, const CefString& url) override {
+    auto fields = Event("load-error", name_);
+    fields->SetString("url", url);
+    fields->SetInt("code", code);
+    fields->SetBool("main", frame->IsMain());
     Emit(fields);
   }
 
@@ -197,13 +241,72 @@ class Deleted final : public AlloyRecordDeletionCallback {
  public:
   explicit Deleted(std::string name) : name_(std::move(name)) {}
   void OnComplete(alloy_site_settings_result_t result, bool) override {
-    EmitResult("deleted", name_, result == ALLOY_SETTINGS_OK);
+    auto fields = Event("deleted", name_);
+    fields->SetBool("ok", result == ALLOY_SETTINGS_OK);
+    fields->SetInt("result", result);
+    Emit(fields);
   }
 
  private:
   const std::string name_;
   IMPLEMENT_REFCOUNTING(Deleted);
 };
+
+class Records final : public AlloySiteRecordsCallback {
+ public:
+  explicit Records(std::string name) : name_(std::move(name)) {}
+  void OnComplete(alloy_site_settings_result_t result,
+                  const std::vector<CefRefPtr<AlloySiteRecord>>& records) override {
+    auto visits = CefDictionaryValue::Create();
+    for (const auto& record : records) {
+      visits->SetString(record->GetDomain(), std::to_string(record->GetLastVisit()));
+    }
+    auto fields = Event("records", name_);
+    fields->SetBool("ok", result == ALLOY_SETTINGS_OK);
+    fields->SetDictionary("visits", visits);
+    Emit(fields);
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Records);
+};
+
+class Details final : public AlloySiteRecordDetailsCallback {
+ public:
+  explicit Details(std::string name) : name_(std::move(name)) {}
+  void OnComplete(alloy_site_settings_result_t result,
+                  CefRefPtr<AlloySiteRecordDetails> details) override {
+    auto fields = Event("details", name_);
+    fields->SetBool("ok", result == ALLOY_SETTINGS_OK);
+    fields->SetBool("record", !!details);
+    if (details) {
+      fields->SetInt("stored_cookies", details->GetStoredCookieCount());
+      fields->SetInt("session_cookies", details->GetSessionCookieCount());
+    }
+    Emit(fields);
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Details);
+};
+
+void Unlock(const std::string& name) {
+  Context& context = contexts[name];
+  context.request = nullptr;
+  if (!context.profile->UnlockWithPassword(kPassword)) {
+    EmitResult("context", name, false);
+    return;
+  }
+  AlloyCreateEncryptedRequestContext(context.profile, nullptr, new Encrypted(name));
+}
+
+void EmitPreferences(const std::string& name) {
+  auto fields = Event("preferences", name);
+  fields->SetDictionary("values", contexts[name].request->GetAllPreferences(false));
+  Emit(fields);
+}
 
 void CreateContext(const std::string& name, const std::string& mode,
                    const std::string& path) {
@@ -257,6 +360,19 @@ void Perform(const std::string& line) {
     contexts[name].profile->LockAsync(new Locked(name));
   } else if (verb == "delete") {
     contexts[name].profile->DeleteSiteRecord(text("url"), new Deleted(name));
+  } else if (verb == "unlock") {
+    Unlock(name);
+  } else if (verb == "deny") {
+    EmitResult("denied", name, AlloySetParentalPolicy(
+        contexts[name].request, AlloyCreateParentalPolicy(0, {text("host")})));
+  } else if (verb == "records") {
+    contexts[name].profile->ListSiteRecords(new Records(name));
+  } else if (verb == "details") {
+    contexts[name].profile->GetSiteRecordDetails(text("url"), new Details(name));
+  } else if (verb == "preferences") {
+    EmitPreferences(name);
+  } else if (verb == "delete-all") {
+    contexts[name].profile->DeleteAllSiteRecords(new Deleted(name));
   } else if (verb == "view") {
     CreateView(name, contexts[text("context")], text("url"));
   } else if (verb == "quit") {
@@ -280,6 +396,10 @@ void Perform(const std::string& line) {
         id, text("method"), command->GetDictionary("params")) == id);
   } else if (verb == "load") {
     browser->GetMainFrame()->LoadURL(text("url"));
+  } else if (verb == "reload") {
+    browser->Reload();
+  } else if (verb == "stop") {
+    browser->StopLoad();
   } else if (verb == "script") {
     browser->GetMainFrame()->ExecuteJavaScript(text("code"), "", 0);
   } else if (verb == "find") {
@@ -308,6 +428,7 @@ class App final : public CefApp, public CefBrowserProcessHandler {
 int main(int argc, char** argv) {
   // Chromium may overwrite argv while setting the process title.
   const std::string root = argc > 1 ? argv[1] : "";
+  downloads = root + "-downloads";
   CefMainArgs args(argc, argv);
   CefRefPtr<App> app = new App;
   if (int result = CefExecuteProcess(args, app, nullptr); result >= 0) return result;

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pages of regular off-screen views: find in page, and what pages that failed leave behind.
+"""Pages of regular off-screen views: find in page, what pages that failed leave behind, and
+a page size that belongs to one view.
 
 It uses the app and the runner of regular_devtools_probe.py. Every case runs in its own app
 process. A site record and its token are read as an app reads them: with ListSiteRecords,
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import socket
 import ssl
@@ -66,7 +68,8 @@ class PageServer:
                     outer.release.wait(WAIT)
                 status, body, cookie, *headers = outer.pages.get(path, (200, PLAIN, None))
                 self.send_response(status)
-                self.send_header('Content-Type', 'text/html')
+                if 'Content-Type' not in dict(headers):
+                    self.send_header('Content-Type', 'text/html')
                 self.send_header('Content-Length', str(len(body)))
                 if 'Cache-Control' not in dict(headers):
                     self.send_header('Cache-Control', 'no-store')
@@ -170,6 +173,8 @@ class Profile:
 
 
 ABORTED = -3  # net::ERR_ABORTED
+RESET = -101  # net::ERR_CONNECTION_RESET
+ERROR_STATUS = -379  # net::ERR_HTTP_RESPONSE_CODE_FAILURE
 NOTHING = dict(visit=None, token=None, cookies=None, named=[])
 
 
@@ -421,7 +426,7 @@ class Places:
 
     def __init__(self, case, plain, secure):
         self.case, self.plain, self.secure, self.number = case, plain, secure, 0
-        goal = f'http://goal{case.secret}.localhost:{plain.port}/goal'
+        self.goal = goal = f'http://goal{case.secret}.localhost:{plain.port}/goal'
         plain.pages.update({
             '/moved': (301, '', None, CACHED, ('Location', goal)), '/gone': (404, '', None, CACHED),
             '/part': (200, PLAIN, None, CACHED),
@@ -450,24 +455,40 @@ class Places:
         self.case.app.ask('close', name, 'closed')
 
     def visit(self, url):
-        with self.view(url):
-            pass
+        """How it ended: the status, the address, and the first error of the page or a frame."""
+        with self.view(url) as view:
+            row = self.case.app.wait('loaded', view)
+            error = next((each['code'] for each in self.case.app.events
+                          if (each['event'], each['name']) == ('load-error', view)), None)
+            return row['status'], row['url'], error
 
-    # Each says whether something is remembered. The first two also make it so.
-    def cached(self, name, path, through=None):
+    # Each says whether something is remembered. The first ones also make it so. A visit that
+    # failed asks no server either, so each has to end as it should.
+    def cached(self, name, path, ending, through=None):
         before = self.plain.count(self.site(name), path)
-        self.visit(through or self.url(name, path))
+        ended = self.visit(through or self.url(name, path))
+        assert ended == ending, (name, ended, ending)
         return self.plain.count(self.site(name), path) == before
 
+    def redirected(self, name):
+        return self.cached(name, '/moved', (200, self.goal, None))
+
+    def missing(self, name):
+        return self.cached(name, '/gone', (404, self.url(name, '/gone'), ERROR_STATUS))
+
     def framed(self):
-        return self.cached('framed', '/part', through=self.url('outer', '/outer'))
+        outer = self.url('outer', '/outer')
+        return self.cached('framed', '/part', (200, outer, None), through=outer)
 
     def upgraded(self, name):
         """Plain http to a port that only speaks TLS. The server hears of it only if the scheme was changed."""
         site = f'{name}{self.case.secret}.test'
         before = self.secure.count(site, '/hop')
-        self.visit(self.strict(name))
-        return self.secure.count(site, '/hop') > before
+        ended = self.visit(self.strict(name))
+        changed = self.secure.count(site, '/hop') > before
+        ending = (200, self.goal, None) if changed else (0, self.strict(name), RESET)
+        assert ended == ending, (name, ended, ending)
+        return changed
 
     def follow(self, link):
         """The user follows a link to a site that only redirects."""
@@ -516,11 +537,11 @@ def deletion_without_a_record(case, every):
     with serving() as plain, serving(certificate=key) as secure:
         places = Places(case, plain, secure)
         memories = {  # What is asked, and the address that is deleted for it.
-            'redirect': (lambda: places.cached('redirect', '/moved'), places.url('redirect', '/')),
-            'missing': (lambda: places.cached('missing', '/gone'), places.url('missing', '/')),
+            'redirect': (lambda: places.redirected('redirect'), places.url('redirect', '/')),
+            'missing': (lambda: places.missing('missing'), places.url('missing', '/')),
             'framed': (places.framed, places.url('framed', '/')),
             'strict': (lambda: places.upgraded('strict'), places.strict('strict', 'https')),
-            'other redirect': (lambda: places.cached('other', '/moved'), None),
+            'other redirect': (lambda: places.redirected('other'), None),
             'other strict': (lambda: places.upgraded('other'), None)}
         for name, (remembered, _) in memories.items():
             seen[name] = dict(first=remembered())
@@ -622,6 +643,176 @@ def deletion_leaves_the_app(case):
                         closed=['own'], after=dict(plain=[1, 0], blank=[1, 0], local=[1, 0]), asset=(0, 200000),
                         download=True, files={'half.txt': 200000}), seen
     return seen
+
+
+# An app page as Wakaba has it: page://start/, without an origin of its own because of its sandbox.
+# At home a web site can have the same host, http://start/.
+SANDBOX = 'sandbox allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox'
+START_POLICY = (SANDBOX + "; default-src 'none'; style-src 'unsafe-inline'; img-src page: data:; font-src page:;"
+                " base-uri 'none'")
+FILE_POLICY = SANDBOX + " allow-modals; base-uri 'none'"
+START = '<!doctype html><title>start</title><p id="text">as it was</p>'
+PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'
+
+
+class AppPages:
+    """Pages of the scheme page:, and the web site http://start/ beside them."""
+
+    def __init__(self, case, server):
+        self.case, self.app, self.server = case, case.app, server
+        assert self.app.ask('own-pages', 'context', 'own-pages')['ok']
+        self.web = f'http://start:{server.port}/'
+        server.pages['/'] = (200, PLAIN, COOKIE)
+        server.pages['/picture'] = (200, PICTURE, None, CACHED, ('Content-Type', 'image/svg+xml'))
+        server.pages['/data'] = (200, 'data', None, CACHED, ('Access-Control-Allow-Origin', '*'))
+        server.pages['/held'] = (200, 'late', None, ('Access-Control-Allow-Origin', '*'))
+
+    def answer(self, url, body, policy):
+        headers = {'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store'}
+        if policy:
+            headers['Content-Security-Policy'] = policy
+        self.app.ask('own-answer', 'context', 'own-answer', url=url, type='text/html', body=body, headers=headers)
+
+    def open(self, name, url, body=START, policy=START_POLICY):
+        """A page whose content the user has changed since."""
+        self.answer(url, body, policy)
+        open_view(self.case, name, url)
+        self.case.loaded(name, url)
+        page = regular.Inspector(self.app, name)
+        page.evaluate('document.getElementById("text").textContent = "changed"; window.kept = 1')
+        return page
+
+    def look(self, name):
+        """What is left of the page, over the same DevTools channel."""
+        if self.app.seen('closed', name):
+            return 'closed'
+        return regular.Inspector(self.app, name).evaluate(
+            '[document.getElementById("text").textContent, window.kept, self.origin]')
+
+    def visit(self, name):
+        """The web site, in a view that stays open, with all it can keep."""
+        open_view(self.case, name, self.web)
+        self.case.loaded(name, self.web)
+        regular.Inspector(self.app, name).evaluate('localStorage.kept = "stored"')
+        self.cached()
+
+    def stored(self, name):
+        open_view(self.case, name, self.web + 'plain')
+        self.case.loaded(name, self.web + 'plain')
+        left = regular.Inspector(self.app, name).evaluate('[document.cookie, localStorage.kept || ""]')
+        self.app.ask('close', name, 'closed')
+        return left
+
+    def cached(self):
+        """Whether the web site's picture comes from the cache."""
+        before = self.server.count('start', '/picture')
+        name = f'picture{len(self.app.events)}'
+        open_view(self.case, name, self.web + 'picture')
+        self.case.loaded(name, self.web + 'picture')
+        self.app.ask('close', name, 'closed')
+        return self.server.count('start', '/picture') == before
+
+    def delete(self, every):
+        answer = delete(self.case, every, self.web)
+        return answer['ok'], sorted(Profile(self.case).visits())
+
+
+@contextmanager
+def app_pages(case):
+    with serving() as server:
+        # The test's server counts as one of the web, and not as part of this machine.
+        case.start(('--host-resolver-rules=MAP start 127.0.0.1',
+                    f'--ip-address-space-overrides=127.0.0.1:{server.port}=public'))
+        case.open_context()
+        yield AppPages(case, server)
+
+
+CHANGED = ['changed', 1, 'null']
+
+
+def app_page_alone(case):
+    """Everything is deleted while only the app's sandboxed page is open. It has no record and stays as it is."""
+    with app_pages(case) as pages:
+        pages.open('start', 'page://start/')
+        seen = dict(records=sorted(Profile(case).visits()), before=pages.look('start'))
+        seen['deleted'] = pages.delete(True)
+        seen['after'] = pages.look('start')
+    assert seen == dict(records=[], before=CHANGED, deleted=(True, []), after=CHANGED), seen
+    return seen
+
+
+def app_page_same_host(case):
+    """A web site with the same host goes, by both deletions, and the app's page stays as it is."""
+    with app_pages(case) as pages:
+        seen = {}
+        pages.visit('web')  # Before the app's page, and below after it.
+        pages.open('start', 'page://start/')
+        for what, every in (('every site', True), ('one site', False)):
+            row = seen[what] = dict(records=sorted(Profile(case).visits()), stored=pages.stored(f'look {what}'),
+                                    cached=pages.cached())
+            row['deleted'] = pages.delete(every)
+            row['web page'] = pages.look('web' if every else 'web again')
+            row['after'] = pages.look('start')
+            row['cached after'] = pages.cached()
+            row['stored after'] = pages.stored(f'look after {what}')
+            if every:
+                pages.visit('web again')
+    expected = dict(records=['start'], stored=['kept=yes', 'stored'], cached=True, deleted=(True, []),
+                    after=CHANGED) | {'web page': 'closed', 'cached after': False, 'stored after': ['', '']}
+    assert seen == {'every site': expected, 'one site': expected}, seen
+    return seen
+
+
+def app_page_with_an_origin(case):
+    """Without the sandbox the app's page has an origin and a record, and closes with that, as documented."""
+    with app_pages(case) as pages:
+        seen = {}
+        for name, script in (('plain', '0'), ('storing', 'localStorage.own = "stored"')):
+            page = pages.open(name, 'page://start/', policy='')
+            page.evaluate(script)
+            row = seen[name] = dict(before=pages.look(name), records=sorted(Profile(case).visits()))
+            row['deleted'] = pages.delete(True)
+            row['after'] = pages.look(name)
+    expected = dict(before=['changed', 1, 'page://start'], records=['start'], deleted=(True, []), after='closed')
+    assert seen == dict(plain=expected, storing=expected), seen
+    return seen
+
+
+def app_page_of_a_file(case):
+    """A file from the disk in the same sandbox, whose own script runs and loads from a web site."""
+    with app_pages(case) as pages:
+        url, server = f'page://f{case.secret}/file.html', pages.server
+        body = START + f"""<script>
+            let ticks = 0; setInterval(() => ++ticks, 20);
+            const picture = () => new Promise(done => {{ const image = new Image(); image.onload = () => done(true);
+              image.onerror = () => done(false); image.src = '{pages.web}picture'; }});
+            const data = () => fetch('{pages.web}data').then(answer => answer.text(), error => String(error));
+            let late = 'waits'; const wait = () => {{ fetch('{pages.web}held').then(answer => answer.text())
+              .then(text => late = text, () => late = 'ended'); }};
+            </script>"""
+        page = pages.open('file', url, body, FILE_POLICY)
+
+        def load():
+            """What the page gets, and how often the web site was asked for it."""
+            before = [server.count('start', path) for path in ('/picture', '/data')]
+            got = page.evaluate('Promise.all([picture(), data()])', awaitPromise=True)
+            return got, [server.count('start', path) - old for path, old in zip(('/picture', '/data'), before)]
+        seen = dict(first=load(), second=load())
+        page.evaluate('wait()')
+        assert server.held.wait(WAIT), seen
+        seen['records'] = sorted(Profile(case).visits())
+        seen['deleted'] = pages.delete(True)
+        seen['after'] = pages.look('file')
+        seen['runs'] = page.evaluate('new Promise(done => { const old = ticks; setTimeout(() => done(ticks > old), 500) })',
+                                     awaitPromise=True)
+        seen['again'] = load()
+        seen['and cached'] = load()
+        server.release.set()
+        until(lambda: page.evaluate('late') != 'waits')
+        late = page.evaluate('late')
+    assert seen == {'first': ([True, 'data'], [1, 1]), 'second': ([True, 'data'], [0, 0]), 'records': [], 'deleted': (True, []), 'after': CHANGED,
+                    'runs': True, 'again': ([True, 'data'], [1, 1]), 'and cached': ([True, 'data'], [0, 0])}, (seen, late)
+    return dict(seen, late=late)
 
 
 def redirects(case):
@@ -834,6 +1025,300 @@ def failed_frame(case):
     return dict(good=good, refused=refused)
 
 
+# A page size that belongs to one view.
+MARK = 100  # The width of the mark in the corner of each page, in CSS pixels.
+COLORS = {'/one': 0xc00010, '/two': 0x00a020, '/three': 0x1020c0, '/held': 0x900090}
+STEP_OUT, STEP_RESET, STEP_IN = range(3)  # cef_zoom_command_t
+ZOOM_PREFERENCE = 'per_host_zoom_levels'
+
+
+def level(percent):
+    return math.log(percent / 100, 1.2)
+
+
+def marked_page(path, frame=None, more=''):
+    """A page that shows its size in its corner, and says whether it came from the cache."""
+    return (f'<!doctype html><title>{path}</title><body style="margin:0;background:#fff">'
+            f'<div style="position:absolute;left:0;top:0;width:{MARK}px;height:{MARK}px;'
+            f'background:#{COLORS[path]:06x}"></div>'
+            + (f'<iframe src="{frame}" style="margin-top:200px"></iframe>' if frame else '') +
+            '<script>window.restored = 0; addEventListener("pageshow", e => { restored += e.persisted })</script>'
+            f'{more}</body>')
+
+
+SIZE_FRAME = ('<!doctype html><script>onmessage = e => '
+              'parent.postMessage({size: devicePixelRatio}, "*")</script>')
+
+
+class Sizes:
+    """Views of one context on pages with a mark."""
+
+    def __init__(self, case, server):
+        self.case, self.app, self.server = case, case.app, server
+        case.port = server.port
+        frame = case.url(f'frame{case.secret}.localhost', path='/size')
+        # Asked again each time, but free to wait in the back/forward cache, unlike with no-store.
+        again = ('Cache-Control', 'no-cache')
+        server.pages.update({path: (200, marked_page(path, frame), None, again) for path in COLORS})
+        server.pages['/size'] = (200, SIZE_FRAME, None)
+
+    def url(self, path, site=None):
+        return self.case.url(site, path=path)
+
+    def open(self, name, path, site=None, zoom=None):
+        fields = dict(zoom=dict(level=level(zoom))) if zoom else {}
+        self.app.send('view', name, context='context', url=self.url(path, site), **fields)
+        self.case.loaded(name, self.url(path, site))
+        return regular.Inspector(self.app, name)
+
+    def set(self, name, percent):
+        self.app.send('zoom', name, level=level(percent))
+        self.becomes(name, percent)
+
+    def becomes(self, name, percent):
+        page = regular.Inspector(self.app, name)
+        assert page.evaluate(f"""new Promise(done => {{ let left = 300; const look = () =>
+            Math.abs(devicePixelRatio - {percent / 100}) < 0.001 ? done(true)
+            : --left ? requestAnimationFrame(look) : done(false); look(); }})""", awaitPromise=True), \
+            (name, percent, page.evaluate('devicePixelRatio'))
+
+    def expect(self, name, percent):
+        """The page, its frame of another site and the app agree on the size, without waiting for it."""
+        page = regular.Inspector(self.app, name)
+        seen = dict(page=page.evaluate('devicePixelRatio'),
+                    app=1.2 ** self.app.ask('zoom-level', name, 'zoom-level')['level'])
+        if page.evaluate('!!document.querySelector("iframe")'):
+            seen['frame'] = page.evaluate("""new Promise(done => {
+                addEventListener('message', e => done(e.data.size), {once: true});
+                document.querySelector('iframe').contentWindow.postMessage('size', '*'); })""", awaitPromise=True)
+        assert all(abs(value - percent / 100) < 0.001 for value in seen.values()), (name, percent, seen)
+        return seen
+
+    def drawn(self, name, path, percent, after):
+        """Every picture of the page since `after`, so also its first, has this size."""
+        self.app.wait('drawn', name, lambda row: row['color'] == COLORS[path], after)
+        widths = [row['width'] for row in self.app.events[after:]
+                  if (row['event'], row['name']) == ('drawn', name) and row['color'] == COLORS[path]]
+        assert set(widths) == {round(MARK * percent / 100)}, (name, path, percent, widths)
+
+    def go(self, name, path, percent, site=None, verb='load', drawn=True):
+        """Another page in the view: what it draws and what it says."""
+        after = len(self.app.events)
+        url = self.url(path, site)
+        self.app.send(verb, name, url=url)
+        self.case.loaded(name, url, after)
+        if drawn:
+            self.drawn(name, path, percent, after)
+        return self.expect(name, percent)
+
+    def stored(self, name='context'):
+        """The sizes that the profile stores for sites. In memory they are not in the preferences."""
+        kept = self.app.ask('preferences', name, 'preferences')['values'].get('partition', {}).get(ZOOM_PREFERENCE, {})
+        return {host: round(100 * 1.2 ** entry['zoom_level'])
+                for hosts in kept.values() for host, entry in hosts.items()}
+
+
+@contextmanager
+def sizes(case):
+    case.start()
+    case.open_context()
+    with serving() as server:
+        yield Sizes(case, server)
+
+
+def zoom_one_view(case):
+    """The size stays with the view on every page, and the other view on the site keeps its own."""
+    with sizes(case) as views:
+        app, other, log = case.app, case.other, {}
+        plain = views.open('plain', '/one')
+        own = views.open('own', '/one', zoom=100)
+        views.expect('own', 100)
+        views.set('own', 150)
+        log['first'] = views.expect('own', 150)
+        log['reload'] = views.go('own', '/one', 150, verb='reload')
+        log['new page'] = views.go('own', '/two', 150)
+        log['new site'] = views.go('own', '/three', 150, site=other)
+        for name, verb, path, site in (('back', 'back', '/two', None), ('back again', 'back', '/one', None),
+                                       ('forward', 'forward', '/two', None)):
+            log[name] = dict(views.go('own', path, 150, site=site, verb=verb), restored=own.evaluate('restored'))
+        # A page that the view left in another size.
+        views.set('own', 120)
+        log['back to a changed size'] = dict(views.go('own', '/one', 120, verb='back'), restored=own.evaluate('restored'))
+        views.set('own', 150)
+        gone = f'http://gone{case.secret}.localhost:{free_port()}/'
+        after = len(app.events)
+        app.send('load', 'own', url=gone)
+        failed(case, 'own', gone, after)
+        assert committed(case, 'own', gone)
+        log['error page'] = views.expect('own', 150)
+        views.go('own', '/one', 150)
+        own.send('Page.crash')
+        app.wait('crashed', 'own')
+        log['after a crash'] = views.go('own', '/one', 150, verb='reload')
+        # The app's own commands for the size.
+        app.ask('zoom-step', 'own', 'zoom-step', step=STEP_IN)
+        views.becomes('own', 175)
+        app.ask('zoom-step', 'own', 'zoom-step', step=STEP_RESET)
+        views.becomes('own', 100)
+        views.set('own', 150)
+        views.expect('plain', 100)
+        assert plain.evaluate('devicePixelRatio') == 1
+        assert not views.stored(), views.stored()
+    return log
+
+
+def zoom_before_first_page(case):
+    """A size set right after the view was created is that of its first picture."""
+    with sizes(case) as views:
+        seen = {}
+        for name, percent in (('large', 150), ('small', 50), ('untouched', 100)):
+            views.open(name, '/one', zoom=percent)
+            views.drawn(name, '/one', percent, 0)
+            seen[name] = views.expect(name, percent)
+    return seen
+
+
+def zoom_popup(case):
+    """A popup has the mode from its first picture on, and starts at the default size."""
+    with sizes(case) as views:
+        app, other, seen = case.app, case.other, {}
+        target = views.url('/two', other)
+        keeps = case.mode != 'stateless'
+        if keeps:  # The popup's site has a size of its own.
+            views.open('plain', '/two', site=other)
+            views.set('plain', 150)
+        opener = views.open('opener', '/one', zoom=120)
+        features = {'window.open': "window.open(URL)", 'noopener': "window.open(URL, '', 'noopener')",
+                    'link': "{ const a = document.createElement('a'); a.href = URL; a.target = '_blank';"
+                            " document.body.append(a); a.click() }"}
+
+        def popup(view, script, url=target):
+            after = len(app.events)
+            view.call('Runtime.evaluate', expression=script.replace('URL', json.dumps(url)), userGesture=True)
+            return app.wait('popup', view.view, after=after)['view']
+
+        for how, script in features.items():
+            name = popup(opener, script)
+            case.loaded(name, target)
+            views.drawn(name, '/two', 100, 0)
+            seen[how] = views.expect(name, 100)
+            views.set(name, 200)
+            views.go(name, '/one', 200)
+            views.expect('opener', 120)
+            if keeps:
+                views.expect('plain', 150)
+        # The opener is gone before the popup has a page.
+        for how in ('window.open', 'noopener'):
+            leaving = views.open(f'leaving-{how}', '/one', zoom=120)
+            views.server.held.clear()
+            views.server.release.clear()
+            held = views.url('/held', other)
+            name = popup(leaving, features[how], held)
+            assert views.server.held.wait(WAIT)
+            app.ask('close', leaving.view, 'closed')
+            views.server.release.set()
+            case.loaded(name, held)
+            views.drawn(name, '/held', 100, 0)
+            seen[f'{how}, opener gone'] = views.expect(name, 100)
+        # Without the mode a popup goes by its site, as always.
+        name = popup(views.open('ordinary', '/one'), features['window.open'])
+        case.loaded(name, target)
+        seen['without the mode'] = views.expect(name, 150 if keeps else 100)
+        assert views.stored() == ({other: 150} if case.mode == 'encrypted' else {}), views.stored()
+    return seen
+
+
+def zoom_off(case):
+    """Turned off, the sizes of the sites count again. They were kept all the time."""
+    with sizes(case) as views:
+        keeps = case.mode != 'stateless'
+        views.open('plain', '/one')
+        views.set('plain', 150)
+        views.open('own', '/one')
+        views.expect('own', 150 if keeps else 100)
+        case.app.ask('zoom-per-view', 'own', 'zoom-per-view', on=True)
+        views.becomes('own', 100)
+        views.set('own', 200)
+        views.expect('plain', 150)
+        case.app.ask('zoom-per-view', 'own', 'zoom-per-view', on=False)
+        views.becomes('own', 150 if keeps else 100)
+        views.go('own', '/two', 150 if keeps else 100)
+        views.expect('plain', 150)
+
+
+def zoom_default(case):
+    """A view without a size of its own follows the default, one with a size keeps it."""
+    with sizes(case) as views:
+        def default(percent):
+            assert case.app.ask('set-preference', 'context', 'set-preference', path='partition.default_zoom_level',
+                                value={'x': level(percent)})['ok']
+        for name in ('own', 'sized'):
+            views.open(name, '/one')
+        views.set('own', 150)
+        for name in ('own', 'sized'):
+            case.app.ask('zoom-per-view', name, 'zoom-per-view', on=True)
+            views.becomes(name, 100)
+        views.set('sized', 200)
+        default(120)
+        views.becomes('own', 120)
+        views.expect('own', 120)
+        views.expect('sized', 200)
+        views.go('own', '/two', 120)
+
+
+def zoom_by_site(case):
+    """Without the mode everything is as before."""
+    with sizes(case) as views:
+        keeps = case.mode != 'stateless'
+        views.open('first', '/one')
+        views.open('second', '/one')
+        views.set('second', 150)
+        if keeps:
+            views.becomes('first', 150)
+        else:
+            views.expect('first', 100)
+        # Stateless, the same page comes back in another size, and the old picture may still be shown.
+        views.go('second', '/one', 150 if keeps else 100, verb='reload', drawn=keeps)
+        views.go('second', '/two', 150 if keeps else 100)
+        views.go('second', '/three', 100, site=case.other)
+        assert views.stored() == ({case.site: 150} if case.mode == 'encrypted' else {}), views.stored()
+        if case.mode == 'encrypted':
+            Profile(case).reopen()
+            views.open('later', '/one')
+            views.expect('later', 150)
+
+
+def zoom_stores_nothing(case):
+    """The size of a view leaves the profile as it was, also once it was locked."""
+    with sizes(case) as views:
+        profile = Profile(case)
+        views.open('plain', '/one', site=case.other)
+        views.set('plain', 120)
+        views.open('own', '/one', zoom=100)
+        views.go('own', '/two', 100, site=case.other)
+        views.go('own', '/one', 100)
+
+        def kept():
+            return dict(visits=sorted(profile.visits()), sizes=views.stored(),
+                        named=names(profile.preferences(), case.site))
+        before = dict(kept(), preferences=profile.preferences())
+        views.set('own', 150)
+        after = dict(kept(), preferences=profile.preferences())
+        assert before == after, dict(before=before, after=after)
+        for path, site in (('/two', case.other), ('/one', None)):
+            views.go('own', path, 150, site=site)
+        assert kept() == {key: before[key] for key in kept()}, (before, kept())
+        profile.reopen()
+        assert kept() == {key: before[key] for key in kept()}, (before, kept())
+        views.open('later', '/one')
+        views.expect('later', 100)
+        views.open('later-own', '/one', zoom=100)
+        views.expect('later-own', 100)
+        views.open('later-other', '/one', site=case.other)
+        views.expect('later-other', 120)
+    return dict(sizes=before['sizes'], visits=before['visits'])
+
+
 ENCRYPTED = ('encrypted',)
 CASES = {  # Name: the check and the modes in which its situation exists.
     'find': (find, regular.MODES),
@@ -847,6 +1332,10 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'delete-while-downloading': (lambda case: deletion_while_downloading(case, False), ENCRYPTED),
     'delete-all-while-downloading': (lambda case: deletion_while_downloading(case, True), ENCRYPTED),
     'delete-all-leaves-the-app': (deletion_leaves_the_app, ENCRYPTED),
+    'app-page-alone': (app_page_alone, ENCRYPTED),
+    'app-page-same-host': (app_page_same_host, ENCRYPTED),
+    'app-page-with-an-origin': (app_page_with_an_origin, ENCRYPTED),
+    'app-page-of-a-file': (app_page_of_a_file, ENCRYPTED),
     'redirects': (redirects, ENCRYPTED),
     'download-address': (download_address, ENCRYPTED),
     'two-views': (two_views, ENCRYPTED),
@@ -854,6 +1343,13 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'next-page': (next_page, ENCRYPTED),
     'error-status': (error_status, ENCRYPTED),
     'failed-frame': (failed_frame, ENCRYPTED),
+    'zoom-one-view': (zoom_one_view, regular.MODES),
+    'zoom-before-first-page': (zoom_before_first_page, regular.MODES),
+    'zoom-popup': (zoom_popup, regular.MODES),
+    'zoom-off': (zoom_off, regular.MODES),
+    'zoom-default': (zoom_default, ENCRYPTED),
+    'zoom-by-site': (zoom_by_site, regular.MODES),
+    'zoom-stores-nothing': (zoom_stores_nothing, ENCRYPTED),
 }
 
 

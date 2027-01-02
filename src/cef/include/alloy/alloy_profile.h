@@ -389,10 +389,13 @@ class AlloyProfile : public virtual CefBaseRefCounted {
       CefRefPtr<AlloySiteRecordDetailsCallback> callback) = 0;
 
   ///
-  /// Delete the R16 record containing |site_url|. Browser UI only. True means
-  /// queued; only callback OK acknowledges completed deletion. The engine first
-  /// removes its wrapped key, then retires that site's documents/workers and
-  /// native grants, then unlinks opaque objects. Other records remain intact.
+  /// Delete everything that Alloy holds of the site of |site_url|, with or without
+  /// a record: the record, and what is kept in memory, such as cached answers,
+  /// HSTS entries and history. Browser UI only. True means queued; only callback OK
+  /// acknowledges completed deletion. The engine first removes the wrapped key of
+  /// the record, if there is one, then retires that site's documents/workers,
+  /// native grants and working state, then unlinks opaque objects. A first page
+  /// that is still loading ends too. Other sites remain intact.
   /// A locked or superseded operation completes CANCELLED, never against a new
   /// unlock generation. Wrong thread/missing callback returns false unqueued.
   ///
@@ -401,9 +404,12 @@ class AlloyProfile : public virtual CefBaseRefCounted {
                                 CefRefPtr<AlloyRecordDeletionCallback> callback) = 0;
 
   ///
-  /// Delete every site record in this profile through the same key-first/native
-  /// retirement lifecycle. Navigation admission remains open, but record creation
-  /// and writes are fenced until the set is empty and this callback returns.
+  /// Delete everything that Alloy holds of every site in this profile, with or
+  /// without a record, through the same key-first/native retirement lifecycle.
+  /// Requests and downloads that the app declared go on, except to a site with a
+  /// record, and so do pages of the app without one. Navigation admission remains
+  /// open, but record creation and writes are fenced until the set is empty and this
+  /// callback returns.
   /// Native preference mutations are also refused while their journal is fenced.
   /// Reentrant enumeration is ordered before fence release; later visits create
   /// fresh records. Profile-wide settings and key-source selection are preserved.

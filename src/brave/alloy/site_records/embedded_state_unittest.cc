@@ -113,6 +113,51 @@ TEST_F(EmbeddedStateTest, EverySiteLeavesPagesOfTheApp) {
   }
 }
 
+// A page of the app and a web site can have the same host and so the same state. It is the
+// web's as soon as a web page uses it.
+TEST_F(EmbeddedStateTest, AStateThatAWebOriginUsesIsTheWebs) {
+  url::ScopedSchemeRegistryForTests schemes;
+  url::AddStandardScheme("app", url::SCHEME_WITH_HOST);
+  const auto every = net::AlloyNetworkRecordTarget::EverySite();
+  const auto active = [](const scoped_refptr<EmbeddedState>& state) {
+    return state->Capability(StorePurpose::kDomStorage).active();
+  };
+  for (const bool app_first : {true, false}) {
+    SCOPED_TRACE(app_first);
+    EmbeddedStateRegistry registry(profile_, StorageMode::kEncrypted, Scope::kPerOuterSite, nullptr);
+    const GURL app("app://name/"), web("https://name/"), alone("app://alone/");
+    const auto first_party = [&](const GURL& url) {
+      return registry.ResolveFirstParty(url, url::Origin::Create(url)).first_party;
+    };
+    const auto shared = first_party(app_first ? app : web);
+    EXPECT_EQ(shared.generation(), first_party(app_first ? web : app).generation());
+    const auto only_app = first_party(alone);
+    auto publication = registry.BeginFirstPartyRetirement(every);
+    EXPECT_FALSE(shared.active()); EXPECT_TRUE(only_app.active());
+    std::move(publication).Run();
+    EXPECT_NE(shared.generation(), first_party(web).generation());
+
+    // The same in a frame of a page of the app.
+    Open(registry, tab_a_, "app://outer/");
+    const auto frame = Resolve(registry, tab_a_, app_first ? "app://name/" : "https://name/").temporary;
+    EXPECT_EQ(frame, Resolve(registry, tab_a_, app_first ? "https://name/" : "app://name/").temporary);
+    const auto frame_of_app = Resolve(registry, tab_a_, "app://alone/").temporary;
+    registry.Revoke(every);
+    EXPECT_FALSE(active(frame)); EXPECT_TRUE(active(frame_of_app));
+
+    // And around the frame: a page of the web on the same host makes the scope the web's.
+    Open(registry, tab_b_, "https://outer/");
+    EXPECT_EQ(frame_of_app, Resolve(registry, tab_b_, "app://alone/").temporary);
+    registry.CloseTab(tab_b_);
+    registry.Revoke(every);
+    EXPECT_FALSE(active(frame_of_app));
+    const auto later = Resolve(registry, tab_a_, "app://alone/").temporary;
+    ASSERT_TRUE(later);
+    registry.Revoke(every);
+    EXPECT_TRUE(active(later));
+  }
+}
+
 TEST_F(EmbeddedStateTest, NewContextCannotBypassSharedRecordRetirement) {
   bool retiring = true;
   EmbeddedStateRegistry registry(profile_, StorageMode::kEncrypted,

@@ -10,12 +10,14 @@
 #include <map>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "include/alloy/alloy_app_network.h"
 #include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_profile.h"
 #include "include/alloy/alloy_request_context.h"
+#include "include/alloy/alloy_view.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
@@ -117,7 +119,10 @@ class View final : public CefClient,
                    public CefRequestHandler,
                    public CefResourceRequestHandler {
  public:
-  explicit View(std::string name) : name_(std::move(name)) {}
+  // |zoom| is what the view gets before its first page: its own size from then on.
+  explicit View(std::string name, Fields zoom = nullptr)
+      // A copy, because the command is gone before the browser is there.
+      : name_(std::move(name)), zoom_(zoom ? zoom->Copy(false) : nullptr) {}
 
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
@@ -162,11 +167,51 @@ class View final : public CefClient,
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
     rect = CefRect(0, 0, 800, 600);
   }
-  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&,
-               const void*, int, int) override {}
+  // What is drawn in the corner: the colour and how far it goes to the right. A page
+  // with a mark there shows its size in every picture, also in the first one.
+  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&,
+               const void* buffer, int width, int height) override {
+    if (type != PET_VIEW || width < 1 || height < 4) return;
+    const auto* row = static_cast<const uint32_t*>(buffer) + 3 * width;
+    int end = 1;
+    while (end < width && row[end] == row[0]) ++end;
+    const std::pair<uint32_t, int> drawn(row[0] & 0xffffff, end);
+    if (drawn == drawn_) return;
+    drawn_ = drawn;
+    auto fields = Event("drawn", name_);
+    fields->SetInt("color", static_cast<int>(drawn.first));
+    fields->SetInt("width", end);
+    Emit(fields);
+  }
+
+  bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int id,
+                     const CefString& url, const CefString&, cef_window_open_disposition_t,
+                     bool, const CefPopupFeatures&, CefWindowInfo& info,
+                     CefRefPtr<CefClient>& client, CefBrowserSettings&,
+                     CefRefPtr<CefDictionaryValue>&, bool*) override {
+    const std::string name = name_ + "-popup-" + std::to_string(id);
+    CefRefPtr<View> popup = new View(name);
+    views[name] = popup;
+    client = popup;
+    info.SetAsWindowless(kNullWindowHandle);
+    info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+    auto fields = Event("popup", name_);
+    fields->SetString("view", name);
+    fields->SetString("url", url);
+    Emit(fields);
+    return false;
+  }
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus, int,
+                                 const CefString&) override {
+    Emit(Event("crashed", name_));
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
+    if (zoom_) {
+      EmitResult("zoom-per-view", name_, AlloySetZoomPerView(browser->GetHost(), true));
+      browser->GetHost()->SetZoomLevel(zoom_->GetDouble("level"));
+    }
     registrations.push_back(
         browser->GetHost()->AddDevToolsMessageObserver(new Inspector(name_)));
   }
@@ -177,6 +222,9 @@ class View final : public CefClient,
       views.erase(name);
       QuitWhenClosed();
     }));
+  }
+  void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
+    if (frame->IsMain()) drawn_ = {};  // So that each page tells of its first picture.
   }
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                  int status) override {
@@ -200,6 +248,8 @@ class View final : public CefClient,
 
  private:
   const std::string name_;
+  const Fields zoom_;
+  std::pair<uint32_t, int> drawn_;
   CefRefPtr<CefBrowser> browser_;
   IMPLEMENT_REFCOUNTING(View);
 };
@@ -297,17 +347,27 @@ class Details final : public AlloySiteRecordDetailsCallback {
   IMPLEMENT_REFCOUNTING(Details);
 };
 
-// Pages of the app itself, on schemes of its own. Only the first one has hosts, and so an
+// Pages of the app itself, on schemes of its own. All but the plain one have hosts, and so an
 // origin and a record.
 constexpr char kOwnScheme[] = "probe-app";
 constexpr char kPlainScheme[] = "probe-plain";
+constexpr char kPageScheme[] = "page";
+// What the app says at an address, if it was told. Otherwise the same short page everywhere.
+struct Answer {
+  std::string type = "text/html", body = "<!doctype html><title>own</title><p>own</p>";
+  CefResponse::HeaderMap headers;
+};
+std::map<std::string, Answer> answers;
+
 class OwnPage final : public CefResourceHandler {
  public:
+  explicit OwnPage(Answer answer) : answer_(std::move(answer)), body_(answer_.body) {}
   bool Open(CefRefPtr<CefRequest>, bool& handled, CefRefPtr<CefCallback>) override {
     return handled = true;
   }
   void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
-    response->SetMimeType("text/html");
+    response->SetHeaderMap(answer_.headers);
+    response->SetMimeType(answer_.type);
     response->SetStatus(200);
     length = body_.size();
   }
@@ -319,15 +379,17 @@ class OwnPage final : public CefResourceHandler {
   void Cancel() override {}
 
  private:
-  const std::string body_ = "<!doctype html><title>own</title><p>own</p>";
+  const Answer answer_;
+  const std::string& body_;
   size_t sent_ = 0;
   IMPLEMENT_REFCOUNTING(OwnPage);
 };
 class OwnPages final : public CefSchemeHandlerFactory {
  public:
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,
-                                       CefRefPtr<CefRequest>) override {
-    return new OwnPage;
+                                       CefRefPtr<CefRequest> request) override {
+    const auto found = answers.find(request->GetURL());
+    return new OwnPage(found == answers.end() ? Answer() : found->second);
   }
 
  private:
@@ -390,8 +452,8 @@ void CreateContext(const std::string& name, const std::string& mode,
 }
 
 void CreateView(const std::string& name, const Context& context,
-                const std::string& url) {
-  CefRefPtr<View> view = new View(name);
+                const std::string& url, Fields zoom) {
+  CefRefPtr<View> view = new View(name, zoom);
   views[name] = view;
   CefWindowInfo info;
   info.SetAsWindowless(kNullWindowHandle);
@@ -431,19 +493,33 @@ void Perform(const std::string& line) {
     contexts[name].profile->GetSiteRecordDetails(text("url"), new Details(name));
   } else if (verb == "preferences") {
     EmitPreferences(name);
+  } else if (verb == "set-preference") {
+    CefString error;
+    EmitResult("set-preference", name, contexts[name].request->SetPreference(
+        text("path"), command->GetValue("value")->Copy(), error));
   } else if (verb == "delete-all") {
     contexts[name].profile->DeleteAllSiteRecords(new Deleted(name));
   } else if (verb == "own-pages") {
     EmitResult("own-pages", name, contexts[name].request->RegisterSchemeHandlerFactory(
         kOwnScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
-        kPlainScheme, "", new OwnPages));
+        kPlainScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
+        kPageScheme, "", new OwnPages));
+  } else if (verb == "own-answer") {
+    Answer& answer = answers[text("url")];
+    answer.type = text("type");
+    answer.body = text("body");
+    auto headers = command->GetDictionary("headers");
+    CefDictionaryValue::KeyList keys;
+    headers->GetKeys(keys);
+    for (const auto& key : keys) answer.headers.emplace(key, headers->GetString(key));
+    EmitResult("own-answer", name, true);
   } else if (verb == "asset") {
     auto request = CefRequest::Create();
     request->SetURL(text("url"));
     requests[name] = AlloyCreateAppRequest(contexts[text("context")].request,
                                            ALLOY_APP_REQUEST_PURPOSE_EMBEDDER_ASSET, request, new Asset(name));
   } else if (verb == "view") {
-    CreateView(name, contexts[text("context")], text("url"));
+    CreateView(name, contexts[text("context")], text("url"), command->GetDictionary("zoom"));
   } else if (verb == "quit") {
     quitting = true;
     std::vector<CefRefPtr<CefBrowser>> open;
@@ -479,6 +555,21 @@ void Perform(const std::string& line) {
         browser->GetHost(), ALLOY_APP_REQUEST_PURPOSE_APP_DOWNLOAD, text("url"), ""));
   } else if (verb == "zoom") {
     browser->GetHost()->SetZoomLevel(command->GetDouble("level"));
+  } else if (verb == "zoom-per-view") {
+    EmitResult("zoom-per-view", name,
+               AlloySetZoomPerView(browser->GetHost(), command->GetBool("on")));
+  } else if (verb == "zoom-step") {
+    const auto step = static_cast<cef_zoom_command_t>(command->GetInt("step"));
+    EmitResult("zoom-step", name, browser->GetHost()->CanZoom(step));
+    browser->GetHost()->Zoom(step);
+  } else if (verb == "zoom-level") {
+    auto fields = Event("zoom-level", name);
+    fields->SetDouble("level", browser->GetHost()->GetZoomLevel());
+    Emit(fields);
+  } else if (verb == "back") {
+    browser->GoBack();
+  } else if (verb == "forward") {
+    browser->GoForward();
   } else if (verb == "close") {
     browser->GetHost()->CloseBrowser(true);
   } else {
@@ -493,6 +584,7 @@ class App final : public CefApp, public CefBrowserProcessHandler {
     registrar->AddCustomScheme(kOwnScheme, CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
                                                CEF_SCHEME_OPTION_CORS_ENABLED | CEF_SCHEME_OPTION_FETCH_ENABLED);
     registrar->AddCustomScheme(kPlainScheme, CEF_SCHEME_OPTION_NONE);
+    registrar->AddCustomScheme(kPageScheme, CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_CORS_ENABLED);
   }
   void OnContextInitialized() override { EmitResult("ready", "app", true); }
 

@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <map>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -150,6 +149,12 @@ bool EmbeddedStateRegistry::AnyOwns(const Targets& targets, const url::Origin& o
   return std::ranges::any_of(targets, [&](const auto& entry) { return entry.second.Owns(origin); });
 }
 
+void EmbeddedStateRegistry::AddUser(url::Origin& owner, const url::Origin& user) {
+  if (owner.opaque() || net::AlloyNetworkRecordTarget::EverySite().Owns(user)) {
+    owner = user;
+  }
+}
+
 EmbeddedStateRegistry::~EmbeddedStateRegistry() {
   Shutdown();
 }
@@ -286,12 +291,14 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::Resolve(
   if (created) {
     entry->second = std::make_unique<Entry>();
   }
+  AddUser(entry->second->outer, outer_origin);
   auto& owned = entry->second->sites[frame_site];
   auto& state = owned.state;
   if (!state || !state->Capability(StorePurpose::kDomStorage).active()) {
     state = base::MakeRefCounted<EmbeddedState>(profile_);
-    owned.origin = frame_origin;
+    owned.origin = url::Origin();
   }
+  AddUser(owned.origin, frame_origin);
   return {Backing::kTemporary, state};
 }
 
@@ -307,8 +314,8 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::ResolveFirstParty(
   }
   auto& owned = first_party_[site];
   auto& state = owned.state;
+  AddUser(owned.origin, origin);
   if (!state) {
-    owned.origin = origin;
     state = profile_settings_ ? base::MakeRefCounted<EmbeddedState>(*profile_settings_)
                               : base::MakeRefCounted<EmbeddedState>(profile_);
   }
@@ -350,19 +357,11 @@ void EmbeddedStateRegistry::Revoke(const net::AlloyNetworkRecordTarget& target) 
   });
   std::erase_if(pending_commits_,
                 [&](const auto& pending) { return target.Owns(pending.second.origin); });
-  // A scope goes with its outer site. Its key has only the name, which the tabs and the
-  // states in it know better.
-  std::set<std::string> outer_sites;
-  target.Match([&](const std::string& domain) { outer_sites.insert(domain); },
-               [&] {
-                 for (const auto& [key, entry] : scopes_) outer_sites.insert(key.outer_site);
-                 for (const auto& [tab, owner] : tabs_)
-                   if (!target.Owns(owner.origin)) outer_sites.erase(owner.site);
-               });
   std::erase_if(tabs_, [&](const auto& tab) { return target.Owns(tab.second.origin); });
   std::vector<scoped_refptr<EmbeddedState>> retired;
   for (auto scope = scopes_.begin(); scope != scopes_.end();) {
-    const bool whole = outer_sites.contains(scope->first.outer_site);
+    // A scope goes with its outer site.
+    const bool whole = target.Owns(scope->second->outer);
     if (whole) scope->second->keepalive.Stop();
     std::erase_if(scope->second->sites, [&](auto& entry) {
       if (!whole && !target.Owns(entry.second.origin)) return false;

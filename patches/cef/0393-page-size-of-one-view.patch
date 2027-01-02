@@ -1,0 +1,10 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1209,6 +1209,7 @@
+     "libcef/browser/alloy/alloy_clipboard_impl.cc",
+     "libcef/browser/alloy/alloy_status_impl.cc",
+     "libcef/browser/alloy/alloy_status_impl.h",
++    "libcef/browser/alloy/alloy_view_impl.cc",
+   ]
+   deps += [ "//chrome/browser/net" ]
+   if (enable_spellcheck) {

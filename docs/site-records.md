@@ -141,8 +141,11 @@ Every site means what the web serves. The step leaves:
 - proxy logins, the HSTS list that comes with the browser, and settings of the whole profile
 - files that the user has saved, other profiles, and contexts that are not of this one
 
-A page on a scheme of the app, or an internal one like `chrome://version`, can have a
-record of its own, as the list shows. It then ends with that record, like any other page.
+A page on a scheme of the app, or an internal one like `chrome://version`, gets a record
+of its own once it is shown, as the list shows, and it ends with that record like any
+other page. A page without an origin, for example because of `sandbox` in its
+`Content-Security-Policy`, never gets one. It stays open as it is, also if a web site
+has the same host, as `page://start/` and `http://start/`.
 A request of the app to a site that has a record ends with that record too.
 
 ## Honest deletion boundary

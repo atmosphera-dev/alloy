@@ -57,6 +57,7 @@ Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 - 0.3.5 and 0.3.6: `63c2e713a1f05b8e53a301d89c63b4744da9eaad`
 - 0.3.8 and 0.3.9: `99aca8fa557d29dcf6884415e3d8da6ea3a321e5`
 - 0.3.10: `f5ab3f29def44c914c0f201eb4356f393f15a97f`
+- 0.3.11: `537c2426f8d1a34613a1249df46c940d4248c94e`
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

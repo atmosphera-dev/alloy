@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
+#include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -44,10 +46,12 @@
 #include "chrome/browser/download/chrome_download_manager_delegate.h"
 #include "chrome/browser/download/download_core_service.h"
 #include "chrome/browser/download/download_core_service_factory.h"
+#include "components/download/public/common/download_item.h"
 #include "components/history/core/browser/history_service.h"
 #include "content/browser/notifications/platform_notification_context_impl.h"
 #include "content/browser/media/cdm_storage_manager.h"
 #include "media/media_buildflags.h"
+#include "content/public/browser/download_manager.h"
 #include "content/public/browser/notification_database_data.h"
 #include "content/public/test/mock_permission_manager.h"
 #include "content/test/mock_platform_notification_service.h"
@@ -858,7 +862,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetirementWithoutLoadedPartitionsCompl
   browser->ForEachLoadedStoragePartition([&](content::StoragePartition*) { ++loaded; });
   ASSERT_EQ(0u, loaded);
   base::test::TestFuture<bool> retired;
-  content::RetireAlloyFirstPartyStores(browser.get(), GURL("https://alpha.test/"), retired.GetCallback());
+  content::RetireAlloyFirstPartyStores(browser.get(), *net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   EXPECT_FALSE(retired.IsReady());
   EXPECT_TRUE(retired.Get());
 }
@@ -889,7 +893,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetirementAnswersWhenItsContextEndsFir
   for (const int tasks : {0, 1, 2, 4, 8, 16, 32}) {
     auto browser = browser_with_stores();
     base::test::TestFuture<bool> stores;
-    content::RetireAlloyFirstPartyStores(browser.get(), site, stores.GetCallback());
+    content::RetireAlloyFirstPartyStores(browser.get(), *net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site)), stores.GetCallback());
     for (int i = 0; i < tasks; ++i) {
       base::RunLoop turn;
       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, turn.QuitClosure());
@@ -916,7 +920,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetirementAnswersWhenItsContextEndsFir
     removing->GetBrowsingDataRemover()->SetWouldCompleteCallbackForTesting(working.GetRepeatingCallback());
     int answers = 0;
     base::test::TestFuture<void> answered;
-    content::RetireAlloyFirstPartyStores(removing.get(), site, base::BindLambdaForTesting([&](bool success) {
+    content::RetireAlloyFirstPartyStores(removing.get(), *net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site)), base::BindLambdaForTesting([&](bool success) {
       EXPECT_FALSE(success);
       ++answers;
       answered.SetValue();
@@ -965,9 +969,33 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyLoadedStoresUseStandaloneNativeOwnersh
   ASSERT_EQ(Profile::LifecycleState::kNotRegistered,
             native->lifecycle_state());
   ASSERT_TRUE(native->GetDefaultStoragePartition());
+  // Finished downloads. No page of these sites was ever shown.
+  auto* manager = native->GetDownloadManager();
+  uint32_t number = 0;
+  for (const auto& site : {"https://outer.test/file", "https://files.outer.test/file", "https://other.test/file"}) {
+    const GURL url(site);
+    manager->CreateDownloadItem(base::Uuid::GenerateRandomV4().AsLowercaseString(), ++number, base::FilePath("/saved"),
+        base::FilePath("/saved"), {url}, GURL(), native->GetDefaultStoragePartition()->GetConfig(), GURL(), GURL(),
+        std::nullopt, "", "", base::Time::Now(), base::Time::Now(), "", "", 1, 1, "",
+        download::DownloadItem::COMPLETE, download::DOWNLOAD_DANGER_TYPE_NOT_DANGEROUS,
+        download::DOWNLOAD_INTERRUPT_REASON_NONE, false, base::Time::Now(), false, {}, base::FilePath());
+  }
+  const auto entries = [&] {
+    content::DownloadManager::DownloadVector all;
+    manager->GetAllDownloads(&all);
+    std::multiset<std::string> hosts;
+    for (const auto& item : all) hosts.insert(item->GetURL().GetHost());
+    return hosts;
+  };
+  ASSERT_EQ((std::multiset<std::string>{"files.outer.test", "other.test", "outer.test"}), entries());
   base::test::TestFuture<bool> retired;
-  content::RetireAlloyFirstPartyStores(native.get(), GURL("https://outer.test/"), retired.GetCallback());
+  content::RetireAlloyFirstPartyStores(native.get(), *net::AlloyNetworkRecordTarget::FromCanonicalDomain("outer.test"), retired.GetCallback());
   EXPECT_TRUE(retired.Get());
+  EXPECT_EQ(std::multiset<std::string>{"other.test"}, entries());
+  base::test::TestFuture<bool> every;
+  content::RetireAlloyFirstPartyStores(native.get(), net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  EXPECT_TRUE(every.Get());
+  EXPECT_TRUE(entries().empty());
 }
 
 TEST_F(NativeEmbeddedStateTest, FirstPartyMediaIdentityEndsWithRecordNotProfile) {
@@ -987,7 +1015,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyMediaIdentityEndsWithRecordNotProfile)
   content::GetMediaDeviceSaltAndOrigin(alpha->GetGlobalId(), identity.GetCallback());
   const auto held = identity.Take();
   ASSERT_TRUE(held.HasStorageAdmission());
-  auto publication = content::BeginAlloyFirstPartyRetirement(*child_, GURL("https://outer.test/"));
+  auto publication = content::BeginAlloyFirstPartyRetirement(*child_, *net::AlloyNetworkRecordTarget::FromCanonicalDomain("outer.test"));
   EXPECT_FALSE(held.HasStorageAdmission());
   EXPECT_EQ(nullptr, MediaDeviceSaltServiceFactory::GetForFrame(alpha));
   EXPECT_EQ(b, native_salt(beta));
@@ -1020,7 +1048,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetainedCdmFilesEndWithRecord) {
   ASSERT_EQ(media::mojom::CdmStorage::Status::kSuccess, pending.Get<0>());
   mojo::AssociatedRemote<media::mojom::CdmFile> file(std::move(std::get<1>(pending.Take())));
   base::test::TestFuture<bool> retired;
-  manager.RetireAlloyRecord("alpha.test", retired.GetCallback());
+  manager.RetireAlloyRecord(*net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get());
   old.FlushForTesting();
   EXPECT_FALSE(old.is_connected());
@@ -1037,6 +1065,14 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetainedCdmFilesEndWithRecord) {
     ASSERT_TRUE(value);
     EXPECT_EQ(key == b ? std::vector<uint8_t>({1, 2, 3}) : std::vector<uint8_t>(), *value);
   }
+  base::test::TestFuture<bool> every;
+  manager.RetireAlloyRecord(net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  ASSERT_TRUE(every.Get());
+  base::test::TestFuture<std::optional<std::vector<uint8_t>>> left;
+  manager.ReadFile(b, type, "value", left.GetCallback());
+  EXPECT_EQ(std::vector<uint8_t>(), left.Get().value_or(std::vector<uint8_t>{1}));
+  other.FlushForTesting();
+  EXPECT_FALSE(other.is_connected());
 }
 #endif
 
@@ -1077,7 +1113,7 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyNotificationsRetireWithoutDeletingOthe
   };
   ASSERT_EQ(1u, read(a).size()); ASSERT_EQ(1u, read(b).size());
   base::test::TestFuture<bool, size_t> retired;
-  context->RetireAlloyRecord("alpha.test", retired.GetCallback());
+  context->RetireAlloyRecord(*net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get<0>());
   EXPECT_EQ(1u, retired.Get<1>());
   EXPECT_TRUE(read(a).empty());
@@ -1088,6 +1124,10 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyNotificationsRetireWithoutDeletingOthe
   displayed->GetDisplayedNotifications(visible.GetCallback());
   EXPECT_FALSE(visible.Get<0>().contains(alpha));
   EXPECT_TRUE(visible.Get<0>().contains(beta));
+  base::test::TestFuture<bool, size_t> every;
+  context->RetireAlloyRecord(net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  EXPECT_TRUE(every.Get<0>()); EXPECT_EQ(1u, every.Get<1>());
+  EXPECT_TRUE(read(b).empty());
   context->Shutdown(); context.reset();
   task_environment()->RunUntilIdle();
 }
@@ -1269,9 +1309,9 @@ TEST_F(NativeEmbeddedStateTest,
       content::GetAlloyEmbeddedStateForDocument(alpha_a)
           .temporary->Capability(StorePurpose::kDomStorage)
           .generation();
-  content::RevokeAlloyEmbeddedSite(
-      *child_, GURL("https://different.alpha.test/"),
-      url::Origin::Create(GURL("https://different.alpha.test/")));
+  content::RevokeAlloyEmbeddedState(
+      *child_, *net::AlloyNetworkRecordTarget::FromPrincipal(
+          GURL("https://different.alpha.test/"), url::Origin::Create(GURL("https://different.alpha.test/"))));
   a.FlushForTesting();
   b.FlushForTesting();
   EXPECT_FALSE(a.is_connected());
@@ -1305,9 +1345,9 @@ TEST_F(NativeOuterEmbeddedStateTest,
   const auto old_nonce = *old->GetStorageKey().nonce();
   // No data binding to this document is needed before deletion. Late first use
   // must not borrow the new site's generation from the still-live outer jar.
-  content::RevokeAlloyEmbeddedSite(
-      *child_, GURL("https://alpha.test/"),
-      url::Origin::Create(GURL("https://alpha.test/")));
+  content::RevokeAlloyEmbeddedState(
+      *child_, *net::AlloyNetworkRecordTarget::FromPrincipal(
+          GURL("https://alpha.test/"), url::Origin::Create(GURL("https://alpha.test/"))));
   auto* fresh = Embed(second_.get(), "https://alpha.test/fresh");
   auto owner = content::GetAlloyEmbeddedStateForDocument(fresh);
   ASSERT_TRUE(owner.temporary);
@@ -1366,9 +1406,9 @@ TEST_F(NativeListedEmbeddedStateTest,
   // The navigation selected a temporary principal. Before its first data bind,
   // revoke that site and change the explicit native policy projection.
   listed_->data = true;
-  content::RevokeAlloyEmbeddedSite(
-      *child_, GURL("https://embedded.test/"),
-      url::Origin::Create(GURL("https://embedded.test/")));
+  content::RevokeAlloyEmbeddedState(
+      *child_, *net::AlloyNetworkRecordTarget::FromPrincipal(
+          GURL("https://embedded.test/"), url::Origin::Create(GURL("https://embedded.test/"))));
   // A legitimate new top-level visit creates the replacement real values. The
   // retired embedded document must not acquire that new generation's store.
   auto real_contents =
@@ -1614,9 +1654,9 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
 
 TEST_F(NativeDiskEmbeddedLocalStorageTest,
        UnusedSiteRevocationDoesNotFreezeScopeOption) {
-  content::RevokeAlloyEmbeddedSite(
-      *profile(), GURL("https://alpha.test/"),
-      url::Origin::Create(GURL("https://alpha.test/")));
+  content::RevokeAlloyEmbeddedState(
+      *profile(), *net::AlloyNetworkRecordTarget::FromPrincipal(
+          GURL("https://alpha.test/"), url::Origin::Create(GURL("https://alpha.test/"))));
   EXPECT_TRUE(
       content::ConfigureAlloyEmbeddedStateScope(*profile(), Scope::kPerTab));
 }
@@ -1624,7 +1664,7 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
 TEST_F(NativeDiskEmbeddedLocalStorageTest,
        UnusedFirstPartyRetirementKeepsConfigurationAndAdmission) {
   auto publication = content::BeginAlloyFirstPartyRetirement(
-      *profile(), GURL("https://alpha.test/"));
+      *profile(), *net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"));
   ASSERT_TRUE(publication);
   EXPECT_TRUE(content::ConfigureAlloyEmbeddedStateScope(*profile(), Scope::kPerTab));
   EXPECT_TRUE(content::ConfigureAlloyEmbeddedFirstPartyPolicy(*profile(),
@@ -5526,7 +5566,7 @@ TEST_F(NativeDiskEmbeddedCodeCacheTest,
       mojo_base::BigBuffer(base::as_byte_span(bytes)));
   ASSERT_TRUE(Export(host, Type::kJavascript));
   EXPECT_EQ(Read(reader, base::as_byte_span(key)).bytes, bytes);
-  auto publication = content::BeginAlloyFirstPartyRetirement(*profile(), site);
+  auto publication = content::BeginAlloyFirstPartyRetirement(*profile(), *net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site)));
   ASSERT_TRUE(publication);
   auto retired = Read(reader, base::as_byte_span(key));
   EXPECT_FALSE(retired.operational);
@@ -6381,7 +6421,7 @@ TEST_F(NativeDiskEmbeddedOriginTrialsTest, FirstPartyPersistentTrialEndsWithReco
   ASSERT_TRUE(held && held->IsStateAdmissionOpen());
   ASSERT_TRUE(persisted(held));
   auto old_host = Bind(frame);
-  auto publication = content::BeginAlloyFirstPartyRetirement(*child, enabled);
+  auto publication = content::BeginAlloyFirstPartyRetirement(*child, *net::AlloyNetworkRecordTarget::FromPrincipal(enabled, url::Origin::Create(enabled)));
   EXPECT_FALSE(held->IsStateAdmissionOpen());
   EXPECT_FALSE(persisted(held));
   Script(old_host, kToken);
@@ -6548,13 +6588,22 @@ TEST_F(NativeDiskEmbeddedFaviconTest, FirstPartyHistoryAndFaviconMappingsRetireT
   ASSERT_TRUE(read_icon(a).is_valid()); ASSERT_TRUE(read_icon(b).is_valid());
   ASSERT_FALSE(read(unvisited)); ASSERT_TRUE(read_icon(unvisited).is_valid());
   base::test::TestFuture<bool> retired;
-  history_service->RetireAlloyRecord("alpha.test", retired.GetCallback());
+  history_service->RetireAlloyRecord(*net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get());
   EXPECT_FALSE(read(a)); EXPECT_TRUE(read(b));
   EXPECT_FALSE(read_icon(a).is_valid());
   EXPECT_FALSE(read_icon(unvisited).is_valid());
   const auto kept = read_icon(b);
   EXPECT_TRUE(kept.is_valid()); EXPECT_EQ(icon, kept.icon_url);
+  // Every site is not a local page.
+  const GURL own("file:///home/page.html");
+  history_service->AddPageWithDetails(own, u"own", 1, 0, base::Time::Now(), false,
+                                      history::VisitSource::SOURCE_BROWSED);
+  ASSERT_TRUE(read(own));
+  base::test::TestFuture<bool> every;
+  history_service->RetireAlloyRecord(net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  ASSERT_TRUE(every.Get());
+  EXPECT_FALSE(read(b)); EXPECT_FALSE(read_icon(b).is_valid()); EXPECT_TRUE(read(own));
 }
 
 }  // namespace

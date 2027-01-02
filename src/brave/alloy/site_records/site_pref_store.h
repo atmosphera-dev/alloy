@@ -16,6 +16,7 @@
 #include "brave/alloy/site_records/native_pref_view.h"
 #include "base/threading/sequence_bound.h"
 #include "base/memory/weak_ptr.h"
+#include "net/base/alloy_network_record_target.h"
 
 namespace alloy::site_records {
 class NativePrefView;
@@ -106,6 +107,8 @@ class SitePrefStore final : public NativePrefSource {
   // Shared admission for context-wide native working state. A context created
   // during R13 must observe the same closed record as existing contexts.
   bool RecordWorkingStateAdmitted(std::string_view domain) const;
+  // The same for a page or a store of this origin, also while every site is cleaned.
+  bool WorkingStateAdmitted(const url::Origin& origin) const;
   // Key + references publish first; revoke/drain every old native access before
   // preference observers or the final deletion acknowledgement (R13/R4).
   FileStatus DeleteSite(const GURL& site, std::function<void()> teardown,
@@ -121,7 +124,7 @@ class SitePrefStore final : public NativePrefSource {
   // One queue operation, with a coordinator fence held through every native
   // barrier and the completion callback. Reentrant reads precede fence release.
   void DeleteAllSitesWithTeardownAsync(
-      base::RepeatingCallback<void(GURL, Completion)> teardown,
+      base::RepeatingCallback<void(const net::AlloyNetworkRecordTarget&, Completion)> teardown,
       base::OnceCallback<void(FileStatus, RecordDeletion)> completion);
   // Whoever refuses a site until it is deleted admits it again in |admit|. That runs once new
   // records of the deleted sites can be opened, and the deletion is answered after |admit| has
@@ -159,6 +162,7 @@ class SitePrefStore final : public NativePrefSource {
   void Pump();
   void Complete(std::unique_ptr<Request> request, bool from_backend, State state);
   void Retired(std::unique_ptr<Request> request, State state);
+  void RetireEverySite(std::unique_ptr<Request> request, State state);
   void FinishRetirement(std::unique_ptr<Request> request, base::UnguessableToken ticket,
                         FileStatus teardown_status);
   void Finished(std::unique_ptr<Request> request, State state);
@@ -213,6 +217,7 @@ class SitePrefStore final : public NativePrefSource {
   bool deleting_all_ = false;
   bool in_teardown_ = false;
   std::string retiring_record_;
+  bool retiring_every_site_ = false;
   std::set<std::string> retirement_notifications_;
   std::vector<base::OnceClosure> native_retirement_publications_;
   uint64_t mutation_ = 0;

@@ -25,6 +25,8 @@ struct NativeNetworkOwner {
   const net::NetworkAnonymizationKey& network_key;
   const url::Origin& initiator;
   const net::IsolationInfo* isolation_info;
+  // From the browser process and for a purpose of the app itself.
+  bool app_declared = false;
 };
 using NativeNetworkOwnerMatcher =
     base::RepeatingCallback<bool(const NativeNetworkOwner&)>;

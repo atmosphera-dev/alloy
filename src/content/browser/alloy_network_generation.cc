@@ -22,6 +22,7 @@
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+#include "services/network/public/cpp/alloy_retirement_target.h"
 #include "services/network/public/mojom/cert_verifier_service_updater.mojom.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/url_loader.mojom.h"
@@ -170,7 +171,7 @@ class NetworkServiceRetirement final
                                          base::WrapRefCounted(this)));
     for (size_t i = 0; i < originals.size(); ++i) {
       originals[i]->PrepareAlloyNetworkServiceRetirement(
-          target.domain(), endpoints_[i].BindNewPipeAndPassReceiver(),
+          network::ToAlloyRetirementTarget(target), endpoints_[i].BindNewPipeAndPassReceiver(),
           mojo::WrapCallbackWithDefaultInvokeIfNotRun(
               base::BindOnce(&NetworkServiceRetirement::OnPrepared,
                              base::WrapRefCounted(this), all_prepared),

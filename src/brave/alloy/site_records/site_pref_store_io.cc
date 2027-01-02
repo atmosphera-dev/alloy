@@ -810,8 +810,19 @@ FileStatus SitePrefStore::RetireSite(const GURL& site, base::UnguessableToken* t
                                      const RecordInfo* expected) {
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
   if (Domain(site).empty()) return FileStatus::kInvalid;
+  const auto origin = url::Origin::Create(site);
   RecordInfo record;
-  const auto status = files_->ResolveRecord(site, url::Origin::Create(site), false, &record);
+  auto status = files_->ResolveRecord(site, origin, false, &record);
+  if (status == FileStatus::kNotFound && !expected) {
+    // What Alloy holds of a site is more than its record, so this is a deletion as well.
+    status = RetireStored(Domain(site), [&](base::span<const SettingsReplacement> changed,
+                                            base::UnguessableToken* retired) {
+      return files_->RetireSiteWithoutRecord(site, origin, changed, retired);
+    }, FileStatus::kExists, ticket);
+    if (status != FileStatus::kExists) return status;
+    // It got its first record just now.
+    status = files_->ResolveRecord(site, origin, false, &record);
+  }
   if (status != FileStatus::kOk) return status;
   if (expected && record.id != expected->id) return FileStatus::kBusy;
   return RetireSelectedRecord(record, ticket,
@@ -835,22 +846,24 @@ FileStatus SitePrefStore::RetireRecord(const RecordInfo& expected,
 
 FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
     base::UnguessableToken* ticket, std::optional<int64_t> unchanged_visit) {
+  return RetireStored(record.domain, [&](base::span<const SettingsReplacement> changed,
+                                         base::UnguessableToken* retired) {
+    return files_->RetireRecordWithSettings(record.id, changed, retired, unchanged_visit);
+  }, unchanged_visit ? FileStatus::kNotFound : FileStatus::kOk, ticket);
+}
+
+FileStatus SitePrefStore::RetireStored(const std::string& owner, Retire retire,
+                                       FileStatus harmless, base::UnguessableToken* ticket) {
   scoped_refptr<SitePrefStore> keep_alive(this);
-  const auto& owner = record.domain;
   const auto principal = RecordPrincipalForHost(owner);
   if (principal.is_empty() || Domain(principal) != owner) return FileStatus::kInvalid;
   PrefValueMap retained;
   base::UnguessableToken retired;
   const auto status = Publish(values_, owner, &retained,
       [&](base::span<const SettingsReplacement> changed) {
-        return retired.is_empty()
-            ? files_->RetireRecordWithSettings(record.id, changed, &retired, unchanged_visit)
-            : files_->ReplaceSettings(changed);
+        return retired.is_empty() ? retire(changed, &retired) : files_->ReplaceSettings(changed);
       });
-  if (retired.is_empty()) {
-    if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
-    return Fail(status);
-  }
+  if (retired.is_empty()) return status == harmless ? status : Fail(status);
   *ticket = retired;
   capabilities_.erase(owner);
   persisted_.erase(owner);

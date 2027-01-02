@@ -548,6 +548,19 @@ python3 repo/tools/regular_devtools_probe.py --sdk sdk/alloy-0.2.0-linux-x64 \
     --evidence evidence/regular-devtools-sdk
 ```
 
+`regular_page_probe.py` uses the same app and options for pages of regular views.
+Find in page has to bring a match far down into view, also in a frame of another
+site. Pages that failed have to leave no site record: no such name, a refused
+connection, a bad certificate, a request the app refused, an error status without
+a page. Sites that were there before keep their record, date and noise token.
+Deleting one site or all has to clear what Alloy remembers in memory too, also of sites
+without a record, and to leave the app's own requests and pages.
+
+```sh
+python3 repo/tools/regular_page_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/regular-pages
+```
+
 `portal_probe.py -- COMMAND` runs a browser command on a private session bus and
 fails if it asks the desktop portals for a proxy or for the network state:
 

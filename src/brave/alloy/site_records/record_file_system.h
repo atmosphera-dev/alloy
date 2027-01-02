@@ -214,6 +214,11 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   FileStatus RetireRecordWithSettings(base::UnguessableToken record,
       base::span<const SettingsReplacement> replacements, base::UnguessableToken* ticket,
       std::optional<int64_t> unchanged_visit = std::nullopt);
+  // The same for a site that has no record: it gets none until FinishRecordDeletion, so
+  // that what native owners hold of it can go meanwhile. kExists if it has one.
+  FileStatus RetireSiteWithoutRecord(const GURL& browser_owned_url,
+      const url::Origin& browser_owned_origin,
+      base::span<const SettingsReplacement> replacements, base::UnguessableToken* ticket);
   FileStatus FinishRecordDeletion(base::UnguessableToken ticket, RecordDeletion* result);
 
   FileStatus OpenFile(const RecordCapability& capability,

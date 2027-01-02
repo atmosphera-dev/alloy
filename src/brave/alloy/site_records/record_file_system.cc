@@ -1894,6 +1894,32 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
   return FileStatus::kOk;
 }
 
+FileStatus RecordFileSystem::RetireSiteWithoutRecord(
+    const GURL& url, const url::Origin& origin,
+    base::span<const SettingsReplacement> replacements, base::UnguessableToken* ticket) {
+  if (!ticket) return FileStatus::kInvalid;
+  std::lock_guard lock(impl_->mutex.urgent());
+  auto status = impl_->Admission();
+  if (status != FileStatus::kOk) return status;
+  const auto domain = RecordDomainForPrincipal(url, origin);
+  if (domain.empty()) return FileStatus::kInvalid;
+  const auto directory = KeyedName(impl_->lookup_key, base::as_byte_span(domain));
+  if (impl_->deleting.contains(directory)) return FileStatus::kBusy;
+  for (const auto& [id, record] : impl_->records)
+    if (record->info.directory == directory) return FileStatus::kExists;
+  Impl::Record* at = nullptr;
+  status = impl_->StageSettings(replacements, &at);
+  if (status != FileStatus::kOk) return impl_->Observe(status, at);
+  if (!replacements.empty()) {
+    status = impl_->Commit(/*retiring_key=*/false, FileStatus::kCommitUncertain);
+    if (status != FileStatus::kOk) return status;
+  }
+  impl_->deleting.insert(directory);
+  *ticket = base::UnguessableToken::Create();
+  impl_->pending_deletions.emplace(*ticket, directory);
+  return FileStatus::kOk;
+}
+
 FileStatus RecordFileSystem::FinishRecordDeletion(base::UnguessableToken ticket,
                                                   RecordDeletion* result) {
   if (!result) return FileStatus::kInvalid;

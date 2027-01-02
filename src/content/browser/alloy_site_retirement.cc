@@ -23,6 +23,8 @@
 #include "content/browser/notifications/platform_notification_context_impl.h"
 #include "content/browser/media/cdm_storage_manager.h"
 #include "media/media_buildflags.h"
+#include "components/download/public/common/download_item_impl.h"
+#include "content/public/browser/download_manager.h"
 #include "content/browser/renderer_host/frame_tree.h"
 #include "content/browser/renderer_host/frame_tree_node.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
@@ -38,6 +40,8 @@
 #include "content/public/browser/browsing_data_filter_builder.h"
 #include "content/public/browser/browsing_data_remover.h"
 #include "net/base/alloy_network_record_target.h"
+#include "net/base/alloy_traffic_class.h"
+#include "services/network/public/cpp/alloy_retirement_target.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "services/network/public/mojom/network_context.mojom.h"
 #include "storage/browser/quota/quota_manager.h"
@@ -66,9 +70,9 @@ class ContextWatch final : public base::SupportsUserData::Data {
 
 class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
  public:
-  FirstPartyStoresRetirement(BrowserContext* context, std::string domain,
+  FirstPartyStoresRetirement(BrowserContext* context, net::AlloyNetworkRecordTarget target,
                              base::OnceCallback<void(bool)> done)
-      : context_(context->GetWeakPtr()), domain_(std::move(domain)), done_(std::move(done)) {}
+      : context_(context->GetWeakPtr()), target_(std::move(target)), done_(std::move(done)) {}
   void Start(BrowserContext* context) {
     ContextWatch::Add(*context, this, base::BindOnce(
         &FirstPartyStoresRetirement::ContextEnded, weak_factory_.GetWeakPtr()));
@@ -78,12 +82,12 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
       if (auto* cdm = static_cast<CdmStorageManager*>(impl->GetCdmStorageDataModel())) {
         ++pending_;
-        cdm->RetireAlloyRecord(domain_, Reply());
+        cdm->RetireAlloyRecord(target_, Reply());
       }
 #endif
       if (auto* notifications = impl->GetPlatformNotificationContext()) {
         ++pending_;
-        notifications->RetireAlloyRecord(domain_, base::BindOnce(
+        notifications->RetireAlloyRecord(target_, base::BindOnce(
             [](base::OnceCallback<void(bool)> reply, bool success, size_t) {
               std::move(reply).Run(success);
             }, Reply()));
@@ -91,7 +95,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
       impl->ForEachNetworkContext([&](network::mojom::NetworkContext* network,
                                      cert_verifier::mojom::CertVerifierServiceUpdater*) {
         ++pending_;
-        network->RetireAlloyRecordData(domain_, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        network->RetireAlloyRecordData(network::ToAlloyRetirementTarget(target_), mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
                            weak_factory_.GetWeakPtr()), false));
       });
@@ -135,7 +139,6 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
       // instead checks the actual force-close/delete result for every bucket.
       ++pending_;
       scoped_refptr<storage::QuotaManager> quota = impl->GetQuotaManager();
-      auto target = *net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain_);
       auto remove_buckets = base::BindPostTask(GetIOThreadTaskRunner({}), base::BindOnce(
           [](scoped_refptr<storage::QuotaManager> quota,
              net::AlloyNetworkRecordTarget target, base::OnceCallback<void(bool)> done) {
@@ -160,7 +163,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
                             std::move(removed).Run();
                           }, success, removed));
                 }, quota, target, std::move(done)));
-          }, quota, target, Reply()));
+          }, quota, target_, Reply()));
       // A closed page can still have a request for its bucket on the IndexedDB pipe.
       // The answer on the same pipe proves that the quota manager was asked before
       // the list below is made, so no bucket is created after it.
@@ -170,7 +173,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
     NativeDone(true);
   }
   bool Owns(const blink::StorageKey& key) const {
-    return net::AlloyRecordDomainForPrincipal(key.origin().GetURL(), key.origin()) == domain_;
+    return target_.Owns(key.origin());
   }
   base::OnceCallback<void(bool)> Reply() {
     return base::BindPostTask(GetUIThreadTaskRunner({}), base::BindOnce(
@@ -191,18 +194,55 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
     remover_ = context->GetBrowsingDataRemover();
     remover_->AddObserver(this);
     for (const auto& partition : partitions_) {
-      auto filter = BrowsingDataFilterBuilder::Create(
-          BrowsingDataFilterBuilder::Mode::kDelete);
-      filter->AddRegisterableDomain(domain_);
+      auto filter = Filter(*context);
       if (!partition.is_default()) filter->SetStoragePartitionConfig(partition);
-      const uint64_t downloads = partition.is_default()
-          ? BrowsingDataRemover::DATA_TYPE_DOWNLOADS : 0;
+      const uint64_t downloads = target_.Match(
+          [&](const std::string&) -> uint64_t {
+            return partition.is_default() ? BrowsingDataRemover::DATA_TYPE_DOWNLOADS : 0;
+          },
+          [&]() -> uint64_t {
+            if (partition.is_default()) RemoveDownloadEntries(*context);
+            return 0;
+          });
       remover_->RemoveWithFilterAndReply(base::Time(), base::Time::Max(),
           BrowsingDataRemover::DATA_TYPE_DOM_STORAGE |
               BrowsingDataRemover::DATA_TYPE_CACHE | downloads,
           BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB |
               BrowsingDataRemover::ORIGIN_TYPE_PROTECTED_WEB,
           std::move(filter), this);
+    }
+  }
+  std::unique_ptr<BrowsingDataFilterBuilder> Filter(BrowserContext& context) const {
+    return target_.Match(
+        [](const std::string& domain) {
+          auto filter = BrowsingDataFilterBuilder::Create(BrowsingDataFilterBuilder::Mode::kDelete);
+          filter->AddRegisterableDomain(domain);
+          return filter;
+        },
+        [&] {
+          // Everything but what pages of the app itself have.
+          auto filter = BrowsingDataFilterBuilder::Create(BrowsingDataFilterBuilder::Mode::kPreserve);
+          for (const auto& page : WebContentsImpl::GetAllWebContents()) {
+            if (page->GetBrowserContext() != &context) continue;
+            page->ForEachRenderFrameHost([&](RenderFrameHost* frame) {
+              const auto& origin = frame->GetLastCommittedOrigin();
+              if (!origin.opaque() && !target_.Owns(origin)) filter->AddOrigin(origin);
+            });
+          }
+          return filter;
+        });
+  }
+  // As Chromium does it for one site, which ends no download that runs and deletes no
+  // finished file. A download of the app itself keeps its entry, or it could not go on.
+  void RemoveDownloadEntries(BrowserContext& context) const {
+    DownloadManager::DownloadVector entries;
+    context.GetDownloadManager()->GetAllDownloads(&entries);
+    for (const auto& entry : entries) {
+      auto* item = static_cast<download::DownloadItemImpl*>(entry.get());
+      if (item->GetState() != download::DownloadItem::IN_PROGRESS &&
+          !net::IsAlloyAppDownloadOwner(item->alloy_download_owner()) &&
+          target_.Owns(url::Origin::Create(item->GetURL())))
+        item->Remove();
     }
   }
   // Also comes, with a failure, from the remover's destructor.
@@ -231,7 +271,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
  private:
   const base::WeakPtr<BrowserContext> context_;
   raw_ptr<BrowsingDataRemover> remover_ = nullptr;
-  const std::string domain_;
+  const net::AlloyNetworkRecordTarget target_;
   base::OnceCallback<void(bool)> done_;
   std::vector<StoragePartitionConfig> partitions_;
   size_t pending_ = 1;
@@ -495,13 +535,12 @@ BrowserContext* LivingAlloyContext(const base::WeakPtr<BrowserContext>& context)
              : nullptr;
 }
 
-void RetireAlloyFirstPartyStores(BrowserContext* context, const GURL& site,
+void RetireAlloyFirstPartyStores(BrowserContext* context,
+                                 const net::AlloyNetworkRecordTarget& target,
                                  base::OnceCallback<void(bool)> done) {
-  const auto target = net::AlloyNetworkRecordTarget::FromPrincipal(
-      site, url::Origin::Create(site));
-  CHECK(context); CHECK(target); CHECK(done);
+  CHECK(context); CHECK(done);
   // Self-owned until every asked store has answered or the context has ended.
-  auto* retirement = new FirstPartyStoresRetirement(context, target->domain(), std::move(done));
+  auto* retirement = new FirstPartyStoresRetirement(context, target, std::move(done));
   retirement->Start(context);
 }
 

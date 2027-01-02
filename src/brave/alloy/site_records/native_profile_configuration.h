@@ -14,6 +14,7 @@
 #include "brave/alloy/site_records/record_capability.h"
 #include "components/keyed_service/core/service_creation_gate.h"
 #include "components/prefs/persistent_pref_store.h"
+#include "url/origin.h"
 
 namespace alloy::site_records {
 
@@ -29,7 +30,7 @@ class NativeProfileConfiguration final {
     scoped_refptr<PersistentPrefStore> prefs;
     // Answers for the UI-owned life of the context, never for the files.
     base::RepeatingCallback<bool()> admitted;
-    base::RepeatingCallback<bool(std::string_view)> record_working_state_admitted;
+    base::RepeatingCallback<bool(const url::Origin&)> record_working_state_admitted;
     base::OnceCallback<bool(base::OnceClosure)> begin_construction;
     base::RepeatingClosure construction_finished;
     base::OnceClosure finish_teardown;
@@ -64,7 +65,7 @@ class NativeProfileConfiguration final {
   std::vector<std::string> refused_sites() const;
   bool RefusesSite(const url::Origin& origin) const;
   void RefusedDocumentArrived(const url::Origin& origin) const;
-  base::RepeatingCallback<bool(std::string_view)> record_working_state_admission() const {
+  base::RepeatingCallback<bool(const url::Origin&)> record_working_state_admission() const {
     return bindings_.record_working_state_admitted;
   }
   bool BeginConstruction();

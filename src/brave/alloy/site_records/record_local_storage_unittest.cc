@@ -904,7 +904,7 @@ TEST_F(RecordLocalStorageRoutingTest, RetiringASiteEndsItsStorageAndGivesNoneUnt
   ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(site, url::Origin::Create(site), false, &record));
   RecordDeletion deletion;
   ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
-  auto publish = content::BeginAlloyFirstPartyRetirement(*encrypted_, site);
+  auto publish = content::BeginAlloyFirstPartyRetirement(*encrypted_, *net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site)));
   auto refused = Open("https://alpha.test/");
   refused->Send("k", "late");
   EXPECT_TRUE(base::test::RunUntil([&] { return !page->connected() && !refused->connected(); }));

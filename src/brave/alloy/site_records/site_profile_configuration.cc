@@ -28,7 +28,7 @@ std::unique_ptr<NativeProfileConfiguration> MakeSiteProfileConfiguration(
   NativeProfileConfiguration::Bindings bindings;
   bindings.prefs = view;
   bindings.record_working_state_admitted = base::BindRepeating(
-      &SitePrefStore::RecordWorkingStateAdmitted, settings);
+      &SitePrefStore::WorkingStateAdmitted, settings);
   bindings.admitted = base::BindRepeating([](base::WeakPtr<NativePrefView> view,
       base::RepeatingCallback<bool()> consumer_admitted) {
     return view && view->CanStartServiceConstruction() &&

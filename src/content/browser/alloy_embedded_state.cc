@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "content/browser/alloy_embedded_state.h"
 
+#include <algorithm>
 #include <atomic>
+#include <map>
 #include <set>
 #include <utility>
 
@@ -94,13 +96,14 @@ class ContextData final : public base::SupportsUserData::Data {
                                     : std::nullopt,
           base::BindRepeating(
               [](base::WeakPtr<ContextData> owner,
-                 base::RepeatingCallback<bool(std::string_view)> admitted,
-                 std::string_view site) {
-                return owner && !owner->retiring_sites_.contains(site) &&
-                    (!admitted || admitted.Run(site));
+                 base::RepeatingCallback<bool(const url::Origin&)> admitted,
+                 const url::Origin& origin) {
+                return owner && std::ranges::none_of(owner->retiring_, [&](const auto& entry) {
+                  return entry.second.Owns(origin);
+                }) && (!admitted || admitted.Run(origin));
               }, weak_factory_.GetWeakPtr(),
               input ? input->record_working_state_admission()
-                    : base::RepeatingCallback<bool(std::string_view)>()));
+                    : base::RepeatingCallback<bool(const url::Origin&)>()));
     }
     return registry_.get();
   }
@@ -132,23 +135,21 @@ class ContextData final : public base::SupportsUserData::Data {
     }
     policy_.reset();
   }
-  void RevokeSite(const GURL& url, const url::Origin& origin) {
+  void Revoke(const net::AlloyNetworkRecordTarget& target) {
     if (!closed_ && registry_) {
-      registry_->RevokeSite(url, origin);
+      registry_->Revoke(target);
     }
   }
-  base::OnceClosure BeginFirstPartyRetirement(const GURL& site) {
+  base::OnceClosure BeginFirstPartyRetirement(const net::AlloyNetworkRecordTarget& target) {
     if (closed_ || context_->ShutdownStarted()) return {};
-    const auto origin = url::Origin::Create(site);
-    if (registry_) return registry_->BeginFirstPartyRetirement(site, origin);
+    if (registry_) return registry_->BeginFirstPartyRetirement(target);
     // Keep the pre-document configuration window open. A later registry uses
     // the same context-owned admission block, even without profile settings.
-    const auto domain = alloy::site_records::RecordDomainForPrincipal(site, origin);
-    CHECK(!domain.empty());
-    CHECK(retiring_sites_.insert(domain).second);
-    return base::BindOnce([](base::WeakPtr<ContextData> owner, std::string domain) {
-      if (owner) owner->retiring_sites_.erase(domain);
-    }, weak_factory_.GetWeakPtr(), domain);
+    const auto operation = base::UnguessableToken::Create();
+    retiring_.emplace(operation, target);
+    return base::BindOnce([](base::WeakPtr<ContextData> owner, base::UnguessableToken operation) {
+      if (owner) owner->retiring_.erase(operation);
+    }, weak_factory_.GetWeakPtr(), operation);
   }
   base::WeakPtr<ContextData> GetWeakPtr() {
     return closed_ ? base::WeakPtr<ContextData>() : weak_factory_.GetWeakPtr();
@@ -159,7 +160,7 @@ class ContextData final : public base::SupportsUserData::Data {
   EmbeddedStateScope scope_ = EmbeddedStateScope::kPerOuterSite;
   std::unique_ptr<EmbeddedFirstPartyPolicy> policy_;
   std::unique_ptr<EmbeddedStateRegistry> registry_;
-  std::set<std::string, std::less<>> retiring_sites_;
+  std::map<base::UnguessableToken, net::AlloyNetworkRecordTarget> retiring_;
   bool closed_ = false;
   base::WeakPtrFactory<ContextData> weak_factory_{this};
 };
@@ -465,13 +466,12 @@ void ShutdownAlloyEmbeddedState(BrowserContext& context) {
   }
 }
 
-void RevokeAlloyEmbeddedSite(BrowserContext& context,
-                             const GURL& document_url,
-                             const url::Origin& document_origin) {
+void RevokeAlloyEmbeddedState(BrowserContext& context,
+                              const net::AlloyNetworkRecordTarget& target) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   if (auto* data =
           static_cast<ContextData*>(context.GetUserData(&kContextKey))) {
-    data->RevokeSite(document_url, document_origin);
+    data->Revoke(target);
   }
 }
 
@@ -484,10 +484,10 @@ scoped_refptr<alloy::site_records::EmbeddedState> GetAlloyFirstPartyState(
 }
 
 base::OnceClosure BeginAlloyFirstPartyRetirement(BrowserContext& context,
-                                                const GURL& site) {
+                                                const net::AlloyNetworkRecordTarget& target) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* data = Context(context);
-  return data ? data->BeginFirstPartyRetirement(site) : base::OnceClosure();
+  return data ? data->BeginFirstPartyRetirement(target) : base::OnceClosure();
 }
 
 AlloyEmbeddedResolution GetAlloyEmbeddedStateForDocument(

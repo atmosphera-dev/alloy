@@ -10,6 +10,7 @@
 #include "content/browser/renderer_host/code_cache_host_impl.h"
 #include "content/common/content_export.h"
 #include "content/public/browser/alloy_document_state.h"
+#include "net/base/alloy_network_record_target.h"
 
 namespace content {
 
@@ -43,12 +44,11 @@ CONTENT_EXPORT bool ConfigureAlloyEmbeddedFirstPartyPolicy(
 CONTENT_EXPORT void InitializeAlloyEmbeddedTab(WebContents* contents);
 CONTENT_EXPORT void ShutdownAlloyEmbeddedState(BrowserContext& context);
 // Engine deletion/decay hook; does not instantiate an unused registry. Native
-// callers supply the trusted site principal, never a renderer-provided nonce.
-CONTENT_EXPORT void RevokeAlloyEmbeddedSite(BrowserContext& context,
-                                            const GURL& document_url,
-                                           const url::Origin& document_origin);
+// callers supply the trusted target, never a renderer-provided nonce.
+CONTENT_EXPORT void RevokeAlloyEmbeddedState(BrowserContext& context,
+                                             const net::AlloyNetworkRecordTarget& target);
 CONTENT_EXPORT base::OnceClosure BeginAlloyFirstPartyRetirement(
-    BrowserContext& context, const GURL& site);
+    BrowserContext& context, const net::AlloyNetworkRecordTarget& target);
 // The live first-party state of a site, for native stores that serve all of its
 // documents. The caller has checked that `origin` is the site itself and not
 // embedded. Null while the site or the context is retiring.

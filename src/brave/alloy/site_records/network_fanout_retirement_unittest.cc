@@ -157,10 +157,10 @@ class FanoutNetworkActor final : public network::mojom::NetworkContextIntercepto
     FanoutDispatchReceipt::Record("ALLOY_FANOUT_FORWARD",actor_id_,message);
     return native_.get();
   }
-  void PrepareAlloyNetworkServiceRetirement(const std::string& domain,
+  void PrepareAlloyNetworkServiceRetirement(network::mojom::AlloyRetirementTargetPtr target,
       mojo::PendingReceiver<network::mojom::AlloyNetworkRetirement> receiver,
       PrepareAlloyNetworkServiceRetirementCallback callback) override {
-    EXPECT_EQ("alpha.test",domain);++prepares;
+    EXPECT_EQ("alpha.test",target->get_site());++prepares;
     operations.push_back(std::make_unique<HeldNetworkOperation>(std::move(receiver)));
     ready_.push_back(std::move(callback));
   }
@@ -450,7 +450,7 @@ TEST_F(BrowserNetworkFanoutTest, ShutdownClosesAdmissionButRetainsOriginalEndpoi
   mojo::Remote<network::mojom::AlloyNetworkRetirement> late;
   base::test::TestFuture<bool> refused;
   lease->GetNetworkContext()->PrepareAlloyNetworkServiceRetirement(
-      "alpha.test",late.BindNewPipeAndPassReceiver(),
+      network::mojom::AlloyRetirementTarget::NewSite("alpha.test"),late.BindNewPipeAndPassReceiver(),
       mojo::WrapCallbackWithDefaultInvokeIfNotRun(refused.GetCallback(),false));
   EXPECT_FALSE(refused.Get());EXPECT_EQ(1,cut.prepares);
   shared.Ready();cut.Ready();auto commit=prepared.Take();std::move(commit).Run();

@@ -159,6 +159,8 @@ PROBES = (
           ('--out', '{out}', '--evidence', '{case}'), ('REQUEST_LOSS_PASS',)),
     Probe('regular-devtools', (5,), 'regular_devtools_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_DEVTOOLS_PASS',)),
+    Probe('regular-pages', (5,), 'regular_page_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_PAGES_PASS',)),
     Probe('store-inventory', (5,), 'store_inventory_probe.py', ('--out', '{out}'), ('PASS store-inventory',)),
     Probe('keyring', (5,), 'test_keyring.py',
           ('--root', '{case}/keyring', '--', sys.executable, '{tools}/keyring_probe.py',

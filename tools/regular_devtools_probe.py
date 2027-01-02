@@ -170,8 +170,8 @@ class Case:
         self.site, self.other = (f'{name}{self.secret}.localhost' for name in ('inspected', 'other'))
         self.answers = {}
 
-    def start(self):
-        self.app = App(self.context['binary'], self.context['library'], self.root)
+    def start(self, switches=()):
+        self.app = App(self.context['binary'], self.context['library'], self.root, switches=switches)
         return self.app
 
     def url(self, site=None, query='', path='/page'):
@@ -672,12 +672,13 @@ CASES = {  # Name: the check and the modes in which its situation exists.
 
 
 def run_case(context, mode, name):
+    """One of the context's cases in an app process of its own."""
     case = Case(context, mode, name)
     case.app = None
     row = dict(case=name, mode=mode)
     try:
         with site_server(case.answers) as case.port:
-            detail = CASES[name][0](case)
+            detail = context['cases'][name][0](case)
             case.finish()
         row.update(pass_=True, detail=detail)
     except Exception as error:
@@ -701,13 +702,13 @@ def run_case(context, mode, name):
     return row
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(cases=CASES, marker='REGULAR_DEVTOOLS_PASS', description=__doc__):
+    parser = argparse.ArgumentParser(description=description)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--out', type=Path, help='the build of the selected workspace')
     source.add_argument('--sdk', type=Path, help='an unpacked SDK archive, without any build')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', action='append', choices=CASES)
+    parser.add_argument('--case', action='append', choices=cases)
     parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
@@ -719,21 +720,21 @@ def main():
     assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
     evidence.mkdir(parents=True)
     library = args.out.resolve() if args.out else args.sdk.resolve() / 'lib'
-    pairs = [(mode, name) for name in args.case or CASES for mode in args.mode or MODES if mode in CASES[name][1]]
+    pairs = [(mode, name) for name in args.case or cases for mode in args.mode or MODES if mode in cases[name][1]]
     # Its own executable, so that another run can't replace it halfway.
     with native_consumer_executable(library) as binary, ThreadPoolExecutor(args.jobs) as pool:
         if args.out:
             compile_consumer(SUPPORT / 'regular_devtools_probe.cc', binary, library, evidence)
         else:
             compile_with_sdk(SUPPORT / 'regular_devtools_probe.cc', binary, args.sdk.resolve(), evidence)
-        context = dict(binary=binary, library=library, evidence=evidence)
+        context = dict(binary=binary, library=library, evidence=evidence, cases=cases)
         rows = list(pool.map(lambda pair: run_case(context, *pair), pairs))
     (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
     failed = [row for row in rows if not row['pass_']]
     print(f'{len(rows) - len(failed)} passed, {len(failed)} failed', flush=True)
     if failed or not rows:
         return 1
-    print('REGULAR_DEVTOOLS_PASS', flush=True)
+    print(marker, flush=True)
     return 0
 
 

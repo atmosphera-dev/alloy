@@ -12,16 +12,19 @@
 
 #include "base/functional/callback_helpers.h"
 #include "base/test/scoped_feature_list.h"
+#include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/browser/net/fake_brave_request_handler.h"
 #include "chrome/test/base/testing_profile.h"
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/test/browser_task_environment.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/data_pipe_utils.h"
 #include "mojo/public/cpp/system/string_data_source.h"
 #include "mojo/public/cpp/system/data_pipe_producer.h"
 #include "net/base/net_errors.h"
+#include "net/http/http_request_headers.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/resource_request.h"
@@ -30,6 +33,7 @@
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "services/network/test/test_url_loader_client.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/mojom/loader/resource_load_info.mojom-shared.h"
 
 namespace alloy::site_records {
 namespace {
@@ -41,6 +45,14 @@ class SlowHandler final : public FakeBraveRequestHandler<std::shared_ptr> {
     request = std::move(callback);
     return net::ERR_IO_PENDING;
   }
+  // Names the languages with the noise of the site, as long as nobody else has named any.
+  int OnBeforeStartTransaction(std::shared_ptr<brave::BraveRequestInfo> ctx, net::CompletionOnceCallback,
+                               net::HttpRequestHeaders* sent) override {
+    if (!noise || sent->HasHeader(net::HttpRequestHeaders::kAcceptLanguage)) return net::OK;
+    sent->SetHeader(net::HttpRequestHeaders::kAcceptLanguage, noise);
+    ctx->mutable_modified_headers().insert(net::HttpRequestHeaders::kAcceptLanguage);
+    return net::OK;
+  }
   int OnHeadersReceived(std::shared_ptr<brave::BraveRequestInfo>, net::CompletionOnceCallback callback,
                         const net::HttpResponseHeaders*, scoped_refptr<net::HttpResponseHeaders>*,
                         GURL*) override {
@@ -49,15 +61,28 @@ class SlowHandler final : public FakeBraveRequestHandler<std::shared_ptr> {
     return net::ERR_IO_PENDING;
   }
   bool slow_headers = false;
+  const char* noise = nullptr;
   net::CompletionOnceCallback request, headers;
+};
+
+// What a target was told when it had to follow a redirect.
+class Following final : public network::mojom::URLLoader {
+ public:
+  void FollowRedirect(network::HttpRequestHeadersUpdateParams params, const std::optional<GURL>&) override {
+    for (const auto& name : params.removed_headers) headers.RemoveHeader(name);
+    headers.MergeFrom(params.modified_headers);
+  }
+  void SetPriority(net::RequestPriority, int32_t) override {}
+  net::HttpRequestHeaders headers;
 };
 
 // Takes requests and keeps them.
 class Target final : public network::mojom::URLLoaderFactory {
  public:
   void CreateLoaderAndStart(mojo::PendingReceiver<network::mojom::URLLoader> loader, int32_t, uint32_t,
-      const network::ResourceRequest&, mojo::PendingRemote<network::mojom::URLLoaderClient> client,
+      const network::ResourceRequest& request, mojo::PendingRemote<network::mojom::URLLoaderClient> client,
       const net::MutableNetworkTrafficAnnotationTag&) override {
+    following.headers = request.headers;
     loaders.push_back(std::move(loader));
     clients.emplace_back(std::move(client));
   }
@@ -78,6 +103,7 @@ class Target final : public network::mojom::URLLoaderFactory {
     clients[0]->OnComplete(network::URLLoaderCompletionStatus(net::OK));
     clients.clear(); loaders.clear(); receivers.Clear();
   }
+  Following following;
   std::vector<mojo::PendingReceiver<network::mojom::URLLoader>> loaders;
   std::vector<mojo::Remote<network::mojom::URLLoaderClient>> clients;
   mojo::ReceiverSet<network::mojom::URLLoaderFactory> receivers;
@@ -109,6 +135,7 @@ class RequestProxyTest : public testing::Test {
     std::move(builder).Finish(factory_.BindNewPipeAndPassReceiver(), std::move(target));
     network::ResourceRequest request;
     request.url = url;
+    request.resource_type = static_cast<int>(type_);
     request.request_initiator = url::Origin::Create(GURL("https://beta.test/"));
     factory_->CreateLoaderAndStart(loader_.BindNewPipeAndPassReceiver(), 1, 0, request,
         client_.CreateRemote(), net::MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS));
@@ -130,6 +157,25 @@ class RequestProxyTest : public testing::Test {
     EXPECT_EQ(error, client_.completion_status().error_code);
     EXPECT_FALSE(loader_.is_connected());
   }
+  // The languages that the target has, after a redirect of a request of this type.
+  std::optional<std::string> LanguagesAfterRedirect(blink::mojom::ResourceType type, const char* next) {
+    type_ = type;
+    handler_.noise = "first";
+    Reach();
+    mojo::Receiver<network::mojom::URLLoader> loader(&target_.following, std::move(target_.loaders[0]));
+    EXPECT_EQ("first", target_.following.headers.GetHeader(net::HttpRequestHeaders::kAcceptLanguage));
+    net::RedirectInfo redirect;
+    redirect.status_code = 302; redirect.new_method = "GET"; redirect.new_url = GURL("https://gamma.test/");
+    target_.clients[0]->OnReceiveRedirect(redirect, network::mojom::URLResponseHead::New());
+    client_.RunUntilRedirectReceived();
+    handler_.noise = next;
+    loader_->FollowRedirect({}, std::nullopt);
+    tasks_.RunUntilIdle();
+    std::move(handler_.request).Run(net::OK);
+    tasks_.RunUntilIdle();
+    return target_.following.headers.GetHeader(net::HttpRequestHeaders::kAcceptLanguage);
+  }
+  blink::mojom::ResourceType type_ = blink::mojom::ResourceType::kImage;
   base::test::ScopedFeatureList features_;
   content::BrowserTaskEnvironment tasks_;
   SlowHandler handler_;
@@ -205,6 +251,23 @@ TEST_F(RequestProxyTest, HeadersThatAreStillLookedAtDoNotLoseTheAnswer) {
   std::move(handler_.headers).Run(net::OK);
   Expect(net::OK);
   EXPECT_TRUE(client_.has_received_response());
+}
+
+TEST_F(RequestProxyTest, ATopPageNamesLanguagesWithTheNoiseOfTheSiteItWasSentTo) {
+  EXPECT_EQ("second", LanguagesAfterRedirect(blink::mojom::ResourceType::kMainFrame, "second"));
+}
+
+TEST_F(RequestProxyTest, ATopPageTakesNoNoiseToASiteThatGetsNone) {
+  EXPECT_EQ(std::nullopt, LanguagesAfterRedirect(blink::mojom::ResourceType::kMainFrame, nullptr));
+}
+
+TEST_F(RequestProxyTest, WhatAPageLoadsKeepsTheNoiseOfThePage) {
+  EXPECT_EQ("first", LanguagesAfterRedirect(blink::mojom::ResourceType::kImage, "second"));
+}
+
+TEST_F(RequestProxyTest, AStatelessContextIsLeftAsItWas) {
+  RequestContextPolicy::AttachStateless(*profile_, NetworkState::kKeep);
+  EXPECT_EQ("first", LanguagesAfterRedirect(blink::mojom::ResourceType::kMainFrame, "second"));
 }
 
 class RedirectProxyTest : public RequestProxyTest, public testing::WithParamInterface<bool> {};

@@ -9,9 +9,9 @@
      "//third_party/icu:icuuc",
 --- a/include/internal/cef_types.h
 +++ b/include/internal/cef_types.h
-@@ -4290,3 +4290,16 @@
-   ALLOY_KEYRING_FAILED = 4,
- } alloy_keyring_result_t;
+@@ -4321,3 +4321,16 @@
+   ALLOY_PASSWORD_UNCERTAIN = 4,
+ } alloy_password_result_t;
 +
 +///
 +/// EXPERIMENTAL: Durable profile settings operation result.

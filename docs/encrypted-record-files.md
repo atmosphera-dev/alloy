@@ -182,6 +182,29 @@ failure after root rename, or while retiring obsolete key-bearing pages, latches
 silent raze, native plaintext fallback, parent-profile read or normal cache-miss
 translation for these failures. A native adapter must preserve this distinction.
 
+### Another bootstrap
+
+`ReplaceBootstrap` puts another public bootstrap in front of the same catalogue, for a
+[change of the password](encrypted-profiles.md#changing-the-password). It has the commit
+barrier from the last look at a lock until the end, and goes in two steps.
+
+1. If anything waits, an ordinary publication. If it fails, the files close as always.
+   Whichever root is in place then has the old bootstrap, so the change is never
+   uncertain because of it.
+2. The root once more: same catalogue, next revision, new bootstrap. Nothing else is
+   staged now. So a failure before the rename leaves the files open and unchanged, which
+   no other publication does, and removes the unfinished file. After the rename it is
+   `kCommitUncertain`, and the files close.
+
+The bootstrap in memory changes only together with the file, and later publications write
+the new one. Room for both steps is asked for before the first one; they may use the
+reserve. `CheckBootstrapKey` tells whether an unwrapped key is the one of these files.
+Both calls work on the profile key only under the barrier and never hand it out, so a
+lock that is acknowledged has wiped every copy.
+
+A rename that reports an error, but after which the unfinished file is gone, counts as
+done and is `kCommitUncertain`. A file server can answer like that.
+
 ### A full disk
 
 A store asks for room before it adds data. When less than the reserve of 32 MiB
@@ -227,7 +250,7 @@ return true to keep it. The page is destroyed either way. `profile_probe.py
 Encryption does not hide record counts, ciphertext sizes or physical timestamps.
 Someone without the key cannot identify domains by hashing guesses. A password
 holder recovering SSD residual blocks may recover old traces; no secure-block
-overwrite or profile-wide rekey is claimed. Partial old chunk/map/record replay
+overwrite or profile-wide rekey is claimed, also not by a change of the password. Partial old chunk/map/record replay
 does not match the current authenticated parent. Restoring a complete,
 internally consistent old profile snapshot, including its authoritative root
 and key envelopes, cannot be detected without an independent freshness anchor.
@@ -248,7 +271,9 @@ write/fsync/rename, and obsolete-object unlink/fsync. Record deletion additional
 exercises record-directory unlink and its parent-directory fsync. The nonfaulted
 final child exits after the native success acknowledgement without cleanup, then
 the parent observes the persisted result after reopen. These simulate process
-crashes, not hardware power loss or a drive that lies about fsync.
+crashes, not hardware power loss or a drive that lies about fsync. Others change the
+password with data that waits, save something else right after it, and die at every fence
+on the way; each time exactly one of the two passwords opens the profile.
 
 Native SQLite/LevelDB/cache adapters and browser-store routing are separate
 consumers of this mechanism; their own real-store round trips, tamper handling,

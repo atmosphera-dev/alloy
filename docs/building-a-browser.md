@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Building a browser with Alloy 0.3.9
+# Building a browser with Alloy 0.3.10
 
 This guide targets the experimental Linux x64 SDK. It covers single-profile
 shells such as Wakaba or T1000 and workspace browsers that keep several
@@ -86,6 +86,11 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
   you did not choose. Wait for successful `OnLocked` before showing a completed lock.
   `LockAsync` is the explicit UI-side lock. Clear app-owned plaintext
   snapshots on lock; unlock requires a new context.
+- **Let the user change the password.** Call `ChangePassword` on a background thread
+  while the profile is unlocked; pages go on. Tell `ALLOY_PASSWORD_WRONG` apart from
+  other failures. After `ALLOY_PASSWORD_UNCERTAIN` lock the profile, open it again and
+  try the new password first, then the old one. If somebody saw the old password, say
+  that [an old copy still opens with it](encrypted-profiles.md#changing-the-password).
 - **Expose site data controls.** `ListSiteRecords`, `DeleteSiteRecord` and
   `DeleteAllSiteRecords` queue on browser UI. Only callback
   `ALLOY_SETTINGS_OK` acknowledges success; a cancelled list is not an

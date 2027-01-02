@@ -16,9 +16,9 @@ import tempfile
 
 from workspace import runtime_lock, validate_output, workspace_path
 
-ALLOY_VERSION = '0.3.9'
+ALLOY_VERSION = '0.3.10'
 SDK_NAME = f'alloy-{ALLOY_VERSION}-linux-x64'
-SDK_API_HASH = '99aca8fa557d29dcf6884415e3d8da6ea3a321e5'
+SDK_API_HASH = 'f5ab3f29def44c914c0f201eb4356f393f15a97f'
 SDK_HEADER_LISTS = {
     'cef_paths.gypi': ('autogen_cpp_includes', 'autogen_capi_includes'),
     'cef_paths2.gypi': ('includes_common', 'includes_common_capi', 'includes_capi',

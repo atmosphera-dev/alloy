@@ -111,6 +111,25 @@ std::unique_ptr<sr::PasswordKeySource> PasswordSource(const CefString& password)
   return source;
 }
 
+// For a call that tells a wrong password from other failures: what is no text at all is
+// like an empty one.
+std::unique_ptr<sr::PasswordKeySource> PasswordSourceOrEmpty(const CefString& password) {
+  auto source = PasswordSource(password);
+  return source ? std::move(source)
+                : std::make_unique<sr::PasswordKeySource>(base::span<const uint8_t>());
+}
+
+alloy_password_result_t PasswordResult(sr::PasswordChange change) {
+  switch (change) {
+    case sr::PasswordChange::kChanged: return ALLOY_PASSWORD_CHANGED;
+    case sr::PasswordChange::kWrong: return ALLOY_PASSWORD_WRONG;
+    case sr::PasswordChange::kLocked: return ALLOY_PASSWORD_LOCKED;
+    case sr::PasswordChange::kFailed: return ALLOY_PASSWORD_FAILED;
+    case sr::PasswordChange::kUncertain: return ALLOY_PASSWORD_UNCERTAIN;
+  }
+  return ALLOY_PASSWORD_FAILED;
+}
+
 class ExternalKeySource final : public sr::KeySource {
  public:
   explicit ExternalKeySource(CefRefPtr<AlloyKeySource> source)
@@ -1351,6 +1370,18 @@ class AlloyProfileImpl final : public AlloyProfile {
           std::move(release).Run();
         }, RetainForReply(), prefs, callback));
     return true;
+  }
+  alloy_password_result_t ChangePassword(const CefString& current, const CefString& next) override {
+    // The app may drop its last reference meanwhile. This one then locks the profile
+    // here, on the app's background thread.
+    const auto profile = profile_;
+    const auto lock_pending = lock_pending_;
+    const auto from = PasswordSourceOrEmpty(current);
+    const auto to = PasswordSourceOrEmpty(next);
+    // A lock sets this long before it reaches the files, because pages and stores end
+    // first.
+    return PasswordResult(profile->ChangePassword(
+        *from, *to, [&] { return !lock_pending->load(); }));
   }
  private:
   std::shared_ptr<ProfileRuntime> Runtime() {

@@ -86,6 +86,8 @@ void Cleanse(base::span<uint8_t> bytes);
 bool IsZero(base::span<const uint8_t> bytes);
 FileStatus RandomId(ObjectId* id);
 FileStatus RandomKey(SecretKey* key);
+// Takes the same time wherever the two differ.
+bool SameKey(const SecretKey& a, const SecretKey& b);
 SecretKey DeriveKey(const SecretKey& key,
                     base::span<const uint8_t> salt,
                     base::span<const uint8_t> info);
@@ -120,6 +122,11 @@ uint64_t SealedEntryBound();
 bool HasRoomToWrite(const DiskSpace& space,
                     uint64_t waiting_bytes,
                     uint64_t write_bytes);
+
+// Whether |waiting_bytes| of sealed objects can be published, and the root once
+// more after them. For work that may use the reserve, but must not begin and then
+// fail for want of room.
+bool HasRoomToPublishTwice(const DiskSpace& space, uint64_t waiting_bytes);
 
 struct ObjectRef {
   ObjectId id{};
@@ -260,6 +267,8 @@ class ObjectDirectory {
   FileStatus ReadRoot(const SecretKey& key,
                       ObjectPage* page,
                       std::vector<uint8_t>* bootstrap) const;
+  // kCommitUncertain: the new root is in place, but might not survive a loss of
+  // power. After any other failure the old one is, and no unfinished file stays.
   FileStatus PublishRoot(const SecretKey& key,
                          base::span<const uint8_t> bootstrap,
                          base::span<const uint8_t, kRecordChunkSize> page);

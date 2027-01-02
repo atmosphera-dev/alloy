@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
+import re
 import subprocess
 import sys
 import time
@@ -18,11 +20,41 @@ REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
 
 
+def opens(text):
+    """The answer of the C++ consumer to --which: the sum of the passwords that open, 1 and 2."""
+    return int(re.search(r'^OPENS ([0-3])$', text, re.M)[1])
+
+
+def kill_changes(consumer, profile, env, kills, longest=1.2):
+    """Kill a process that changes the password without a pause, at a random moment each time. Returns which
+    password opened before and after every one, as a list of pairs."""
+    def which():
+        return opens(subprocess.run([consumer, '--which', profile], env=env, capture_output=True, text=True,
+                                    timeout=60, check=True).stdout)
+    seen, before = [], which()
+    for _ in range(kills):
+        process = subprocess.Popen([consumer, '--change', '0', profile], env=env, stdout=subprocess.PIPE, text=True)
+        try:
+            ready = process.stdout.readline()
+            if ready != 'READY\n':
+                raise RuntimeError('the changing process did not start: '+ready)
+            time.sleep(random.uniform(0, longest))
+            if process.poll() is not None:
+                raise RuntimeError('the changing process ended by itself: '+str(process.returncode))
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
+        seen.append((before, before := which()))
+    return seen
+
+
 def main():
     """Compile generated-C consumers and prove SDK lifecycle, callback and key-source contracts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=['core', 'keyring'], default='core')
+    parser.add_argument('--kills', type=int, default=20, help='How often a process dies while it changes a password')
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(WORK, out, REPO)
@@ -65,6 +97,11 @@ def main():
         text = run('cpp-api', [out / 'alloy_profile_cpp_consumer', roots])
         if 'PASS profile-api-cpp-wrapper' not in text:
             raise RuntimeError('C++ wrapper consumer result missing')
+        seen = kill_changes(out / 'alloy_profile_cpp_consumer', roots / 'cpp-password', env, args.kills)
+        (evidence / 'password-kills.json').write_text(json.dumps(seen) + '\n')
+        if any(after not in (1, 2) for _, after in seen):
+            raise RuntimeError('not exactly one password opens after a kill: ' + str(seen))
+        print(f'PASS profile-password-kills {len(seen)}, {sum(a != b for a, b in seen)} with the other password')
         records_binary = out / 'alloy_profile_records_c_consumer'
         run('compile-records-c', ['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
             '-D_GNU_SOURCE', '-DUSING_CEF_SHARED',
@@ -78,7 +115,7 @@ def main():
         if (roots / 'invalid-unicode').exists():
             raise RuntimeError('Malformed password created profile files')
         run('ciphertext-markers', ['rg', '-a', '-i', '-l',
-            '-e', 'PUBLIC_API_PASSWORD_23fc75a9',
+            '-e', 'PUBLIC_API_PASSWORD_23fc75a9', '-e', 'CPP_PROFILE_NEXT_6b20',
             '-e', 'CPP_PROFILE_PASSWORD_09fd1d7c', roots], expected=1)
         path = roots / 'password-profile/root'
         altered = bytearray(path.read_bytes()); altered[-1] ^= 1; path.write_bytes(altered)

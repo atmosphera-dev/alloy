@@ -149,11 +149,13 @@ class EmbeddedStateRegistry final {
     base::UnguessableToken tab;
     friend auto operator<=>(const ScopeKey&, const ScopeKey&) = default;
   };
-  // The origin is the first that asked. It says whether the web serves this site.
+  // States go by host, and a page of the app can have the host of a web site. So each
+  // knows who uses it: a web origin if there is one, whoever came first.
   struct OwnedState {
     url::Origin origin;
     scoped_refptr<EmbeddedState> state;
   };
+  static void AddUser(url::Origin& owner, const url::Origin& user);
   struct PendingResolution {
     url::Origin outer;
     url::Origin frame;
@@ -161,6 +163,8 @@ class EmbeddedStateRegistry final {
   using Targets = std::map<base::UnguessableToken, net::AlloyNetworkRecordTarget>;
   static bool AnyOwns(const Targets& targets, const url::Origin& origin);
   struct Entry {
+    // The pages around these states, known in the same way.
+    url::Origin outer;
     std::map<std::string, OwnedState> sites;
     base::OneShotTimer keepalive;
   };
@@ -171,6 +175,7 @@ class EmbeddedStateRegistry final {
   struct TabOwner {
     std::string site;
     base::UnguessableToken generation;
+    // Of the page that is there now, and no state. What an earlier one used knows it.
     GURL url;
     url::Origin origin;
   };

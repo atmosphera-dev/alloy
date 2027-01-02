@@ -297,17 +297,27 @@ class Details final : public AlloySiteRecordDetailsCallback {
   IMPLEMENT_REFCOUNTING(Details);
 };
 
-// Pages of the app itself, on schemes of its own. Only the first one has hosts, and so an
+// Pages of the app itself, on schemes of its own. All but the plain one have hosts, and so an
 // origin and a record.
 constexpr char kOwnScheme[] = "probe-app";
 constexpr char kPlainScheme[] = "probe-plain";
+constexpr char kPageScheme[] = "page";
+// What the app says at an address, if it was told. Otherwise the same short page everywhere.
+struct Answer {
+  std::string type = "text/html", body = "<!doctype html><title>own</title><p>own</p>";
+  CefResponse::HeaderMap headers;
+};
+std::map<std::string, Answer> answers;
+
 class OwnPage final : public CefResourceHandler {
  public:
+  explicit OwnPage(Answer answer) : answer_(std::move(answer)), body_(answer_.body) {}
   bool Open(CefRefPtr<CefRequest>, bool& handled, CefRefPtr<CefCallback>) override {
     return handled = true;
   }
   void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
-    response->SetMimeType("text/html");
+    response->SetHeaderMap(answer_.headers);
+    response->SetMimeType(answer_.type);
     response->SetStatus(200);
     length = body_.size();
   }
@@ -319,15 +329,17 @@ class OwnPage final : public CefResourceHandler {
   void Cancel() override {}
 
  private:
-  const std::string body_ = "<!doctype html><title>own</title><p>own</p>";
+  const Answer answer_;
+  const std::string& body_;
   size_t sent_ = 0;
   IMPLEMENT_REFCOUNTING(OwnPage);
 };
 class OwnPages final : public CefSchemeHandlerFactory {
  public:
   CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,
-                                       CefRefPtr<CefRequest>) override {
-    return new OwnPage;
+                                       CefRefPtr<CefRequest> request) override {
+    const auto found = answers.find(request->GetURL());
+    return new OwnPage(found == answers.end() ? Answer() : found->second);
   }
 
  private:
@@ -436,7 +448,17 @@ void Perform(const std::string& line) {
   } else if (verb == "own-pages") {
     EmitResult("own-pages", name, contexts[name].request->RegisterSchemeHandlerFactory(
         kOwnScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
-        kPlainScheme, "", new OwnPages));
+        kPlainScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
+        kPageScheme, "", new OwnPages));
+  } else if (verb == "own-answer") {
+    Answer& answer = answers[text("url")];
+    answer.type = text("type");
+    answer.body = text("body");
+    auto headers = command->GetDictionary("headers");
+    CefDictionaryValue::KeyList keys;
+    headers->GetKeys(keys);
+    for (const auto& key : keys) answer.headers.emplace(key, headers->GetString(key));
+    EmitResult("own-answer", name, true);
   } else if (verb == "asset") {
     auto request = CefRequest::Create();
     request->SetURL(text("url"));
@@ -493,6 +515,7 @@ class App final : public CefApp, public CefBrowserProcessHandler {
     registrar->AddCustomScheme(kOwnScheme, CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
                                                CEF_SCHEME_OPTION_CORS_ENABLED | CEF_SCHEME_OPTION_FETCH_ENABLED);
     registrar->AddCustomScheme(kPlainScheme, CEF_SCHEME_OPTION_NONE);
+    registrar->AddCustomScheme(kPageScheme, CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_CORS_ENABLED);
   }
   void OnContextInitialized() override { EmitResult("ready", "app", true); }
 

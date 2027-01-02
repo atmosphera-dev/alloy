@@ -66,7 +66,8 @@ class PageServer:
                     outer.release.wait(WAIT)
                 status, body, cookie, *headers = outer.pages.get(path, (200, PLAIN, None))
                 self.send_response(status)
-                self.send_header('Content-Type', 'text/html')
+                if 'Content-Type' not in dict(headers):
+                    self.send_header('Content-Type', 'text/html')
                 self.send_header('Content-Length', str(len(body)))
                 if 'Cache-Control' not in dict(headers):
                     self.send_header('Cache-Control', 'no-store')
@@ -170,6 +171,8 @@ class Profile:
 
 
 ABORTED = -3  # net::ERR_ABORTED
+RESET = -101  # net::ERR_CONNECTION_RESET
+ERROR_STATUS = -379  # net::ERR_HTTP_RESPONSE_CODE_FAILURE
 NOTHING = dict(visit=None, token=None, cookies=None, named=[])
 
 
@@ -421,7 +424,7 @@ class Places:
 
     def __init__(self, case, plain, secure):
         self.case, self.plain, self.secure, self.number = case, plain, secure, 0
-        goal = f'http://goal{case.secret}.localhost:{plain.port}/goal'
+        self.goal = goal = f'http://goal{case.secret}.localhost:{plain.port}/goal'
         plain.pages.update({
             '/moved': (301, '', None, CACHED, ('Location', goal)), '/gone': (404, '', None, CACHED),
             '/part': (200, PLAIN, None, CACHED),
@@ -450,24 +453,40 @@ class Places:
         self.case.app.ask('close', name, 'closed')
 
     def visit(self, url):
-        with self.view(url):
-            pass
+        """How it ended: the status, the address, and the first error of the page or a frame."""
+        with self.view(url) as view:
+            row = self.case.app.wait('loaded', view)
+            error = next((each['code'] for each in self.case.app.events
+                          if (each['event'], each['name']) == ('load-error', view)), None)
+            return row['status'], row['url'], error
 
-    # Each says whether something is remembered. The first two also make it so.
-    def cached(self, name, path, through=None):
+    # Each says whether something is remembered. The first ones also make it so. A visit that
+    # failed asks no server either, so each has to end as it should.
+    def cached(self, name, path, ending, through=None):
         before = self.plain.count(self.site(name), path)
-        self.visit(through or self.url(name, path))
+        ended = self.visit(through or self.url(name, path))
+        assert ended == ending, (name, ended, ending)
         return self.plain.count(self.site(name), path) == before
 
+    def redirected(self, name):
+        return self.cached(name, '/moved', (200, self.goal, None))
+
+    def missing(self, name):
+        return self.cached(name, '/gone', (404, self.url(name, '/gone'), ERROR_STATUS))
+
     def framed(self):
-        return self.cached('framed', '/part', through=self.url('outer', '/outer'))
+        outer = self.url('outer', '/outer')
+        return self.cached('framed', '/part', (200, outer, None), through=outer)
 
     def upgraded(self, name):
         """Plain http to a port that only speaks TLS. The server hears of it only if the scheme was changed."""
         site = f'{name}{self.case.secret}.test'
         before = self.secure.count(site, '/hop')
-        self.visit(self.strict(name))
-        return self.secure.count(site, '/hop') > before
+        ended = self.visit(self.strict(name))
+        changed = self.secure.count(site, '/hop') > before
+        ending = (200, self.goal, None) if changed else (0, self.strict(name), RESET)
+        assert ended == ending, (name, ended, ending)
+        return changed
 
     def follow(self, link):
         """The user follows a link to a site that only redirects."""
@@ -516,11 +535,11 @@ def deletion_without_a_record(case, every):
     with serving() as plain, serving(certificate=key) as secure:
         places = Places(case, plain, secure)
         memories = {  # What is asked, and the address that is deleted for it.
-            'redirect': (lambda: places.cached('redirect', '/moved'), places.url('redirect', '/')),
-            'missing': (lambda: places.cached('missing', '/gone'), places.url('missing', '/')),
+            'redirect': (lambda: places.redirected('redirect'), places.url('redirect', '/')),
+            'missing': (lambda: places.missing('missing'), places.url('missing', '/')),
             'framed': (places.framed, places.url('framed', '/')),
             'strict': (lambda: places.upgraded('strict'), places.strict('strict', 'https')),
-            'other redirect': (lambda: places.cached('other', '/moved'), None),
+            'other redirect': (lambda: places.redirected('other'), None),
             'other strict': (lambda: places.upgraded('other'), None)}
         for name, (remembered, _) in memories.items():
             seen[name] = dict(first=remembered())
@@ -622,6 +641,176 @@ def deletion_leaves_the_app(case):
                         closed=['own'], after=dict(plain=[1, 0], blank=[1, 0], local=[1, 0]), asset=(0, 200000),
                         download=True, files={'half.txt': 200000}), seen
     return seen
+
+
+# An app page as Wakaba has it: page://start/, without an origin of its own because of its sandbox.
+# At home a web site can have the same host, http://start/.
+SANDBOX = 'sandbox allow-scripts allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox'
+START_POLICY = (SANDBOX + "; default-src 'none'; style-src 'unsafe-inline'; img-src page: data:; font-src page:;"
+                " base-uri 'none'")
+FILE_POLICY = SANDBOX + " allow-modals; base-uri 'none'"
+START = '<!doctype html><title>start</title><p id="text">as it was</p>'
+PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>'
+
+
+class AppPages:
+    """Pages of the scheme page:, and the web site http://start/ beside them."""
+
+    def __init__(self, case, server):
+        self.case, self.app, self.server = case, case.app, server
+        assert self.app.ask('own-pages', 'context', 'own-pages')['ok']
+        self.web = f'http://start:{server.port}/'
+        server.pages['/'] = (200, PLAIN, COOKIE)
+        server.pages['/picture'] = (200, PICTURE, None, CACHED, ('Content-Type', 'image/svg+xml'))
+        server.pages['/data'] = (200, 'data', None, CACHED, ('Access-Control-Allow-Origin', '*'))
+        server.pages['/held'] = (200, 'late', None, ('Access-Control-Allow-Origin', '*'))
+
+    def answer(self, url, body, policy):
+        headers = {'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-store'}
+        if policy:
+            headers['Content-Security-Policy'] = policy
+        self.app.ask('own-answer', 'context', 'own-answer', url=url, type='text/html', body=body, headers=headers)
+
+    def open(self, name, url, body=START, policy=START_POLICY):
+        """A page whose content the user has changed since."""
+        self.answer(url, body, policy)
+        open_view(self.case, name, url)
+        self.case.loaded(name, url)
+        page = regular.Inspector(self.app, name)
+        page.evaluate('document.getElementById("text").textContent = "changed"; window.kept = 1')
+        return page
+
+    def look(self, name):
+        """What is left of the page, over the same DevTools channel."""
+        if self.app.seen('closed', name):
+            return 'closed'
+        return regular.Inspector(self.app, name).evaluate(
+            '[document.getElementById("text").textContent, window.kept, self.origin]')
+
+    def visit(self, name):
+        """The web site, in a view that stays open, with all it can keep."""
+        open_view(self.case, name, self.web)
+        self.case.loaded(name, self.web)
+        regular.Inspector(self.app, name).evaluate('localStorage.kept = "stored"')
+        self.cached()
+
+    def stored(self, name):
+        open_view(self.case, name, self.web + 'plain')
+        self.case.loaded(name, self.web + 'plain')
+        left = regular.Inspector(self.app, name).evaluate('[document.cookie, localStorage.kept || ""]')
+        self.app.ask('close', name, 'closed')
+        return left
+
+    def cached(self):
+        """Whether the web site's picture comes from the cache."""
+        before = self.server.count('start', '/picture')
+        name = f'picture{len(self.app.events)}'
+        open_view(self.case, name, self.web + 'picture')
+        self.case.loaded(name, self.web + 'picture')
+        self.app.ask('close', name, 'closed')
+        return self.server.count('start', '/picture') == before
+
+    def delete(self, every):
+        answer = delete(self.case, every, self.web)
+        return answer['ok'], sorted(Profile(self.case).visits())
+
+
+@contextmanager
+def app_pages(case):
+    with serving() as server:
+        # The test's server counts as one of the web, and not as part of this machine.
+        case.start(('--host-resolver-rules=MAP start 127.0.0.1',
+                    f'--ip-address-space-overrides=127.0.0.1:{server.port}=public'))
+        case.open_context()
+        yield AppPages(case, server)
+
+
+CHANGED = ['changed', 1, 'null']
+
+
+def app_page_alone(case):
+    """Everything is deleted while only the app's sandboxed page is open. It has no record and stays as it is."""
+    with app_pages(case) as pages:
+        pages.open('start', 'page://start/')
+        seen = dict(records=sorted(Profile(case).visits()), before=pages.look('start'))
+        seen['deleted'] = pages.delete(True)
+        seen['after'] = pages.look('start')
+    assert seen == dict(records=[], before=CHANGED, deleted=(True, []), after=CHANGED), seen
+    return seen
+
+
+def app_page_same_host(case):
+    """A web site with the same host goes, by both deletions, and the app's page stays as it is."""
+    with app_pages(case) as pages:
+        seen = {}
+        pages.visit('web')  # Before the app's page, and below after it.
+        pages.open('start', 'page://start/')
+        for what, every in (('every site', True), ('one site', False)):
+            row = seen[what] = dict(records=sorted(Profile(case).visits()), stored=pages.stored(f'look {what}'),
+                                    cached=pages.cached())
+            row['deleted'] = pages.delete(every)
+            row['web page'] = pages.look('web' if every else 'web again')
+            row['after'] = pages.look('start')
+            row['cached after'] = pages.cached()
+            row['stored after'] = pages.stored(f'look after {what}')
+            if every:
+                pages.visit('web again')
+    expected = dict(records=['start'], stored=['kept=yes', 'stored'], cached=True, deleted=(True, []),
+                    after=CHANGED) | {'web page': 'closed', 'cached after': False, 'stored after': ['', '']}
+    assert seen == {'every site': expected, 'one site': expected}, seen
+    return seen
+
+
+def app_page_with_an_origin(case):
+    """Without the sandbox the app's page has an origin and a record, and closes with that, as documented."""
+    with app_pages(case) as pages:
+        seen = {}
+        for name, script in (('plain', '0'), ('storing', 'localStorage.own = "stored"')):
+            page = pages.open(name, 'page://start/', policy='')
+            page.evaluate(script)
+            row = seen[name] = dict(before=pages.look(name), records=sorted(Profile(case).visits()))
+            row['deleted'] = pages.delete(True)
+            row['after'] = pages.look(name)
+    expected = dict(before=['changed', 1, 'page://start'], records=['start'], deleted=(True, []), after='closed')
+    assert seen == dict(plain=expected, storing=expected), seen
+    return seen
+
+
+def app_page_of_a_file(case):
+    """A file from the disk in the same sandbox, whose own script runs and loads from a web site."""
+    with app_pages(case) as pages:
+        url, server = f'page://f{case.secret}/file.html', pages.server
+        body = START + f"""<script>
+            let ticks = 0; setInterval(() => ++ticks, 20);
+            const picture = () => new Promise(done => {{ const image = new Image(); image.onload = () => done(true);
+              image.onerror = () => done(false); image.src = '{pages.web}picture'; }});
+            const data = () => fetch('{pages.web}data').then(answer => answer.text(), error => String(error));
+            let late = 'waits'; const wait = () => {{ fetch('{pages.web}held').then(answer => answer.text())
+              .then(text => late = text, () => late = 'ended'); }};
+            </script>"""
+        page = pages.open('file', url, body, FILE_POLICY)
+
+        def load():
+            """What the page gets, and how often the web site was asked for it."""
+            before = [server.count('start', path) for path in ('/picture', '/data')]
+            got = page.evaluate('Promise.all([picture(), data()])', awaitPromise=True)
+            return got, [server.count('start', path) - old for path, old in zip(('/picture', '/data'), before)]
+        seen = dict(first=load(), second=load())
+        page.evaluate('wait()')
+        assert server.held.wait(WAIT), seen
+        seen['records'] = sorted(Profile(case).visits())
+        seen['deleted'] = pages.delete(True)
+        seen['after'] = pages.look('file')
+        seen['runs'] = page.evaluate('new Promise(done => { const old = ticks; setTimeout(() => done(ticks > old), 500) })',
+                                     awaitPromise=True)
+        seen['again'] = load()
+        seen['and cached'] = load()
+        server.release.set()
+        until(lambda: page.evaluate('late') != 'waits')
+        late = page.evaluate('late')
+    assert seen == {'first': ([True, 'data'], [1, 1]), 'second': ([True, 'data'], [0, 0]), 'records': [], 'deleted': (True, []), 'after': CHANGED,
+                    'runs': True, 'again': ([True, 'data'], [1, 1]), 'and cached': seen['and cached']}, (seen, late)
+    return dict(seen, late=late)
 
 
 def redirects(case):
@@ -847,6 +1036,10 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'delete-while-downloading': (lambda case: deletion_while_downloading(case, False), ENCRYPTED),
     'delete-all-while-downloading': (lambda case: deletion_while_downloading(case, True), ENCRYPTED),
     'delete-all-leaves-the-app': (deletion_leaves_the_app, ENCRYPTED),
+    'app-page-alone': (app_page_alone, ENCRYPTED),
+    'app-page-same-host': (app_page_same_host, ENCRYPTED),
+    'app-page-with-an-origin': (app_page_with_an_origin, ENCRYPTED),
+    'app-page-of-a-file': (app_page_of_a_file, ENCRYPTED),
     'redirects': (redirects, ENCRYPTED),
     'download-address': (download_address, ENCRYPTED),
     'two-views': (two_views, ENCRYPTED),

@@ -811,7 +811,7 @@ def app_page_of_a_file(case):
         until(lambda: page.evaluate('late') != 'waits')
         late = page.evaluate('late')
     assert seen == {'first': ([True, 'data'], [1, 1]), 'second': ([True, 'data'], [0, 0]), 'records': [], 'deleted': (True, []), 'after': CHANGED,
-                    'runs': True, 'again': ([True, 'data'], [1, 1]), 'and cached': seen['and cached']}, (seen, late)
+                    'runs': True, 'again': ([True, 'data'], [1, 1]), 'and cached': ([True, 'data'], [0, 0])}, (seen, late)
     return dict(seen, late=late)
 
 
@@ -1246,6 +1246,26 @@ def zoom_off(case):
         views.expect('plain', 150)
 
 
+def zoom_default(case):
+    """A view without a size of its own follows the default, one with a size keeps it."""
+    with sizes(case) as views:
+        def default(percent):
+            assert case.app.ask('set-preference', 'context', 'set-preference', path='partition.default_zoom_level',
+                                value={'x': level(percent)})['ok']
+        for name in ('own', 'sized'):
+            views.open(name, '/one')
+        views.set('own', 150)
+        for name in ('own', 'sized'):
+            case.app.ask('zoom-per-view', name, 'zoom-per-view', on=True)
+            views.becomes(name, 100)
+        views.set('sized', 200)
+        default(120)
+        views.becomes('own', 120)
+        views.expect('own', 120)
+        views.expect('sized', 200)
+        views.go('own', '/two', 120)
+
+
 def zoom_by_site(case):
     """Without the mode everything is as before."""
     with sizes(case) as views:
@@ -1327,6 +1347,7 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'zoom-before-first-page': (zoom_before_first_page, regular.MODES),
     'zoom-popup': (zoom_popup, regular.MODES),
     'zoom-off': (zoom_off, regular.MODES),
+    'zoom-default': (zoom_default, ENCRYPTED),
     'zoom-by-site': (zoom_by_site, regular.MODES),
     'zoom-stores-nothing': (zoom_stores_nothing, ENCRYPTED),
 }

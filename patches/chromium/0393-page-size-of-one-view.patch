@@ -95,7 +95,18 @@
    if (UsesTemporaryZoomLevel(rfh_id)) {
      SetTemporaryZoomLevel(rfh_id, level);
    } else {
-@@ -605,6 +613,19 @@
+@@ -566,7 +574,9 @@
+ bool HostZoomMapImpl::UsesTemporaryZoomLevel(
+     const GlobalRenderFrameHostId& rfh_id) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+-  return temporary_zoom_levels_.contains(rfh_id);
++  // The size of the view comes first, also over an older one of this page.
++  return temporary_zoom_levels_.contains(rfh_id) &&
++         !AlloyViewZoomLevel(RenderFrameHost::FromID(rfh_id));
+ }
+ 
+ void HostZoomMapImpl::SetNoLongerUsesTemporaryZoomLevel(
+@@ -605,6 +615,19 @@
    change.host = GetHostFromProcessFrame(rfh);
    change.zoom_level = level;
  

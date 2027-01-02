@@ -493,6 +493,10 @@ void Perform(const std::string& line) {
     contexts[name].profile->GetSiteRecordDetails(text("url"), new Details(name));
   } else if (verb == "preferences") {
     EmitPreferences(name);
+  } else if (verb == "set-preference") {
+    CefString error;
+    EmitResult("set-preference", name, contexts[name].request->SetPreference(
+        text("path"), command->GetValue("value")->Copy(), error));
   } else if (verb == "delete-all") {
     contexts[name].profile->DeleteAllSiteRecords(new Deleted(name));
   } else if (verb == "own-pages") {

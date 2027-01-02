@@ -107,6 +107,17 @@ TEST_F(ViewZoomTest, AnUntouchedSizeIsTheDefaultAndOneThatWasSetIsNot) {
   EXPECT_DOUBLE_EQ(2.0, Size(web_contents()));
 }
 
+TEST_F(ViewZoomTest, AnOlderSizeOfThePageAloneDoesNotCount) {
+  Show(web_contents(), site_);
+  const auto page = web_contents()->GetPrimaryMainFrame()->GetGlobalId();
+  sites()->SetTemporaryZoomLevel(page, 1.0);
+  ASSERT_TRUE(sites()->UsesTemporaryZoomLevel(page));
+  content::SetAlloyZoomPerView(*web_contents(), true);
+  // Otherwise the page would not be told of a new default.
+  EXPECT_FALSE(sites()->UsesTemporaryZoomLevel(page));
+  EXPECT_DOUBLE_EQ(0.0, Size(web_contents()));
+}
+
 TEST_F(ViewZoomTest, AChangeIsToldAsOneThatNobodyStores) {
   content::SetAlloyZoomPerView(*web_contents(), true);
   Show(web_contents(), site_);

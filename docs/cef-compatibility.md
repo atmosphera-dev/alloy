@@ -60,6 +60,13 @@ in `cef_server.h`. `cef_trace.h` retains the trace-time clock.
 See [app requests and downloads](app-network.md) and [guard events and traffic
 settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 
+What your app answers with a `CefResourceHandler`, also on a custom scheme, follows the
+rules of the web: a page shows or runs it, but reads it only from its own origin or with
+`Access-Control-Allow-Origin`. A page in a sandbox without `allow-same-origin` has no
+origin of its own, so it needs the header even for files beside it. With the header, a
+page sees further response headers only if `Access-Control-Expose-Headers` names them.
+`CefAddCrossOriginWhitelistEntry` still opens an origin to another one.
+
 | # | Surveyed API or setting | Disposition | Alloy behavior or replacement |
 |---|---|---|---|
 | 32 | `CefURLRequest::Create` | Removed | Use `AlloyCreateAppRequest` with a declared purpose and an explicit request context. |

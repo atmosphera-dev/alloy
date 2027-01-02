@@ -4,6 +4,8 @@ import("//testing/test.gni")
 
 source_set("app_network") {
   sources = [
+    "app_answer.cc",
+    "app_answer.h",
     "app_download.cc",
     "app_download.h",
     "app_request.cc",
@@ -13,6 +15,7 @@ source_set("app_network") {
     "//base",
     "//net",
     "//services/network/public/cpp",
+    "//services/network/public/mojom:mojom_shared",
     "//url",
   ]
   deps = [
@@ -37,8 +40,12 @@ source_set("browser_context") {
 }
 
 test("alloy_app_network_unittests") {
-  sources = [ "app_network_unittest.cc" ]
+  sources = [
+    "app_answer_unittest.cc",
+    "app_network_unittest.cc",
+  ]
   deps = [
+    ":app_network",
     ":browser_context",
     "//base/test:run_all_unittests",
     "//base/test:test_support",

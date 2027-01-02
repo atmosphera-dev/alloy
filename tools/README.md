@@ -564,6 +564,12 @@ python3 repo/tools/regular_page_probe.py --out src/out/Release_Alloy \
     --evidence evidence/regular-pages
 ```
 
+`regular_answers_probe.py`, with the same app and options, loads pictures, styles,
+scripts, fonts, sound and film that the app answers with a `CefResourceHandler`. They
+have to show and run in a page, but the page may read them only from its own origin,
+with `Access-Control-Allow-Origin`, or if the app allowed it. An answer for an address
+of the web has to be like the one of the web.
+
 `portal_probe.py -- COMMAND` runs a browser command on a private session bus and
 fails if it asks the desktop portals for a proxy or for the network state:
 

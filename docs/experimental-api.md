@@ -30,6 +30,7 @@ and multi-account designs.
 | 16 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
 | 17 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
 | 18 | `alloy_clipboard.h` | [Clipboard of the desktop](app-clipboard.md) for regular views without a window system |
+| 19 | `alloy_view.h` | [A page size that belongs to one view](zoom-settings.md#a-page-size-that-belongs-to-one-view) |
 
 Define `CEF_API_VERSION=CEF_EXPERIMENTAL` for an SDK consumer. Before using
 the API, call `cef_api_hash(CEF_API_VERSION, 0)` and compare the non-null result
@@ -124,7 +125,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`f5ab3f29def44c914c0f201eb4356f393f15a97f`; update that pin for an intentional
+`537c2426f8d1a34613a1249df46c940d4248c94e`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

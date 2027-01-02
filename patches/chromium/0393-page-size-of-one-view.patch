@@ -1,0 +1,196 @@
+--- a/components/zoom/zoom_controller.cc
++++ b/components/zoom/zoom_controller.cc
+@@ -13,6 +13,7 @@
+ #include "brave/alloy/site_records/request_context_policy.h"
+ #include "components/zoom/zoom_event_manager.h"
+ #include "components/zoom/zoom_observer.h"
++#include "content/public/browser/alloy_view_zoom.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/host_zoom_map.h"
+@@ -210,6 +211,22 @@
+     const scoped_refptr<const ZoomRequestClient>& client) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+   auto* rfh = GetRenderFrameHost();
++  // The size of a view needs neither a site nor a live page: the next page has it too.
++  if ((zoom_mode_ == ZOOM_MODE_DEFAULT || zoom_mode_ == ZOOM_MODE_ISOLATED) &&
++      content::AlloyViewZoomLevel(rfh)) {
++    last_client_ = client;
++    DCHECK(!event_data_);
++    event_data_ = std::make_unique<ZoomChangedEventData>(
++        web_contents(), rfh->GetFrameTreeNodeId(), GetZoomLevel(), zoom_level,
++        zoom_mode_, false /* can_show_bubble */);
++    content::SetAlloyViewZoomLevel(rfh, zoom_level);
++    // The map names the site of a change. Before the first page there is none.
++    if (event_data_) {
++      UpdateState(std::string());
++    }
++    last_client_ = nullptr;
++    return true;
++  }
+   // Cannot zoom in disabled mode. Also, don't allow changing zoom level on
+   // a crashed tab, an error page or an interstitial page.
+   if (zoom_mode_ == ZOOM_MODE_DISABLED ||
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3697,7 +3697,7 @@
+ 
+   sources += [ "alloy_network_generation.cc", "alloy_network_generation.h" ]
+ 
+-  sources += [ "alloy_document_identity.cc" ]
++  sources += [ "alloy_document_identity.cc", "alloy_view_zoom.cc" ]
+   sources += [
+     "alloy_embedded_state.cc",
+     "alloy_embedded_state.h",
+--- a/content/browser/client_hints/client_hints.cc
++++ b/content/browser/client_hints/client_hints.cc
+@@ -27,6 +27,7 @@
+ #include "content/browser/renderer_host/navigator.h"
+ #include "content/browser/renderer_host/navigator_delegate.h"
+ #include "content/browser/renderer_host/render_view_host_impl.h"
++#include "content/public/browser/alloy_view_zoom.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/client_hints_controller_delegate.h"
+@@ -333,7 +334,10 @@
+   }
+ #endif
+ 
+-  double zoom_factor = GetZoomFactor(context, url);
++  const auto view_zoom = AlloyViewZoomLevel(
++      frame_tree_node ? frame_tree_node->current_frame_host() : nullptr);
++  double zoom_factor = view_zoom ? blink::ZoomLevelToZoomFactor(*view_zoom)
++                                 : GetZoomFactor(context, url);
+   if (zoom_factor > 0) {
+     viewport_size = ScaleToRoundedSize(viewport_size, 1.0 / zoom_factor);
+   }
+--- a/content/browser/host_zoom_map_impl.cc
++++ b/content/browser/host_zoom_map_impl.cc
+@@ -17,6 +17,7 @@
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_process_host_impl.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/browser/alloy_view_zoom.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/content_browser_client.h"
+@@ -535,6 +536,9 @@
+     GlobalRenderFrameHostId rfh_id) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+ 
++  if (auto level = AlloyViewZoomLevel(RenderFrameHost::FromID(rfh_id)))
++    return *level;
++
+   if (UsesTemporaryZoomLevel(rfh_id))
+     return GetTemporaryZoomLevel(rfh_id);
+ 
+@@ -555,6 +559,10 @@
+     double level) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+ 
++  if (SetAlloyViewZoomLevel(RenderFrameHost::FromID(rfh_id), level)) {
++    return;
++  }
++
+   if (UsesTemporaryZoomLevel(rfh_id)) {
+     SetTemporaryZoomLevel(rfh_id, level);
+   } else {
+@@ -605,6 +613,19 @@
+   change.host = GetHostFromProcessFrame(rfh);
+   change.zoom_level = level;
+ 
++  NotifyZoomLevelChanged(change);
++}
++
++void HostZoomMapImpl::NotifyAlloyViewZoomChanged(
++    const GlobalRenderFrameHostId& rfh_id) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
++  auto* rfh = RenderFrameHostImpl::FromID(rfh_id);
++  // Temporary, so nobody takes it for a level of the site.
++  HostZoomMap::ZoomLevelChange change;
++  change.mode = HostZoomMap::ZOOM_CHANGED_TEMPORARY_ZOOM;
++  change.host = GetHostFromProcessFrame(rfh);
++  change.zoom_level = GetZoomLevelForWebContents(
++      WebContentsImpl::FromRenderFrameHostImpl(rfh), rfh_id);
+   NotifyZoomLevelChanged(change);
+ }
+ 
+--- a/content/browser/host_zoom_map_impl.h
++++ b/content/browser/host_zoom_map_impl.h
+@@ -96,6 +96,9 @@
+ 
+   void SendErrorPageZoomLevelRefresh();
+ 
++  // The view that shows `rfh_id` got another level, or its own level on or off.
++  void NotifyAlloyViewZoomChanged(const GlobalRenderFrameHostId& rfh_id);
++
+   void SetClockForTesting(base::Clock* clock) override;
+ 
+ #if BUILDFLAG(IS_ANDROID)
+--- a/content/browser/media/captured_surface_controller.cc
++++ b/content/browser/media/captured_surface_controller.cc
+@@ -12,6 +12,7 @@
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/renderer_host/render_widget_host_impl.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/browser/alloy_view_zoom.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/global_routing_id.h"
+ #include "content/public/browser/host_zoom_map.h"
+@@ -271,9 +272,12 @@
+     return new_zoom_level.error();
+   }
+ 
+-  host_zoom_map->SetTemporaryZoomLevel(
+-      captured_wc->GetPrimaryMainFrame()->GetGlobalId(),
+-      new_zoom_level.value());
++  if (!SetAlloyViewZoomLevel(captured_wc->GetPrimaryMainFrame(),
++                             new_zoom_level.value())) {
++    host_zoom_map->SetTemporaryZoomLevel(
++        captured_wc->GetPrimaryMainFrame()->GetGlobalId(),
++        new_zoom_level.value());
++  }
+ 
+   capturer_wci->DidCapturedSurfaceControl();
+ 
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -7,6 +7,7 @@
+ #include "content/public/browser/alloy_document_state.h"
+ #include "content/browser/alloy_embedded_state.h"
+ #include "content/public/browser/alloy_document_state.h"
++#include "content/public/browser/alloy_view_zoom.h"
+ 
+ #include <stddef.h>
+ 
+@@ -5922,6 +5923,9 @@
+   // Sets the newly created WebContents WindowOpenDisposition.
+   new_contents_impl->original_window_open_disposition_ = params.disposition;
+ 
++  // Before the delegate hears of it, and before a renderer gets its first size.
++  InheritAlloyZoomPerView(*this, *new_contents_impl);
++
+   // If the new frame has a name, make sure any SiteInstances that can find
+   // this named frame have proxies for it.  Must be called after
+   // SetSessionStorageNamespace, since this calls CreateRenderView, which uses
+@@ -10052,6 +10056,10 @@
+     // just return the zoom level of this WebContents, as that will most often
+     // be right.
+     return HostZoomMap::GetZoomLevel(this);
++  }
++
++  if (auto level = AlloyViewZoomLevel(rfh)) {
++    return *level;
+   }
+ 
+   GURL url;
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -37,6 +37,7 @@
+     "alloy_site_retirement.h",
+     "alloy_document_identity.h",
+     "alloy_capture_view.h",
++    "alloy_view_zoom.h",
+     "anchor_element_preconnect_delegate.h",
+     "attribution_data_model.cc",
+     "attribution_data_model.h",

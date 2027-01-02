@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -45,6 +46,24 @@ class RegularPageProbe(unittest.TestCase):
             self.assertEqual(server.asked, ['/', '/'])
         finally:
             server.stop()
+
+    def test_a_size_in_percent_is_a_zoom_level_and_back(self):
+        for percent in (50, 100, 120, 150, 175, 200):
+            self.assertAlmostEqual(100 * 1.2 ** probe.level(percent), percent)
+        self.assertEqual(probe.level(100), 0)
+
+    def test_the_first_picture_of_a_page_counts(self):
+        red, width = probe.COLORS['/one'], round(probe.MARK * 1.5)
+
+        def views(*pictures):
+            events = [dict(event='drawn', name='view', color=color, width=found) for color, found in pictures]
+            app = SimpleNamespace(events=events, wait=lambda event, name, matches, after: next(filter(
+                matches, events[after:])))
+            return SimpleNamespace(app=app)
+        # White comes first, and another page does not count.
+        probe.Sizes.drawn(views((0xffffff, 800), (probe.COLORS['/two'], 100), (red, width)), 'view', '/one', 150, 0)
+        with self.assertRaises(AssertionError):
+            probe.Sizes.drawn(views((red, probe.MARK), (red, width)), 'view', '/one', 150, 0)
 
     def test_every_case_names_modes_that_exist(self):
         for name, (check, modes) in probe.CASES.items():

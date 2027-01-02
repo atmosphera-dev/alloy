@@ -781,6 +781,7 @@ test("alloy_native_grants_unittests") {
     "site_retirement_unittest.cc",
     "stateless_spelling_owner_unittest.cc",
     "upstream_defaults_unittest.cc",
+    "view_zoom_unittest.cc",
   ]
   deps = [
     ":capabilities",
@@ -795,6 +796,7 @@ test("alloy_native_grants_unittests") {
     ":profile_subscription_source",
     ":profile_adblock_service",
     ":native_profile_preferences",
+    "//components/zoom",
     "//components/supervised_user/core/browser",
     "//components/file_access",
     "//brave/browser/brave_shields:brave_shields_impl",

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Pages of regular off-screen views: find in page, and what pages that failed leave behind.
+"""Pages of regular off-screen views: find in page, what pages that failed leave behind, and
+a page size that belongs to one view.
 
 It uses the app and the runner of regular_devtools_probe.py. Every case runs in its own app
 process. A site record and its token are read as an app reads them: with ListSiteRecords,
@@ -11,6 +12,7 @@ from contextlib import contextmanager
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import socket
 import ssl
@@ -1023,6 +1025,280 @@ def failed_frame(case):
     return dict(good=good, refused=refused)
 
 
+# A page size that belongs to one view.
+MARK = 100  # The width of the mark in the corner of each page, in CSS pixels.
+COLORS = {'/one': 0xc00010, '/two': 0x00a020, '/three': 0x1020c0, '/held': 0x900090}
+STEP_OUT, STEP_RESET, STEP_IN = range(3)  # cef_zoom_command_t
+ZOOM_PREFERENCE = 'per_host_zoom_levels'
+
+
+def level(percent):
+    return math.log(percent / 100, 1.2)
+
+
+def marked_page(path, frame=None, more=''):
+    """A page that shows its size in its corner, and says whether it came from the cache."""
+    return (f'<!doctype html><title>{path}</title><body style="margin:0;background:#fff">'
+            f'<div style="position:absolute;left:0;top:0;width:{MARK}px;height:{MARK}px;'
+            f'background:#{COLORS[path]:06x}"></div>'
+            + (f'<iframe src="{frame}" style="margin-top:200px"></iframe>' if frame else '') +
+            '<script>window.restored = 0; addEventListener("pageshow", e => { restored += e.persisted })</script>'
+            f'{more}</body>')
+
+
+SIZE_FRAME = ('<!doctype html><script>onmessage = e => '
+              'parent.postMessage({size: devicePixelRatio}, "*")</script>')
+
+
+class Sizes:
+    """Views of one context on pages with a mark."""
+
+    def __init__(self, case, server):
+        self.case, self.app, self.server = case, case.app, server
+        case.port = server.port
+        frame = case.url(f'frame{case.secret}.localhost', path='/size')
+        # Asked again each time, but free to wait in the back/forward cache, unlike with no-store.
+        again = ('Cache-Control', 'no-cache')
+        server.pages.update({path: (200, marked_page(path, frame), None, again) for path in COLORS})
+        server.pages['/size'] = (200, SIZE_FRAME, None)
+
+    def url(self, path, site=None):
+        return self.case.url(site, path=path)
+
+    def open(self, name, path, site=None, zoom=None):
+        fields = dict(zoom=dict(level=level(zoom))) if zoom else {}
+        self.app.send('view', name, context='context', url=self.url(path, site), **fields)
+        self.case.loaded(name, self.url(path, site))
+        return regular.Inspector(self.app, name)
+
+    def set(self, name, percent):
+        self.app.send('zoom', name, level=level(percent))
+        self.becomes(name, percent)
+
+    def becomes(self, name, percent):
+        page = regular.Inspector(self.app, name)
+        assert page.evaluate(f"""new Promise(done => {{ let left = 300; const look = () =>
+            Math.abs(devicePixelRatio - {percent / 100}) < 0.001 ? done(true)
+            : --left ? requestAnimationFrame(look) : done(false); look(); }})""", awaitPromise=True), \
+            (name, percent, page.evaluate('devicePixelRatio'))
+
+    def expect(self, name, percent):
+        """The page, its frame of another site and the app agree on the size, without waiting for it."""
+        page = regular.Inspector(self.app, name)
+        seen = dict(page=page.evaluate('devicePixelRatio'),
+                    app=1.2 ** self.app.ask('zoom-level', name, 'zoom-level')['level'])
+        if page.evaluate('!!document.querySelector("iframe")'):
+            seen['frame'] = page.evaluate("""new Promise(done => {
+                addEventListener('message', e => done(e.data.size), {once: true});
+                document.querySelector('iframe').contentWindow.postMessage('size', '*'); })""", awaitPromise=True)
+        assert all(abs(value - percent / 100) < 0.001 for value in seen.values()), (name, percent, seen)
+        return seen
+
+    def drawn(self, name, path, percent, after):
+        """Every picture of the page since `after`, so also its first, has this size."""
+        self.app.wait('drawn', name, lambda row: row['color'] == COLORS[path], after)
+        widths = [row['width'] for row in self.app.events[after:]
+                  if (row['event'], row['name']) == ('drawn', name) and row['color'] == COLORS[path]]
+        assert set(widths) == {round(MARK * percent / 100)}, (name, path, percent, widths)
+
+    def go(self, name, path, percent, site=None, verb='load', drawn=True):
+        """Another page in the view: what it draws and what it says."""
+        after = len(self.app.events)
+        url = self.url(path, site)
+        self.app.send(verb, name, url=url)
+        self.case.loaded(name, url, after)
+        if drawn:
+            self.drawn(name, path, percent, after)
+        return self.expect(name, percent)
+
+    def stored(self, name='context'):
+        """The sizes that the profile stores for sites. In memory they are not in the preferences."""
+        kept = self.app.ask('preferences', name, 'preferences')['values'].get('partition', {}).get(ZOOM_PREFERENCE, {})
+        return {host: round(100 * 1.2 ** entry['zoom_level'])
+                for hosts in kept.values() for host, entry in hosts.items()}
+
+
+@contextmanager
+def sizes(case):
+    case.start()
+    case.open_context()
+    with serving() as server:
+        yield Sizes(case, server)
+
+
+def zoom_one_view(case):
+    """The size stays with the view on every page, and the other view on the site keeps its own."""
+    with sizes(case) as views:
+        app, other, log = case.app, case.other, {}
+        plain = views.open('plain', '/one')
+        own = views.open('own', '/one', zoom=100)
+        views.expect('own', 100)
+        views.set('own', 150)
+        log['first'] = views.expect('own', 150)
+        log['reload'] = views.go('own', '/one', 150, verb='reload')
+        log['new page'] = views.go('own', '/two', 150)
+        log['new site'] = views.go('own', '/three', 150, site=other)
+        for name, verb, path, site in (('back', 'back', '/two', None), ('back again', 'back', '/one', None),
+                                       ('forward', 'forward', '/two', None)):
+            log[name] = dict(views.go('own', path, 150, site=site, verb=verb), restored=own.evaluate('restored'))
+        # A page that the view left in another size.
+        views.set('own', 120)
+        log['back to a changed size'] = dict(views.go('own', '/one', 120, verb='back'), restored=own.evaluate('restored'))
+        views.set('own', 150)
+        gone = f'http://gone{case.secret}.localhost:{free_port()}/'
+        after = len(app.events)
+        app.send('load', 'own', url=gone)
+        failed(case, 'own', gone, after)
+        assert committed(case, 'own', gone)
+        log['error page'] = views.expect('own', 150)
+        views.go('own', '/one', 150)
+        own.send('Page.crash')
+        app.wait('crashed', 'own')
+        log['after a crash'] = views.go('own', '/one', 150, verb='reload')
+        # The app's own commands for the size.
+        app.ask('zoom-step', 'own', 'zoom-step', step=STEP_IN)
+        views.becomes('own', 175)
+        app.ask('zoom-step', 'own', 'zoom-step', step=STEP_RESET)
+        views.becomes('own', 100)
+        views.set('own', 150)
+        views.expect('plain', 100)
+        assert plain.evaluate('devicePixelRatio') == 1
+        assert not views.stored(), views.stored()
+    return log
+
+
+def zoom_before_first_page(case):
+    """A size set right after the view was created is that of its first picture."""
+    with sizes(case) as views:
+        seen = {}
+        for name, percent in (('large', 150), ('small', 50), ('untouched', 100)):
+            views.open(name, '/one', zoom=percent)
+            views.drawn(name, '/one', percent, 0)
+            seen[name] = views.expect(name, percent)
+    return seen
+
+
+def zoom_popup(case):
+    """A popup has the mode from its first picture on, and starts at the default size."""
+    with sizes(case) as views:
+        app, other, seen = case.app, case.other, {}
+        target = views.url('/two', other)
+        keeps = case.mode != 'stateless'
+        if keeps:  # The popup's site has a size of its own.
+            views.open('plain', '/two', site=other)
+            views.set('plain', 150)
+        opener = views.open('opener', '/one', zoom=120)
+        features = {'window.open': "window.open(URL)", 'noopener': "window.open(URL, '', 'noopener')",
+                    'link': "{ const a = document.createElement('a'); a.href = URL; a.target = '_blank';"
+                            " document.body.append(a); a.click() }"}
+
+        def popup(view, script, url=target):
+            after = len(app.events)
+            view.call('Runtime.evaluate', expression=script.replace('URL', json.dumps(url)), userGesture=True)
+            return app.wait('popup', view.view, after=after)['view']
+
+        for how, script in features.items():
+            name = popup(opener, script)
+            case.loaded(name, target)
+            views.drawn(name, '/two', 100, 0)
+            seen[how] = views.expect(name, 100)
+            views.set(name, 200)
+            views.go(name, '/one', 200)
+            views.expect('opener', 120)
+            if keeps:
+                views.expect('plain', 150)
+        # The opener is gone before the popup has a page.
+        for how in ('window.open', 'noopener'):
+            leaving = views.open(f'leaving-{how}', '/one', zoom=120)
+            views.server.held.clear()
+            views.server.release.clear()
+            held = views.url('/held', other)
+            name = popup(leaving, features[how], held)
+            assert views.server.held.wait(WAIT)
+            app.ask('close', leaving.view, 'closed')
+            views.server.release.set()
+            case.loaded(name, held)
+            views.drawn(name, '/held', 100, 0)
+            seen[f'{how}, opener gone'] = views.expect(name, 100)
+        # Without the mode a popup goes by its site, as always.
+        name = popup(views.open('ordinary', '/one'), features['window.open'])
+        case.loaded(name, target)
+        seen['without the mode'] = views.expect(name, 150 if keeps else 100)
+        assert views.stored() == ({other: 150} if case.mode == 'encrypted' else {}), views.stored()
+    return seen
+
+
+def zoom_off(case):
+    """Turned off, the sizes of the sites count again. They were kept all the time."""
+    with sizes(case) as views:
+        keeps = case.mode != 'stateless'
+        views.open('plain', '/one')
+        views.set('plain', 150)
+        views.open('own', '/one')
+        views.expect('own', 150 if keeps else 100)
+        case.app.ask('zoom-per-view', 'own', 'zoom-per-view', on=True)
+        views.becomes('own', 100)
+        views.set('own', 200)
+        views.expect('plain', 150)
+        case.app.ask('zoom-per-view', 'own', 'zoom-per-view', on=False)
+        views.becomes('own', 150 if keeps else 100)
+        views.go('own', '/two', 150 if keeps else 100)
+        views.expect('plain', 150)
+
+
+def zoom_by_site(case):
+    """Without the mode everything is as before."""
+    with sizes(case) as views:
+        keeps = case.mode != 'stateless'
+        views.open('first', '/one')
+        views.open('second', '/one')
+        views.set('second', 150)
+        if keeps:
+            views.becomes('first', 150)
+        else:
+            views.expect('first', 100)
+        # Stateless, the same page comes back in another size, and the old picture may still be shown.
+        views.go('second', '/one', 150 if keeps else 100, verb='reload', drawn=keeps)
+        views.go('second', '/two', 150 if keeps else 100)
+        views.go('second', '/three', 100, site=case.other)
+        assert views.stored() == ({case.site: 150} if case.mode == 'encrypted' else {}), views.stored()
+        if case.mode == 'encrypted':
+            Profile(case).reopen()
+            views.open('later', '/one')
+            views.expect('later', 150)
+
+
+def zoom_stores_nothing(case):
+    """The size of a view leaves the profile as it was, also once it was locked."""
+    with sizes(case) as views:
+        profile = Profile(case)
+        views.open('plain', '/one', site=case.other)
+        views.set('plain', 120)
+        views.open('own', '/one', zoom=100)
+        views.go('own', '/two', 100, site=case.other)
+        views.go('own', '/one', 100)
+
+        def kept():
+            return dict(visits=sorted(profile.visits()), sizes=views.stored(),
+                        named=names(profile.preferences(), case.site))
+        before = dict(kept(), preferences=profile.preferences())
+        views.set('own', 150)
+        after = dict(kept(), preferences=profile.preferences())
+        assert before == after, dict(before=before, after=after)
+        for path, site in (('/two', case.other), ('/one', None)):
+            views.go('own', path, 150, site=site)
+        assert kept() == {key: before[key] for key in kept()}, (before, kept())
+        profile.reopen()
+        assert kept() == {key: before[key] for key in kept()}, (before, kept())
+        views.open('later', '/one')
+        views.expect('later', 100)
+        views.open('later-own', '/one', zoom=100)
+        views.expect('later-own', 100)
+        views.open('later-other', '/one', site=case.other)
+        views.expect('later-other', 120)
+    return dict(sizes=before['sizes'], visits=before['visits'])
+
+
 ENCRYPTED = ('encrypted',)
 CASES = {  # Name: the check and the modes in which its situation exists.
     'find': (find, regular.MODES),
@@ -1047,6 +1323,12 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'next-page': (next_page, ENCRYPTED),
     'error-status': (error_status, ENCRYPTED),
     'failed-frame': (failed_frame, ENCRYPTED),
+    'zoom-one-view': (zoom_one_view, regular.MODES),
+    'zoom-before-first-page': (zoom_before_first_page, regular.MODES),
+    'zoom-popup': (zoom_popup, regular.MODES),
+    'zoom-off': (zoom_off, regular.MODES),
+    'zoom-by-site': (zoom_by_site, regular.MODES),
+    'zoom-stores-nothing': (zoom_stores_nothing, ENCRYPTED),
 }
 
 

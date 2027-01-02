@@ -556,6 +556,8 @@ a page. Sites that were there before keep their record, date and noise token.
 Deleting one site or all has to clear what Alloy remembers in memory too, also of sites
 without a record, and to leave the app's own requests and its pages without a record,
 also if a web site has the same host.
+A page size of one view has to be in the first picture of each page, stay with the
+view, and be stored nowhere.
 
 ```sh
 python3 repo/tools/regular_page_probe.py --out src/out/Release_Alloy \

@@ -548,6 +548,15 @@ python3 repo/tools/regular_devtools_probe.py --sdk sdk/alloy-0.2.0-linux-x64 \
     --evidence evidence/regular-devtools-sdk
 ```
 
+`regular_page_probe.py` uses the same app and options for pages of regular views.
+Find in page has to bring a match far down into view, also in a frame of another
+site.
+
+```sh
+python3 repo/tools/regular_page_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/regular-pages
+```
+
 `portal_probe.py -- COMMAND` runs a browser command on a private session bus and
 fails if it asks the desktop portals for a proxy or for the network state:
 

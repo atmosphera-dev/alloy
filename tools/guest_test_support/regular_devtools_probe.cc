@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // An app with regular off-screen views that inspects its own pages, driven by
-// regular_devtools_probe.py: one JSON command per input line, one JSON event per
-// output line. DevTools goes in through SendDevToolsMessage, or for one case
+// regular_devtools_probe.py and regular_page_probe.py: one JSON command per input
+// line, one JSON event per output line. DevTools goes in through SendDevToolsMessage, or for one case
 // ExecuteDevToolsMethod, and comes back only through OnDevToolsMessage.
 #include <cstdio>
 #include <functional>
@@ -17,6 +17,7 @@
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_registration.h"
 #include "include/cef_task.h"
@@ -97,15 +98,26 @@ void QuitWhenClosed() {
 }
 
 class View final : public CefClient,
+                   public CefFindHandler,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
                    public CefRenderHandler {
  public:
   explicit View(std::string name) : name_(std::move(name)) {}
 
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+
+  void OnFindResult(CefRefPtr<CefBrowser>, int, int count, const CefRect&,
+                    int active, bool last) override {
+    auto fields = Event("found", name_);
+    fields->SetInt("count", count);
+    fields->SetInt("active", active);
+    fields->SetBool("last", last);
+    Emit(fields);
+  }
 
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
     rect = CefRect(0, 0, 800, 600);
@@ -270,6 +282,9 @@ void Perform(const std::string& line) {
     browser->GetMainFrame()->LoadURL(text("url"));
   } else if (verb == "script") {
     browser->GetMainFrame()->ExecuteJavaScript(text("code"), "", 0);
+  } else if (verb == "find") {
+    browser->GetHost()->Find(text("text"), command->GetBool("forward"), false,
+                             command->GetBool("next"));
   } else if (verb == "zoom") {
     browser->GetHost()->SetZoomLevel(command->GetDouble("level"));
   } else if (verb == "close") {

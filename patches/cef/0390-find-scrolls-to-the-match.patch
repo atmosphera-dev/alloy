@@ -1,0 +1,10 @@
+--- a/libcef/browser/browser_host_base.cc
++++ b/libcef/browser/browser_host_base.cc
+@@ -621,6 +621,7 @@
+ 
+   find_in_page::FindTabHelper::FromWebContents(web_contents)
+       ->StartFinding(searchText.ToString16(), forward, matchCase, findNext,
++                     /*scroll_to_match=*/true,
+                      /*run_synchronously_for_testing=*/false);
+ }
+ 

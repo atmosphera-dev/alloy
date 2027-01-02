@@ -1,0 +1,15 @@
+Alloy artwork, non-commercial use only
+
+Copyright (C) 2026-2027 Alex Indigo
+
+The logo and icon files of Alloy are licensed separately from its source code.
+You may copy, show and pass on these files, unchanged or resized, for
+non-commercial purposes: for example in copies and forks of this repository,
+in documentation, and to refer to Alloy.
+
+Any other use needs permission from the copyright holder. This includes
+commercial use, and use as the logo of another project or product.
+
+The files are provided "as is", without warranty of any kind. They are not
+needed to build, use, change or pass on Alloy itself, and nothing here limits
+the license of its source code.

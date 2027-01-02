@@ -45,6 +45,7 @@
 #include "net/http/transport_security_state.h"
 #include "net/url_request/url_request_context.h"
 #include "services/network/cookie_manager.h"
+#include "services/network/public/cpp/alloy_retirement_target.h"
 #include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -158,7 +159,7 @@ TEST_F(FirstPartyRetirementTest, NativeNetworkMetadataRetiresSubdomainsAndPreser
   ASSERT_TRUE(hsts->ShouldUpgradeToSSL("sub.alpha.test", true));
   ASSERT_TRUE(hsts->ShouldUpgradeToSSL("beta.test", true));
   base::test::TestFuture<bool> retired;
-  owner.remote()->RetireAlloyRecordData("alpha.test", retired.GetCallback());
+  owner.remote()->RetireAlloyRecordData(network::mojom::AlloyRetirementTarget::NewSite("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get());
   EXPECT_FALSE(hsts->ShouldUpgradeToSSL("sub.alpha.test", true));
   EXPECT_TRUE(hsts->ShouldUpgradeToSSL("beta.test", true));
@@ -217,7 +218,7 @@ TEST_F(FirstPartyRetirementTest, RecordCookiesAreAwaitedAndTheirRetirementEndsWi
   store.log.clear();
 
   base::test::TestFuture<bool> retired;
-  owner.remote()->RetireAlloyRecordData("alpha.test", retired.GetCallback());
+  owner.remote()->RetireAlloyRecordData(network::mojom::AlloyRetirementTarget::NewSite("alpha.test"), retired.GetCallback());
   size_t answered = 0;
   // One flush for each deletion step, then the one that orders everything older.
   for (; answered < 3; ++answered) {
@@ -372,13 +373,77 @@ TEST_F(FirstPartyRetirementTest, AuthAndClientDecisionsRetireWithoutClearingProx
   scoped_refptr<net::SSLPrivateKey> key;
   ASSERT_TRUE(ssl->GetClientCertificate(ap, &cert, &key));
   base::test::TestFuture<bool> retired;
-  owner.remote()->RetireAlloyRecordData("alpha.test", retired.GetCallback());
+  owner.remote()->RetireAlloyRecordData(network::mojom::AlloyRetirementTarget::NewSite("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get());
   EXPECT_FALSE(auth->Lookup(a, net::HttpAuth::AUTH_SERVER, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, ak));
   EXPECT_TRUE(auth->Lookup(b, net::HttpAuth::AUTH_SERVER, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, bk));
   EXPECT_TRUE(auth->Lookup(a, net::HttpAuth::AUTH_PROXY, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, {}));
   EXPECT_FALSE(ssl->GetClientCertificate(ap, &cert, &key));
   EXPECT_TRUE(ssl->GetClientCertificate(bp, &cert, &key));
+}
+
+// One of everything that a network context keeps, of sites that nobody names.
+TEST_F(FirstPartyRetirementTest, EverySiteRetiresAllButTheProxyAndTheShippedList) {
+  base::test::ScopedFeatureList features;
+  features.InitAndEnableFeature(net::features::kPartitionConnectionsByNetworkIsolationKey);
+  NetworkRetirementTestContext owner({}, true);
+  auto* native = owner.context().url_request_context();
+  auto* session = native->http_transaction_factory()->GetSession();
+  auto* auth = session->http_auth_cache();
+  auto* ssl = session->ssl_client_context();
+  auto* hsts = native->transport_security_state();
+  auto* properties = native->http_server_properties();
+  auto* jar = native->cookie_store();
+  const net::AuthCredentials credentials(u"user", u"secret");
+  const url::SchemeHostPort proxy(GURL("https://proxy.test/"));
+  const auto add = [&](const url::SchemeHostPort& url, net::HttpAuth::Target role,
+                       const net::NetworkAnonymizationKey& key) {
+    auth->Add(url, role, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, key, "Basic realm=\"realm\"", credentials, "/");
+  };
+  add(proxy, net::HttpAuth::AUTH_PROXY, {});
+  const auto cookies = [&](const url::SchemeHostPort& url) {
+    base::test::TestFuture<const net::CookieAccessResultList&, const net::CookieAccessResultList&> read;
+    jar->GetCookieListWithOptionsAsync(url.GetURL(), net::CookieOptions::MakeAllInclusive(),
+                                       net::CookiePartitionKeyCollection(), read.GetCallback());
+    return read.Get<0>().size();
+  };
+  const auto known = [&](const char* address) {
+    const url::SchemeHostPort url{GURL(address)};
+    const net::SchemefulSite site(url.GetURL());
+    const auto key = net::NetworkAnonymizationKey::CreateFromFrameSite(site, site);
+    scoped_refptr<net::X509Certificate> cert; scoped_refptr<net::SSLPrivateKey> private_key;
+    return std::vector<bool>{
+        auth->Lookup(url, net::HttpAuth::AUTH_SERVER, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, key) != nullptr,
+        ssl->GetClientCertificate(net::HostPortPair::FromSchemeHostPort(url), &cert, &private_key),
+        hsts->ShouldUpgradeToSSL(url.host(), true), properties->GetSupportsSpdy(url, key), cookies(url) != 0};
+  };
+  const std::vector<const char*> sites{"https://sub.alpha.test/", "https://beta.test/"};
+  for (const auto* address : sites) {
+    const url::SchemeHostPort url{GURL(address)};
+    const net::SchemefulSite site(url.GetURL());
+    const auto key = net::NetworkAnonymizationKey::CreateFromFrameSite(site, site);
+    add(url, net::HttpAuth::AUTH_SERVER, key);
+    ssl->SetClientCertificate(net::HostPortPair::FromSchemeHostPort(url), nullptr, nullptr);
+    hsts->AddHSTS(url.host(), base::Time::Now() + base::Days(1), false);
+    properties->SetSupportsSpdy(url, key, true);
+    base::test::TestFuture<net::CookieAccessResult> set;
+    jar->SetCanonicalCookieAsync(std::make_unique<net::CanonicalCookie>(PersistentCookie(address, "kept")),
+                                 url.GetURL(), net::CookieOptions::MakeAllInclusive(), set.GetCallback(), std::nullopt);
+    ASSERT_TRUE(set.Get().status.IsInclude());
+    EXPECT_EQ(net::OK, owner.resolver().LoadIntoCache(
+        std::variant<url::SchemeHostPort, net::HostPortPair>(url), key, std::nullopt));
+    EXPECT_EQ(std::vector<bool>(5, true), known(address)) << address;
+  }
+  ASSERT_EQ(2u, owner.resolver().GetHostCache()->entries().size());
+  const bool shipped = hsts->ShouldUpgradeToSSL("accounts.google.com", true);
+  base::test::TestFuture<bool> retired;
+  owner.remote()->RetireAlloyRecordData(
+      network::ToAlloyRetirementTarget(net::AlloyNetworkRecordTarget::EverySite()), retired.GetCallback());
+  ASSERT_TRUE(retired.Get());
+  for (const auto* address : sites) EXPECT_EQ(std::vector<bool>(5, false), known(address)) << address;
+  EXPECT_TRUE(owner.resolver().GetHostCache()->entries().empty());
+  EXPECT_TRUE(auth->Lookup(proxy, net::HttpAuth::AUTH_PROXY, "realm", net::HttpAuth::AUTH_SCHEME_BASIC, {}));
+  EXPECT_TRUE(shipped); EXPECT_TRUE(hsts->ShouldUpgradeToSSL("accounts.google.com", true));
 }
 
 TEST_F(FirstPartyRetirementTest, DnsRetirementUsesTopSiteAndLeavesOtherCachedAnswers) {
@@ -396,7 +461,7 @@ TEST_F(FirstPartyRetirementTest, DnsRetirementUsesTopSiteAndLeavesOtherCachedAns
   ASSERT_EQ(2u, cache->entries().size());
   const auto originals = cache->entries();
   base::test::TestFuture<bool> retired;
-  owner.remote()->RetireAlloyRecordData("alpha.test", retired.GetCallback());
+  owner.remote()->RetireAlloyRecordData(network::mojom::AlloyRetirementTarget::NewSite("alpha.test"), retired.GetCallback());
   ASSERT_TRUE(retired.Get());
   for (const auto& [key, value] : originals) EXPECT_EQ(key.network_anonymization_key == bk,
       cache->Lookup(key, base::TimeTicks::Now()) != nullptr);
@@ -443,7 +508,7 @@ TEST_F(FirstPartyRetirementTest, ReportingRetirementWaitsForLoadAndPreservesOthe
                                   net::SiteForCookies::FromOrigin(b)),
       {{"alpha", "https://alpha.test/report"}, {"beta", "https://beta.test/report"}});
   base::test::TestFuture<bool> retired;
-  service->RetireAlloyRecord("alpha.test", retired.GetCallback());
+  service->RetireAlloyRecord(*net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   EXPECT_FALSE(retired.IsReady());
   store.FinishLoading(true);
   ASSERT_TRUE(retired.Get());
@@ -453,6 +518,11 @@ TEST_F(FirstPartyRetirementTest, ReportingRetirementWaitsForLoadAndPreservesOthe
   ASSERT_TRUE(endpoints.contains(b));
   ASSERT_EQ(1u, endpoints.at(b).size());
   EXPECT_EQ(GURL("https://beta.test/report"), endpoints.at(b).front().info.url);
+  base::test::TestFuture<bool> every;
+  service->RetireAlloyRecord(net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  ASSERT_TRUE(every.Get());
+  EXPECT_TRUE(cache->GetAllOrigins().empty());
+  EXPECT_TRUE(cache->GetV1ReportingEndpointsByOrigin().empty());
 }
 
 TEST_F(FirstPartyRetirementTest, NelRetirementWaitsForLoadAndRemovesTopSitePolicyOnly) {
@@ -467,13 +537,17 @@ TEST_F(FirstPartyRetirementTest, NelRetirementWaitsForLoadAndRemovesTopSitePolic
   for (const auto& key : {ak, bk}) service->OnHeader(key, cdn, net::IPAddress::IPv4Localhost(),
       R"({"report_to":"default","max_age":86400,"include_subdomains":true})");
   base::test::TestFuture<bool> retired;
-  service->RetireAlloyRecord("alpha.test", retired.GetCallback());
+  service->RetireAlloyRecord(*net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test"), retired.GetCallback());
   EXPECT_FALSE(retired.IsReady());
   store.FinishLoading(true);
   ASSERT_TRUE(retired.Get());
   const auto policies = service->GetPolicyKeysForTesting();
   EXPECT_FALSE(policies.contains({ak, cdn}));
   EXPECT_TRUE(policies.contains({bk, cdn}));
+  base::test::TestFuture<bool> every;
+  service->RetireAlloyRecord(net::AlloyNetworkRecordTarget::EverySite(), every.GetCallback());
+  ASSERT_TRUE(every.Get());
+  EXPECT_TRUE(service->GetPolicyKeysForTesting().empty());
 }
 }  // namespace
 }  // namespace alloy::site_records

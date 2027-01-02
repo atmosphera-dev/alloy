@@ -124,6 +124,13 @@ class SitePrefStore final : public PersistentPrefStore {
   bool KeepStored(std::string_view key, PrefValueMap* values) const;
   void SaveSoon();
   FileStatus FlushImpl();
+  // Ends what is stored of one site. |retire| ends its record, or keeps it without one, in
+  // the same commit as the settings of the others that named it. Its answer |harmless| says
+  // that there is nothing to end like this. Every other one but a refusal is a fault.
+  using Retire = base::FunctionRef<FileStatus(base::span<const SettingsReplacement>,
+                                              base::UnguessableToken*)>;
+  FileStatus RetireStored(const std::string& owner, Retire retire, FileStatus harmless,
+                          base::UnguessableToken* ticket);
   FileStatus RetireSelectedRecord(const RecordInfo& record, base::UnguessableToken* ticket,
                                  std::optional<int64_t> unchanged_visit);
   // kIntegrity if a damaged site has a part in it that is not stored. The parts of the

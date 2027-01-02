@@ -1,0 +1,823 @@
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -1069,6 +1069,16 @@
+   uint16 port = 443;
+ };
+ 
++// Every site of the context, and nothing that the app itself declared.
++struct AlloyEverySite {};
++
++// What a deletion is for. Each kind is named, so an address that is wrong or missing
++// never means every site.
++union AlloyRetirementTarget {
++  string site;
++  AlloyEverySite every_site;
++};
++
+ // A browser-owned prepared native snapshot. Dropping the endpoint revokes
+ // these same originals; Commit replies only after native work has drained.
+ [RequireContext=sandbox.mojom.Context.kBrowser]
+@@ -1239,7 +1249,7 @@
+ 
+   // R13 second stage, after native writers drain and before new admission.
+   // Retires record-owned values AND their bound native cookie/cache handles.
+-  RetireAlloyRecordData(string record_domain) => (bool success);
++  RetireAlloyRecordData(AlloyRetirementTarget target) => (bool success);
+ 
+   // Clears the HTTP cache logically for entries within the time range.
+   // Any entries matching the filter are immediately marked as deleted,
+@@ -1490,7 +1500,7 @@
+   // The engine's canonical R16 record identity, never renderer policy input.
+   [AllowedContext=sandbox.mojom.Context.kBrowser]
+   PrepareAlloyNetworkServiceRetirement(
+-      string record_domain, pending_receiver<AlloyNetworkRetirement> retirement)
++      AlloyRetirementTarget target, pending_receiver<AlloyNetworkRetirement> retirement)
+       => (bool prepared);
+ 
+   // Closes all open connections within this context.
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -330,7 +330,7 @@
+       base::Time end_time,
+       mojom::ClearDataFilterPtr filter,
+       ClearHttpCacheLogicallyCallback callback) override;
+-  void RetireAlloyRecordData(const std::string& record_domain,
++  void RetireAlloyRecordData(mojom::AlloyRetirementTargetPtr wire_target,
+                              RetireAlloyRecordDataCallback callback) override;
+   void ComputeHttpCacheSize(base::Time start_time,
+                             base::Time end_time,
+@@ -366,7 +366,7 @@
+                               DomainReliabilityClearMode mode,
+                               ClearDomainReliabilityCallback callback) override;
+   void PrepareAlloyNetworkServiceRetirement(
+-      const std::string& record_domain,
++      mojom::AlloyRetirementTargetPtr wire_target,
+       mojo::PendingReceiver<mojom::AlloyNetworkRetirement> retirement,
+       PrepareAlloyNetworkServiceRetirementCallback callback) override;
+   void CloseAllConnections(CloseAllConnectionsCallback callback) override;
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "services/network/network_context.h"
+ #include "net/base/alloy_network_record_target.h"
++#include "services/network/public/cpp/alloy_retirement_target.h"
+ #include "net/http/http_auth_cache.h"
+ #include "net/socket/ssl_client_socket.h"
+ #include "net/cookies/cookie_partition_key_collection.h"
+@@ -1511,9 +1512,9 @@
+   url_request_context_->http_server_properties()->Clear(barrier);
+ }
+ 
+-void NetworkContext::RetireAlloyRecordData(const std::string& record_domain,
++void NetworkContext::RetireAlloyRecordData(mojom::AlloyRetirementTargetPtr wire_target,
+                                           RetireAlloyRecordDataCallback callback) {
+-  auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(record_domain);
++  const auto target = FromAlloyRetirementTarget(*wire_target);
+   if (!target) { std::move(callback).Run(false); return; }
+   // Close retained script-cookie endpoints before touching the jar. All older
+   // CookieMonster operations are ordered before DeleteCookies on its sequence.
+@@ -1521,9 +1522,17 @@
+     if ((*it)->BelongsToAlloyRecord(*target)) it = restricted_cookie_managers_.erase(it);
+     else ++it;
+   }
+-  auto filter = mojom::ClearDataFilter::New();
+-  filter->type = mojom::ClearDataFilter_Type::DELETE_MATCHES;
+-  filter->domains.push_back(record_domain);
++  // For one site what names it, for every site Chromium's own way to say everything.
++  const auto filter = [&] {
++    return target->Match(
++        [](const std::string& domain) {
++          auto filter = mojom::ClearDataFilter::New();
++          filter->type = mojom::ClearDataFilter_Type::DELETE_MATCHES;
++          filter->domains.push_back(domain);
++          return filter;
++        },
++        [] { return mojom::ClearDataFilterPtr(); });
++  };
+   auto success = std::make_shared<bool>(true);
+   auto finished = base::BarrierClosure(11, base::BindOnce(
+       [](base::WeakPtr<NetworkContext> self, std::shared_ptr<bool> success,
+@@ -1535,40 +1544,51 @@
+         if (self) self->url_request_context_->cookie_store()->FlushStore(std::move(done));
+         else std::move(done).Run();
+       }, weak_factory_.GetWeakPtr(), success, std::move(callback)));
+-  auto cookies = mojom::CookieDeletionFilter::New();
+-  cookies->including_domains = std::vector<std::string>{record_domain};
+-  cookie_manager_->DeleteCookies(std::move(cookies), base::IgnoreArgs<uint32_t>(finished));
+-  for (const auto* scheme : {"http://", "https://"}) {
+-    auto partition = mojom::CookieDeletionFilter::New();
+-    partition->partitioned_state_only = true;
+-    partition->cookie_partition_key_collection = net::CookiePartitionKeyCollection::MatchesSite(
+-        net::SchemefulSite(GURL(base::StrCat({scheme, record_domain}))));
+-    cookie_manager_->DeleteCookies(std::move(partition), base::IgnoreArgs<uint32_t>(finished));
+-  }
++  target->Match(
++      [&](const std::string& domain) {
++        auto cookies = mojom::CookieDeletionFilter::New();
++        cookies->including_domains = std::vector<std::string>{domain};
++        cookie_manager_->DeleteCookies(std::move(cookies), base::IgnoreArgs<uint32_t>(finished));
++        for (const auto* scheme : {"http://", "https://"}) {
++          auto partition = mojom::CookieDeletionFilter::New();
++          partition->partitioned_state_only = true;
++          partition->cookie_partition_key_collection = net::CookiePartitionKeyCollection::MatchesSite(
++              net::SchemefulSite(GURL(base::StrCat({scheme, domain}))));
++          cookie_manager_->DeleteCookies(std::move(partition), base::IgnoreArgs<uint32_t>(finished));
++        }
++      },
++      [&] {
++        // All partitions at once.
++        cookie_manager_->DeleteCookies(mojom::CookieDeletionFilter::New(),
++                                       base::IgnoreArgs<uint32_t>(finished));
++        finished.Run(); finished.Run();
++      });
+   http_cache_data_removers_.push_back(HttpCacheDataRemover::CreateAndStart(
+-      url_request_context_, filter.Clone(), base::Time(), base::Time::Max(),
++      url_request_context_, filter(), base::Time(), base::Time::Max(),
+       base::BindOnce([](NetworkContext* self, std::shared_ptr<bool> success,
+                         base::OnceClosure finished, HttpCacheDataRemover* remover) {
+         *success = *success && remover->success();
+         self->OnHttpCacheCleared(std::move(finished), remover);
+-      }, base::Unretained(this), success, finished), record_domain));
+-  url_request_context_->transport_security_state()->RetireAlloyRecord(record_domain);
+-  url_request_context_->http_server_properties()->RetireAlloyRecord(record_domain, finished);
++      }, base::Unretained(this), success, finished),
++      // Keys that only mention the site. Every site has no need of it.
++      target->Match([](const std::string& domain) { return domain; }, [] { return std::string(); })));
++  url_request_context_->transport_security_state()->RetireAlloyRecord(*target);
++  url_request_context_->http_server_properties()->RetireAlloyRecord(*target, finished);
+ #if BUILDFLAG(ENABLE_REPORTING)
+   auto report_result = base::BindRepeating(
+       [](std::shared_ptr<bool> success, base::RepeatingClosure finished, bool ok) {
+         *success = *success && ok; finished.Run();
+       }, success, finished);
+   if (auto* reporting = url_request_context_->reporting_service())
+-    reporting->RetireAlloyRecord(record_domain, report_result);
++    reporting->RetireAlloyRecord(*target, report_result);
+   else finished.Run();
+   if (auto* nel = url_request_context_->network_error_logging_service())
+-    nel->RetireAlloyRecord(record_domain, report_result);
++    nel->RetireAlloyRecord(*target, report_result);
+   else finished.Run();
+ #else
+   finished.Run(); finished.Run();
+ #endif
+-  ClearCorsPreflightCache(filter.Clone(), finished);
++  ClearCorsPreflightCache(filter(), finished);
+   if (auto* session = url_request_context_->http_transaction_factory()->GetSession()) {
+     session->http_auth_cache()->ClearMatching(base::BindRepeating(
+         [](net::AlloyNetworkRecordTarget target, const url::SchemeHostPort& server,
+@@ -1580,6 +1600,7 @@
+           return target.Owns(url::Origin::Create(
+               url::SchemeHostPort("https", server.host(), server.port()).GetURL()));
+         }, *target));
++    session->FinishTransportRetirement(*target);
+   }
+   finished.Run();
+   if (auto* hosts = url_request_context_->host_resolver()->GetHostCache())
+@@ -1591,7 +1612,7 @@
+           return target.DependsOnTransport(key.network_anonymization_key, destination);
+         }, *target));
+   finished.Run();
+-  ClearSharedDictionaryCache(base::Time(), base::Time::Max(), std::move(filter), finished);
++  ClearSharedDictionaryCache(base::Time(), base::Time::Max(), filter(), finished);
+ }
+ 
+ void NetworkContext::ClearHttpCache(base::Time start_time,
+@@ -2073,6 +2094,18 @@
+     auto matches = base::BindRepeating(
+         [](net::AlloyNetworkRecordTarget target,
+            const NativeNetworkOwner& owner) {
++          // Every site is not the app: neither what it declared itself, nor what a page
++          // of its own loads.
++          if (target.Match([](const std::string&) { return false; },
++                           [&] {
++                             return owner.app_declared ||
++                                    (!owner.initiator.opaque() &&
++                                     !target.Owns(owner.initiator) &&
++                                     !(owner.isolation_info &&
++                                       owner.isolation_info->frame_origin() &&
++                                       target.Owns(*owner.isolation_info->frame_origin())));
++                           }))
++            return false;
+           if (target.Owns(owner.initiator))
+             return true;
+           if (owner.isolation_info && owner.isolation_info->frame_origin() &&
+@@ -2133,11 +2166,10 @@
+ }  // namespace
+ 
+ void NetworkContext::PrepareAlloyNetworkServiceRetirement(
+-    const std::string& record_domain,
++    mojom::AlloyRetirementTargetPtr wire_target,
+     mojo::PendingReceiver<mojom::AlloyNetworkRetirement> retirement,
+     PrepareAlloyNetworkServiceRetirementCallback callback) {
+-  auto target =
+-      net::AlloyNetworkRecordTarget::FromCanonicalDomain(record_domain);
++  const auto target = FromAlloyRetirementTarget(*wire_target);
+   if (!target || !retirement.is_valid()) {
+     std::move(callback).Run(false);
+     return;
+--- a/services/network/test/test_network_context.h
++++ b/services/network/test/test_network_context.h
+@@ -115,7 +115,7 @@
+       base::Time end_time,
+       mojom::ClearDataFilterPtr filter,
+       ClearHttpCacheLogicallyCallback callback) override {}
+-  void RetireAlloyRecordData(const std::string& record_domain,
++  void RetireAlloyRecordData(mojom::AlloyRetirementTargetPtr target,
+                              RetireAlloyRecordDataCallback callback) override {
+     std::move(callback).Run(false);
+   }
+@@ -175,7 +175,7 @@
+   // This provider does not model native record-owned resources. Reject the
+   // unsupported operation explicitly; never report a false successful drain.
+   void PrepareAlloyNetworkServiceRetirement(
+-      const std::string&,
++      mojom::AlloyRetirementTargetPtr,
+       mojo::PendingReceiver<mojom::AlloyNetworkRetirement>,
+       PrepareAlloyNetworkServiceRetirementCallback callback) override {
+     std::move(callback).Run(false);
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -464,6 +464,14 @@
+   receiver_.set_disconnect_handler(
+       base::BindOnce(&URLLoader::OnMojoDisconnect, base::Unretained(this)));
+ 
++  alloy_app_declared_ =
++      factory_params_->process_id.is_browser() &&
++      net::IsAlloyAppDeclared(
++          traffic_annotation.unique_id_hash_code,
++          request.trusted_params ? request.trusted_params->AlloyOriginatingOwner(
++                                       traffic_annotation.unique_id_hash_code,
++                                       factory_params_->is_trusted)
++                                 : 0);
+   url_request_ = url_request_context_->CreateRequest(
+       request.url, request.priority, this, traffic_annotation,
+       factory_params_->target_network.value_or(
+@@ -770,7 +778,8 @@
+   const auto& isolation = url_request_->isolation_info();
+   return matches.Run(
+       {url_request_->url(), isolation.network_anonymization_key(),
+-       url_request_->initiator().value_or(url::Origin()), &isolation});
++       url_request_->initiator().value_or(url::Origin()), &isolation,
++       alloy_app_declared_});
+ }
+ base::WeakPtr<URLLoader> URLLoader::PrepareNetworkRetirement(
+     const base::RepeatingClosure& done) {
+--- a/services/network/cors/cors_url_loader.cc
++++ b/services/network/cors/cors_url_loader.cc
+@@ -514,7 +514,13 @@
+     const NativeNetworkOwnerMatcher& matches) const {
+   return matches.Run({request_.url, isolation_info_.network_anonymization_key(),
+                       request_.request_initiator.value_or(url::Origin()),
+-                      &isolation_info_});
++                      &isolation_info_,
++                      process_id_.is_browser() &&
++                          net::IsAlloyAppDeclared(
++                              traffic_annotation_.unique_id_hash_code,
++                              request_.trusted_params
++                                  ? request_.trusted_params->alloy_download_owner
++                                  : 0)});
+ }
+ base::WeakPtr<CorsURLLoader> CorsURLLoader::PrepareNetworkRetirement(
+     const base::RepeatingClosure& done) {
+--- a/net/http/http_server_properties.h
++++ b/net/http/http_server_properties.h
+@@ -25,6 +25,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "base/values.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "net/base/host_port_pair.h"
+ #include "net/base/ip_address.h"
+ #include "net/base/net_export.h"
+@@ -248,7 +249,8 @@
+   void Clear(base::OnceClosure callback);
+   // Remove the owning record's state and native cross-record references while
+   // preserving other servers' state, including their independent Alt-Svc data.
+-  void RetireAlloyRecord(const std::string& domain, base::OnceClosure callback);
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
++                         base::OnceClosure callback);
+ 
+   // Returns true if `server`, in the context of `network_anonymization_key`,
+   // has previously supported a network protocol which honors request
+@@ -685,7 +687,8 @@
+   // MaybeQueueWriteProperties() is invoked while still waiting on
+   // initialization to complete.
+   bool queue_write_on_load_ = false;
+-  std::vector<std::pair<std::string, base::OnceClosure>> pending_record_retirements_;
++  std::vector<std::pair<AlloyNetworkRecordTarget, base::OnceClosure>>
++      pending_record_retirements_;
+ 
+   // Used to load/save properties from/to preferences. May be nullptr.
+   std::unique_ptr<HttpServerPropertiesManager> properties_manager_;
+--- a/net/http/http_server_properties.cc
++++ b/net/http/http_server_properties.cc
+@@ -190,25 +190,23 @@
+   }
+ }
+ 
+-void HttpServerProperties::RetireAlloyRecord(const std::string& domain,
++void HttpServerProperties::RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
+                                             base::OnceClosure callback) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   if (!is_initialized_) {
+-    pending_record_retirements_.emplace_back(domain, std::move(callback));
++    pending_record_retirements_.emplace_back(target, std::move(callback));
+     return;
+   }
+-  const auto target = AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-  CHECK(target);
+   auto owns = [&](const auto& key) {
+-    return target->DependsOnTransport(key.network_anonymization_key, key.server.GetURL());
++    return target.DependsOnTransport(key.network_anonymization_key, key.server.GetURL());
+   };
+   auto owns_quic = [&](const auto& key) {
+-    return target->DependsOnTransport(key.network_anonymization_key,
++    return target.DependsOnTransport(key.network_anonymization_key,
+         url::SchemeHostPort("https", key.server_id.host(), key.server_id.port()).GetURL());
+   };
+   auto owns_alt = [&](const auto& alt) {
+     const auto url = url::SchemeHostPort("https", alt.host, alt.port).GetURL();
+-    return target->Owns(url::Origin::Create(url));
++    return target.Owns(url::Origin::Create(url));
+   };
+   for (auto it = server_info_map_.begin(); it != server_info_map_.end();) {
+     if (owns(it->first)) { it = server_info_map_.Erase(it); continue; }
+@@ -225,22 +223,22 @@
+     if (owns_quic(it->first)) it = quic_server_info_map_.Erase(it); else ++it;
+   }
+   base::EraseIf(canonical_alt_svc_map_, [&](const auto& entry) {
+-    return owns(entry.first) || target->Owns(url::Origin::Create(entry.second.GetURL()));
++    return owns(entry.first) || target.Owns(url::Origin::Create(entry.second.GetURL()));
+   });
+   base::EraseIf(canonical_server_info_map_, [&](const auto& entry) {
+-    return owns_quic(entry.first) || target->Owns(url::Origin::Create(
++    return owns_quic(entry.first) || target.Owns(url::Origin::Create(
+         url::SchemeHostPort("https", entry.second.host(), entry.second.port()).GetURL()));
+   });
+   std::set<BrokenAlternativeService> broken;
+   for (const auto& [service, expiry] : broken_alternative_services_.broken_alternative_service_list())
+     if (owns_alt(service.alternative_service) ||
+-        target->DependsOnTransport(service.network_anonymization_key,
++        target.DependsOnTransport(service.network_anonymization_key,
+             url::SchemeHostPort("https", service.alternative_service.host,
+                                  service.alternative_service.port).GetURL()))
+       broken.insert(service);
+   for (const auto& [service, count] : broken_alternative_services_.recently_broken_alternative_services())
+     if (owns_alt(service.alternative_service) ||
+-        target->DependsOnTransport(service.network_anonymization_key,
++        target.DependsOnTransport(service.network_anonymization_key,
+             url::SchemeHostPort("https", service.alternative_service.host,
+                                  service.alternative_service.port).GetURL()))
+       broken.insert(service);
+@@ -1363,8 +1361,8 @@
+   }
+   auto retirements = std::move(pending_record_retirements_);
+   pending_record_retirements_.clear();
+-  for (auto& [domain, callback] : retirements)
+-    RetireAlloyRecord(domain, std::move(callback));
++  for (auto& [target, callback] : retirements)
++    RetireAlloyRecord(target, std::move(callback));
+ }
+ 
+ void HttpServerProperties::OnServerInfoLoaded(
+--- a/net/http/http_network_session.h
++++ b/net/http/http_network_session.h
+@@ -270,6 +270,8 @@
+   base::OnceClosure PrepareRecordTransportRetirement(
+       const AlloyNetworkRecordTarget& target,
+       base::OnceClosure done);
++  // Once the loads have ended. Nothing is left of the connections, TLS sessions included.
++  void FinishTransportRetirement(const AlloyNetworkRecordTarget& target);
+   void CloseAllConnections(int net_error, const char* net_log_reason_utf8);
+   void CloseIdleConnections(const char* net_log_reason_utf8);
+ 
+--- a/net/http/http_network_session.cc
++++ b/net/http/http_network_session.cc
+@@ -354,9 +354,26 @@
+   return base::Value(std::move(dict));
+ }
+ 
++void HttpNetworkSession::FinishTransportRetirement(const AlloyNetworkRecordTarget& target) {
++  target.Match(
++      [](const std::string&) { /* PrepareRecordTransportRetirement() has done it all. */ },
++      [&] {
++        // What Chromium does when the TLS configuration changes: every remembered session
++        // is forgotten and idle connections are closed. One in use ends with what it
++        // carries and is not used again.
++        CHECK(context_.ssl_config_service);
++        context_.ssl_config_service->NotifySSLContextConfigChange();
++      });
++}
++
+ base::OnceClosure HttpNetworkSession::PrepareRecordTransportRetirement(
+     const AlloyNetworkRecordTarget& target,
+     base::OnceClosure done) {
++  if (target.Match([](const std::string&) { return false; }, [] { return true; })) {
++    // The app's own requests share these connections, so none is cut here. The loads of
++    // the sites end by themselves, and FinishTransportRetirement() sees to the rest.
++    return CommitNetworkRetirementOnDrop(std::move(done));
++  }
+   // Cache/metadata admission closes before original job/socket cancellation can
+   // publish late state. Native user notifications stay in the commit actions.
+   ssl_client_session_cache_.FlushMatching(base::BindRepeating(
+--- a/net/reporting/reporting_cache.h
++++ b/net/reporting/reporting_cache.h
+@@ -18,6 +18,7 @@
+ #include "base/time/time.h"
+ #include "base/unguessable_token.h"
+ #include "base/values.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "net/base/net_export.h"
+ #include "net/reporting/reporting_endpoint.h"
+ #include "net/reporting/reporting_header_parser.h"
+@@ -205,7 +206,7 @@
+   // Remove all clients for the given |origin|, if any exists in the cache.
+   // All endpoint groups and endpoints for |origin| are also removed.
+   virtual void RemoveClientsForOrigin(const url::Origin& origin) = 0;
+-  virtual void RetireAlloyRecord(const std::string& domain) = 0;
++  virtual void RetireAlloyRecord(const AlloyNetworkRecordTarget& target) = 0;
+ 
+   // Remove all clients, groups, and endpoints from the cache.
+   virtual void RemoveAllClients() = 0;
+--- a/net/reporting/reporting_cache_impl.h
++++ b/net/reporting/reporting_cache_impl.h
+@@ -104,7 +104,7 @@
+   void RemoveClient(const NetworkAnonymizationKey& network_anonymization_key,
+                     const url::Origin& origin) override;
+   void RemoveClientsForOrigin(const url::Origin& origin) override;
+-  void RetireAlloyRecord(const std::string& domain) override;
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget& target) override;
+   void RemoveAllClients() override;
+   void RemoveEndpointGroup(const ReportingEndpointGroupKey& group_key) override;
+   void RemoveEndpointsForUrl(const GURL& url) override;
+--- a/net/reporting/reporting_cache_impl.cc
++++ b/net/reporting/reporting_cache_impl.cc
+@@ -529,20 +529,18 @@
+   context_->NotifyCachedClientsUpdated();
+ }
+ 
+-void ReportingCacheImpl::RetireAlloyRecord(const std::string& domain) {
+-  const auto target = AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-  CHECK(target);
++void ReportingCacheImpl::RetireAlloyRecord(const AlloyNetworkRecordTarget& target) {
+   // V0 clients have their own typed NAK/origin. An endpoint reference alone
+   // removes that endpoint, not the unrelated client's remaining configuration.
+   for (auto it = clients_.begin(); it != clients_.end();) {
+-    if (target->DependsOnTransport(it->second.network_anonymization_key,
++    if (target.DependsOnTransport(it->second.network_anonymization_key,
+                                    it->second.origin.GetURL()))
+       it = RemoveClientInternal(it);
+     else ++it;
+   }
+   std::set<GURL> endpoint_urls;
+   for (const auto& [key, endpoint] : endpoints_)
+-    if (target->Owns(url::Origin::Create(endpoint.info.url)))
++    if (target.Owns(url::Origin::Create(endpoint.info.url)))
+       endpoint_urls.insert(endpoint.info.url);
+   for (const auto& url : endpoint_urls) RemoveEndpointsForUrl(url);
+ 
+@@ -554,10 +552,10 @@
+     const auto& key = endpoints.front().group_key;
+     CHECK(key.origin);
+     const auto origin = *key.origin;
+-    const bool owned = target->DependsOnTransport(key.network_anonymization_key,
++    const bool owned = target.DependsOnTransport(key.network_anonymization_key,
+                                                  origin.GetURL());
+     const auto removed = std::erase_if(endpoints, [&](const ReportingEndpoint& endpoint) {
+-      return owned || target->Owns(url::Origin::Create(endpoint.info.url));
++      return owned || target.Owns(url::Origin::Create(endpoint.info.url));
+     });
+     if (removed) changed_origins.insert(origin);
+     if (endpoints.empty()) {
+@@ -569,7 +567,7 @@
+   }
+   std::vector<raw_ptr<const ReportingReport, VectorExperimental>> removed_reports;
+   for (const auto& report : reports_)
+-    if (target->DependsOnTransport(report->network_anonymization_key, report->url) ||
++    if (target.DependsOnTransport(report->network_anonymization_key, report->url) ||
+         (report->reporting_source && sources.contains(*report->reporting_source)))
+       removed_reports.push_back(report.get());
+   // Native removal marks pending deliveries doomed until their owners drain.
+--- a/net/reporting/reporting_service.h
++++ b/net/reporting/reporting_service.h
+@@ -13,6 +13,7 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/unguessable_token.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "net/base/net_export.h"
+ #include "net/reporting/reporting_cache.h"
+ #include "net/reporting/reporting_cache_observer.h"
+@@ -133,7 +134,7 @@
+   virtual void RemoveAllBrowsingData(uint64_t data_type_mask) = 0;
+   // Completion follows native initialization and targeted mutation, not just
+   // enqueueing a browsing-data task. Test doubles fail closed by default.
+-  virtual void RetireAlloyRecord(const std::string& domain,
++  virtual void RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
+                                  base::OnceCallback<void(bool)> done) {
+     std::move(done).Run(false);
+   }
+--- a/net/reporting/reporting_service.cc
++++ b/net/reporting/reporting_service.cc
+@@ -164,7 +164,7 @@
+                                    origin_filter));
+   }
+ 
+-  void RetireAlloyRecord(const std::string& domain,
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
+                          base::OnceCallback<void(bool)> done) override {
+     auto reply = std::make_shared<base::OnceCallback<void(bool)>>(std::move(done));
+     base::ScopedClosureRunner failed(base::BindOnce(
+@@ -172,12 +172,12 @@
+           if (*reply) std::move(*reply).Run(false);
+         }, reply));
+     DoOrBacklogTask(base::BindOnce(
+-        [](ReportingServiceImpl* self, std::string domain,
++        [](ReportingServiceImpl* self, AlloyNetworkRecordTarget target,
+            std::shared_ptr<base::OnceCallback<void(bool)>> reply,
+            base::ScopedClosureRunner failed) {
+-          self->context_->cache()->RetireAlloyRecord(domain);
++          self->context_->cache()->RetireAlloyRecord(target);
+           std::move(*reply).Run(true);
+-        }, base::Unretained(this), domain, reply, std::move(failed)));
++        }, base::Unretained(this), target, reply, std::move(failed)));
+   }
+ 
+   void RemoveAllBrowsingData(uint64_t data_type_mask) override {
+--- a/net/reporting/reporting_endpoint_manager_unittest.cc
++++ b/net/reporting/reporting_endpoint_manager_unittest.cc
+@@ -158,7 +158,7 @@
+   void RemoveClientsForOrigin(const url::Origin& origin) override {
+     NOTREACHED();
+   }
+-  void RetireAlloyRecord(const std::string& domain) override {
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget&) override {
+     ADD_FAILURE() << "Unexpected record retirement in endpoint-selection fake";
+   }
+   void RemoveAllClients() override { NOTREACHED(); }
+--- a/net/network_error_logging/network_error_logging_service.h
++++ b/net/network_error_logging/network_error_logging_service.h
+@@ -17,6 +17,7 @@
+ #include "base/rand_util.h"
+ #include "base/time/clock.h"
+ #include "base/time/time.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "net/base/ip_address.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/net_export.h"
+@@ -276,7 +277,7 @@
+   // Removes browsing data (origin policies) for all origins. Allows slight
+   // optimization over passing an always-true filter to RemoveBrowsingData.
+   virtual void RemoveAllBrowsingData() = 0;
+-  virtual void RetireAlloyRecord(const std::string& domain,
++  virtual void RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
+                                  base::OnceCallback<void(bool)> done) {
+     std::move(done).Run(false);
+   }
+--- a/net/network_error_logging/network_error_logging_service.cc
++++ b/net/network_error_logging/network_error_logging_service.cc
+@@ -248,7 +248,7 @@
+                        base::Unretained(this), origin_filter));
+   }
+ 
+-  void RetireAlloyRecord(const std::string& domain,
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget& target,
+                          base::OnceCallback<void(bool)> done) override {
+     auto reply = std::make_shared<base::OnceCallback<void(bool)>>(std::move(done));
+     base::ScopedClosureRunner failed(base::BindOnce(
+@@ -256,20 +256,18 @@
+           if (*reply) std::move(*reply).Run(false);
+         }, reply));
+     DoOrBacklogTask(base::BindOnce(
+-        [](NetworkErrorLoggingServiceImpl* self, std::string domain,
++        [](NetworkErrorLoggingServiceImpl* self, AlloyNetworkRecordTarget target,
+            std::shared_ptr<base::OnceCallback<void(bool)>> reply,
+            base::ScopedClosureRunner failed) {
+-          const auto target = AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-          if (!target) return;
+           for (auto it = self->policies_.begin(); it != self->policies_.end();) {
+-            if (target->DependsOnTransport(it->first.network_anonymization_key,
++            if (target.DependsOnTransport(it->first.network_anonymization_key,
+                                            it->first.origin.GetURL())) {
+               it = self->RemovePolicy(it);
+             } else ++it;
+           }
+           if (self->PoliciesArePersisted()) self->store_->Flush();
+           std::move(*reply).Run(true);
+-        }, base::Unretained(this), domain, reply, std::move(failed)));
++        }, base::Unretained(this), target, reply, std::move(failed)));
+   }
+ 
+   void RemoveAllBrowsingData() override {
+--- a/content/browser/media/cdm_storage_manager.h
++++ b/content/browser/media/cdm_storage_manager.h
+@@ -22,6 +22,7 @@
+ #include "media/cdm/cdm_type.h"
+ #include "media/mojo/mojom/cdm_storage.mojom.h"
+ #include "mojo/public/cpp/bindings/receiver_set.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
+ 
+ namespace content {
+@@ -44,7 +45,7 @@
+       base::Time end) final;
+   void DeleteDataForStorageKey(const blink::StorageKey& storage_key,
+                                base::OnceCallback<void(bool)> callback) final;
+-  void RetireAlloyRecord(const std::string& domain,
++  void RetireAlloyRecord(const net::AlloyNetworkRecordTarget& target,
+                          base::OnceCallback<void(bool)> callback);
+ 
+   void OpenCdmStorage(const CdmStorageBindingContext& binding_context,
+--- a/content/browser/media/cdm_storage_manager.cc
++++ b/content/browser/media/cdm_storage_manager.cc
+@@ -154,17 +154,16 @@
+ }
+ 
+ void CdmStorageManager::RetireAlloyRecord(
+-    const std::string& domain, base::OnceCallback<void(bool)> callback) {
++    const net::AlloyNetworkRecordTarget& target,
++    base::OnceCallback<void(bool)> callback) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  const auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-  if (!target) { std::move(callback).Run(false); return; }
+   // A pending EnsureOpen reply must retain its original receiver identity;
+   // disconnecting it also prevents a delayed open from creating a new file.
+   for (const auto& [id, context] : receivers_.GetAllContexts())
+-    if (target->Owns(context->storage_key.origin())) receivers_.Remove(id);
++    if (target.Owns(context->storage_key.origin())) receivers_.Remove(id);
+   std::vector<std::unique_ptr<CdmFileImpl>> retired;
+   for (auto it = cdm_files_.begin(); it != cdm_files_.end();) {
+-    if (target->Owns(it->first.storage_key.origin())) {
++    if (target.Owns(it->first.storage_key.origin())) {
+       retired.push_back(std::move(it->second)); it = cdm_files_.erase(it);
+     } else ++it;
+   }
+@@ -173,7 +172,7 @@
+   DeleteData(base::BindRepeating(
+       [](net::AlloyNetworkRecordTarget target, const blink::StorageKey& key) {
+         return target.Owns(key.origin());
+-      }, *target), blink::StorageKey(), base::Time(), base::Time::Max(),
++      }, target), blink::StorageKey(), base::Time(), base::Time::Max(),
+       std::move(callback));
+ }
+ 
+--- a/content/browser/notifications/platform_notification_context_impl.h
++++ b/content/browser/notifications/platform_notification_context_impl.h
+@@ -26,6 +26,7 @@
+ #include "content/public/browser/platform_notification_context.h"
+ #include "content/public/browser/render_process_host.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "third_party/blink/public/mojom/notifications/notification_service.mojom.h"
+ 
+ class GURL;
+@@ -120,7 +121,7 @@
+       DeleteAllResultCallback callback) override;
+   void DeleteAllNotificationDataForBlockedOrigins(
+       DeleteAllResultCallback callback) override;
+-  void RetireAlloyRecord(const std::string& domain,
++  void RetireAlloyRecord(const net::AlloyNetworkRecordTarget& target,
+                          DeleteAllResultCallback callback);
+   void ReadAllNotificationDataForServiceWorkerRegistration(
+       const GURL& origin,
+--- a/content/browser/notifications/platform_notification_context_impl.cc
++++ b/content/browser/notifications/platform_notification_context_impl.cc
+@@ -315,16 +315,15 @@
+ }
+ 
+ void PlatformNotificationContextImpl::RetireAlloyRecord(
+-    const std::string& domain, DeleteAllResultCallback callback) {
++    const net::AlloyNetworkRecordTarget& target, DeleteAllResultCallback callback) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
+-  auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-  if (!target || has_shutdown_.load(std::memory_order_relaxed)) {
++  if (has_shutdown_.load(std::memory_order_relaxed)) {
+     std::move(callback).Run(false, 0); return;
+   }
+   // Detach original endpoints before destructors or OS callbacks can reenter.
+   std::vector<std::unique_ptr<BlinkNotificationServiceImpl>> retired;
+   for (auto it = services_.begin(); it != services_.end();) {
+-    if ((*it)->BelongsToAlloyRecord(*target)) {
++    if ((*it)->BelongsToAlloyRecord(target)) {
+       retired.push_back(std::move(*it)); it = services_.erase(it);
+     } else ++it;
+   }
+@@ -359,7 +358,7 @@
+               if (!removed.empty()) self->CloseNotifications(removed);
+               std::move(callback).Run(success, removed.size());
+             }, self, std::move(callback), success, std::move(removed)));
+-      }, base::WrapRefCounted(this), *target, std::move(callback)));
++      }, base::WrapRefCounted(this), target, std::move(callback)));
+ }
+ 
+ void PlatformNotificationContextImpl::RemoveService(
+--- a/components/history/core/browser/history_service.h
++++ b/components/history/core/browser/history_service.h
+@@ -47,6 +47,7 @@
+ #include "components/sync_device_info/device_info.h"
+ #include "components/sync_device_info/device_info_tracker.h"
+ #include "components/sync_device_info/local_device_info_provider.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "sql/init_status.h"
+ #include "ui/base/page_transition_types.h"
+ 
+@@ -514,7 +515,7 @@
+   virtual void DeleteURLs(const std::vector<GURL>& urls);
+   // R13: native history, favicon mappings and visited-link projections join
+   // the record barrier after documents/network writers have drained.
+-  void RetireAlloyRecord(const std::string& domain,
++  void RetireAlloyRecord(const net::AlloyNetworkRecordTarget& target,
+                          base::OnceCallback<void(bool)> callback);
+ 
+   // Removes all visits in the selected time range (including the
+--- a/components/history/core/browser/history_service.cc
++++ b/components/history/core/browser/history_service.cc
+@@ -567,12 +567,11 @@
+   return task_id;
+ }
+ 
+-void HistoryService::RetireAlloyRecord(const std::string& domain,
++void HistoryService::RetireAlloyRecord(const net::AlloyNetworkRecordTarget& target,
+                                       base::OnceCallback<void(bool)> callback) {
+-  const auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+   auto reply = std::make_shared<base::OnceCallback<void(bool)>>(
+       base::BindPostTaskToCurrentDefault(std::move(callback)));
+-  if (!target || !backend_runner_ || !history_backend_) {
++  if (!backend_runner_ || !history_backend_) {
+     std::move(*reply).Run(false); return;
+   }
+   base::ScopedClosureRunner failed(base::BindOnce(
+@@ -599,9 +598,9 @@
+         bool success = db->InitURLEnumeratorForEverything(&remaining);
+         while (success && remaining.GetNextURL(&row))
+           if (target.Owns(url::Origin::Create(row.url()))) success = false;
+-        success = backend->RetireAlloyFaviconMappings(target.domain()) && success;
++        success = backend->RetireAlloyFaviconMappings(target) && success;
+         std::move(*reply).Run(success);
+-      }, *target, reply, std::move(failed)));
++      }, target, reply, std::move(failed)));
+ }
+ 
+ void HistoryService::ScheduleDBTaskForUI(
+--- a/components/history/core/browser/history_backend.h
++++ b/components/history/core/browser/history_backend.h
+@@ -42,6 +42,7 @@
+ #include "components/history/core/browser/sync/history_backend_for_sync.h"
+ #include "components/history/core/browser/visit_tracker.h"
+ #include "components/sync/service/sync_service.h"
++#include "net/base/alloy_network_record_target.h"
+ #include "sql/init_status.h"
+ #include "url/origin.h"
+ 
+@@ -477,7 +478,7 @@
+ 
+   void DeleteFaviconMappings(const base::flat_set<GURL>& page_urls,
+                              favicon_base::IconType icon_type);
+-  bool RetireAlloyFaviconMappings(const std::string& domain);
++  bool RetireAlloyFaviconMappings(const net::AlloyNetworkRecordTarget& target);
+ 
+   void MergeFavicon(const GURL& page_url,
+                     const GURL& icon_url,
+--- a/components/history/core/browser/history_backend.cc
++++ b/components/history/core/browser/history_backend.cc
+@@ -3372,10 +3372,8 @@
+   return result.bitmap_results;
+ }
+ 
+-bool HistoryBackend::RetireAlloyFaviconMappings(const std::string& domain) {
++bool HistoryBackend::RetireAlloyFaviconMappings(const net::AlloyNetworkRecordTarget& target) {
+   if (!favicon_backend_) return true;
+-  const auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+-  if (!target) return false;
+   // Favicon mappings can exist without a History URL row. Enumerate the
+   // native mapping catalogue as well, not only the visited-page catalogue.
+   auto* db = favicon_backend_->db();
+@@ -3389,14 +3387,14 @@
+       if (!db->InitIconMappingEnumerator(type, &entries)) return false;
+       favicon::IconMapping mapping;
+       while (entries.GetNextIconMapping(&mapping))
+-        if (target->Owns(url::Origin::Create(mapping.page_url))) pages.insert(mapping.page_url);
++        if (target.Owns(url::Origin::Create(mapping.page_url))) pages.insert(mapping.page_url);
+     }
+     if (!pages.empty()) DeleteFaviconMappings(pages, type);
+     favicon::FaviconDatabase::IconMappingEnumerator remaining;
+     if (!db->InitIconMappingEnumerator(type, &remaining)) return false;
+     favicon::IconMapping mapping;
+     while (remaining.GetNextIconMapping(&mapping))
+-      if (target->Owns(url::Origin::Create(mapping.page_url))) return false;
++      if (target.Owns(url::Origin::Create(mapping.page_url))) return false;
+   }
+   favicon_backend_->Commit();
+   return true;
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -487,6 +487,7 @@
+   void MaybeCollectDurableMessage(size_t new_data_offset, int num_bytes);
+ 
+   NativeNetworkRetirement native_retirement_;
++  bool alloy_app_declared_ = false;
+   const raw_ptr<net::URLRequestContext> url_request_context_;
+ 
+   const raw_ptr<mojom::NetworkContextClient> network_context_client_;

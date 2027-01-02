@@ -1,0 +1,62 @@
+--- a/chromium_src/net/http/transport_security_state.h
++++ b/chromium_src/net/http/transport_security_state.h
+@@ -9,6 +9,7 @@
+ #include "brave/net/http/partitioned_host_state_map.h"
+ #include <map>
+ #include <set>
++#include "net/base/alloy_network_record_target.h"
+ #include "net/base/isolation_info.h"
+ 
+ namespace net {
+@@ -67,7 +68,7 @@
+   bool GetDynamicSTSState(std::string_view host, STSState* result);
+   bool DeleteDynamicDataForHost(std::string_view host);
+   // Dynamic native memory only; immutable preloads are never touched.
+-  void RetireAlloyRecord(const std::string& domain);
++  void RetireAlloyRecord(const AlloyNetworkRecordTarget& target);
+ 
+  private:
+   bool alloy_scoped_memory_only_ = false;
+--- a/chromium_src/net/http/transport_security_state.cc
++++ b/chromium_src/net/http/transport_security_state.cc
+@@ -211,18 +211,29 @@
+     alloy_record_hosts_[domain].insert(HashHost(canonical));
+ }
+ 
+-void TransportSecurityState::RetireAlloyRecord(const std::string& domain) {
++void TransportSecurityState::RetireAlloyRecord(const AlloyNetworkRecordTarget& target) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  bool changed = false;
+-  auto hosts = alloy_record_hosts_.extract(domain);
+-  if (!hosts.empty()) for (const auto& hash : hosts.mapped())
+-    changed = enabled_sts_hosts_.DeleteDataInAllPartitions(hash) || changed;
+-  const auto canonical = CanonicalizeHost(domain);
+-  if (!canonical.empty()) {
+-    const auto hash = HashHost(canonical);
+-    changed = enabled_sts_hosts_.DeleteDataInAllPartitions(hash) || changed;
+-    changed = enabled_sts_hosts_.DeletePartition(hash) || changed;
+-  }
++  const bool changed = target.Match(
++      [&](const std::string& domain) {
++        bool changed = false;
++        auto hosts = alloy_record_hosts_.extract(domain);
++        if (!hosts.empty()) for (const auto& hash : hosts.mapped())
++          changed = enabled_sts_hosts_.DeleteDataInAllPartitions(hash) || changed;
++        const auto canonical = CanonicalizeHost(domain);
++        if (!canonical.empty()) {
++          const auto hash = HashHost(canonical);
++          changed = enabled_sts_hosts_.DeleteDataInAllPartitions(hash) || changed;
++          changed = enabled_sts_hosts_.DeletePartition(hash) || changed;
++        }
++        return changed;
++      },
++      [&] {
++        // All that sites have said. The list that comes with the browser is not in here.
++        alloy_record_hosts_.clear();
++        const bool changed = enabled_sts_hosts_.size() != 0;
++        enabled_sts_hosts_.clear();
++        return changed;
++      });
+   if (changed) DirtyNotify();
+ }
+ 

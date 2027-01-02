@@ -95,7 +95,9 @@ struct SitePrefStore::Request {
   std::vector<GURL> embeds;
   apps::PreferredApps entries;
   base::OnceCallback<void(Completion)> teardown;
-  base::RepeatingCallback<void(GURL, Completion)> all_teardown;
+  base::RepeatingCallback<void(const net::AlloyNetworkRecordTarget&, Completion)> all_teardown;
+  // After the last record: what Alloy holds of sites that have none.
+  bool every_site_began = false;
   bool files_pending = false;
   // The key of the site is gone, so the deletion cannot fail any more.
   bool retired = false;
@@ -118,13 +120,13 @@ class SitePrefStore::IO {
   State Execute(Request::Kind kind, base::DictValue values, GURL site,
                 std::vector<GURL> embeds, apps::PreferredApps entries, int64_t visit_us) {
     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-    if (!store_) return Capture(FileStatus::kCancelled);
     if (kind == Request::kEndDeleteAll) {
       if (all_fence_.is_empty()) return Capture(FileStatus::kOk);
       const auto status = files_->EndSiteDeletion(all_fence_);
       if (status == FileStatus::kOk) all_fence_ = {};
       return Capture(status);
     }
+    if (!store_) return Capture(FileStatus::kCancelled);
     store_->ReadPrefs();
     auto status = store_->last_status();
     base::UnguessableToken ticket;
@@ -393,6 +395,10 @@ void SitePrefStore::RemoveValuesByPrefixSilently(std::string_view prefix) {
 bool SitePrefStore::RecordWorkingStateAdmitted(std::string_view domain) const {
   return initialized_ && SiteAdmitted(domain);
 }
+bool SitePrefStore::WorkingStateAdmitted(const url::Origin& origin) const {
+  return RecordWorkingStateAdmitted(RecordDomainForPrincipal(origin.GetURL(), origin)) &&
+         !(retiring_every_site_ && net::AlloyNetworkRecordTarget::EverySite().Owns(origin));
+}
 
 bool SitePrefStore::CanStartNativeConstruction() const {
   return NativeOwnerOpen() && Admitted();
@@ -521,6 +527,8 @@ void SitePrefStore::Pump() {
   auto status = CompletionStatus(*request, FileStatus::kOk);
   if (request->kind == Request::kPreferred && request->expected != preferred_version())
     status = FileStatus::kBusy;
+  // No fault keeps the fence closed once every record is gone.
+  if (request->kind == Request::kEndDeleteAll && request->every_site_began) status = FileStatus::kOk;
   if (status != FileStatus::kOk || (request->kind == Request::kInitialize && initialized_)) {
     State state; state.status = status;
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
@@ -570,10 +578,12 @@ void SitePrefStore::Retired(std::unique_ptr<Request> request, State state) {
   Install(&next, true, true);
   const auto ticket = state.ticket;
   auto teardown = std::move(request->teardown);
-  if (request->all_teardown)
-    teardown = base::BindOnce(request->all_teardown, request->site);
-  else if (request->decay_teardown)
+  if (request->all_teardown) {
+    teardown = base::BindOnce(request->all_teardown,
+        *net::AlloyNetworkRecordTarget::FromPrincipal(request->site, url::Origin::Create(request->site)));
+  } else if (request->decay_teardown) {
     teardown = base::BindOnce(std::move(request->decay_teardown), request->site);
+  }
   // A synchronous native completion must unwind preparation before any owner
   // can publish notifications. The completion still represents real teardown.
   auto resume = base::BindPostTask(base::SequencedTaskRunner::GetCurrentDefault(),
@@ -584,6 +594,19 @@ void SitePrefStore::Retired(std::unique_ptr<Request> request, State state) {
   // Internal native revocation subscribers (e.g. managed downloaders), after
   // native preparation has closed original document/permission admission.
   record_retired_.Notify();
+}
+
+/// The last step of deleting all sites: no record is left and none can be made yet.
+void SitePrefStore::RetireEverySite(std::unique_ptr<Request> request, State state) {
+  request->every_site_began = true;
+  in_teardown_ = retiring_every_site_ = true;
+  auto teardown = request->all_teardown;
+  auto resume = base::BindPostTask(base::SequencedTaskRunner::GetCurrentDefault(), base::BindOnce(
+      [](scoped_refptr<SitePrefStore> store, std::unique_ptr<Request> request, State state, FileStatus status) {
+        request->retired_status = status;
+        store->Complete(std::move(request), false, std::move(state));
+      }, base::WrapRefCounted(this), std::move(request), std::move(state)));
+  teardown.Run(net::AlloyNetworkRecordTarget::EverySite(), std::move(resume));
 }
 
 void SitePrefStore::FinishRetirement(std::unique_ptr<Request> request,
@@ -628,6 +651,12 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     io_.AsyncCall(&IO::Execute).WithArgs(Request::kDeleteAll, Snapshot(), GURL(),
         std::vector<GURL>(), apps::PreferredApps(), int64_t{0}).Then(base::BindOnce(
             &SitePrefStore::Complete, base::WrapRefCounted(this), std::move(request), true));
+    return;
+  }
+  if (request->kind == Request::kDeleteAll && status == FileStatus::kOk &&
+      request->retired_status == FileStatus::kOk && state.failure == FileStatus::kOk &&
+      request->all_teardown && !request->every_site_began) {
+    RetireEverySite(std::move(request), std::move(state));
     return;
   }
   if (admit_ && !request->gone.empty()) {
@@ -698,6 +727,7 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
   if (request->kind == Request::kDelete || request->kind == Request::kDecay ||
       request->kind == Request::kDeleteAll)
     PublishRetirementNotifications(status == FileStatus::kOk);
+  if (request->every_site_began) retiring_every_site_ = false;
   status = CompletionStatus(*request, status);
   // A lock that overtook the deletion left records behind, so the fence cannot open any
   // more. That is no fault: changes stay refused until the keys are gone.
@@ -728,6 +758,7 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
   if (end_all) {
     auto end = std::make_unique<Request>(Request::kEndDeleteAll);
     end->retired_status = status;
+    end->every_site_began = request->every_site_began;
     Enqueue(std::move(end));
   }
   if (!requests_.empty()) base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -1046,7 +1077,7 @@ void SitePrefStore::DeleteSiteAsync(GURL site, base::OnceClosure teardown,
 }
 /// Queue one fenced whole-catalogue retirement; overlapping requests complete busy.
 void SitePrefStore::DeleteAllSitesWithTeardownAsync(
-    base::RepeatingCallback<void(GURL, Completion)> teardown,
+    base::RepeatingCallback<void(const net::AlloyNetworkRecordTarget&, Completion)> teardown,
     base::OnceCallback<void(FileStatus, RecordDeletion)> completion) {
   if (deleting_all_) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(

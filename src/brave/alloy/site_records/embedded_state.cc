@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/embedded_state.h"
 
+#include <algorithm>
+#include <map>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -131,7 +134,7 @@ EmbeddedStateRegistry::EmbeddedStateRegistry(
     EmbeddedStateScope scope,
     std::unique_ptr<EmbeddedFirstPartyPolicy> policy,
     std::optional<RecordCapability> profile_settings,
-    base::RepeatingCallback<bool(std::string_view)> record_admitted)
+    base::RepeatingCallback<bool(const url::Origin&)> record_admitted)
     : profile_(profile),
       mode_(mode),
       scope_(scope),
@@ -141,6 +144,10 @@ EmbeddedStateRegistry::EmbeddedStateRegistry(
   CHECK(!profile_.is_empty());
   CHECK(scope_ == EmbeddedStateScope::kPerOuterSite ||
         scope_ == EmbeddedStateScope::kPerTab);
+}
+
+bool EmbeddedStateRegistry::AnyOwns(const Targets& targets, const url::Origin& origin) {
+  return std::ranges::any_of(targets, [&](const auto& entry) { return entry.second.Owns(origin); });
 }
 
 EmbeddedStateRegistry::~EmbeddedStateRegistry() {
@@ -165,16 +172,18 @@ void EmbeddedStateRegistry::CommitOuterSite(
     return;
   }
   const auto site = RecordDomainForPrincipal(document_url, document_origin);
-  if (revoking_sites_.contains(site)) {
+  const auto owner = site.empty() ? url::Origin() : document_origin;
+  if (AnyOwns(revoking_, owner)) {
     return;
   }
   auto existing = tabs_.find(tab);
   if (existing != tabs_.end() && existing->second.site == site) {
     existing->second.url = document_url;
+    existing->second.origin = document_origin;
     return;
   }
   const auto operation = base::UnguessableToken::Create();
-  pending_commits_[tab] = {operation, site};
+  pending_commits_[tab] = {operation, owner};
   auto alive = weak_factory_.GetWeakPtr();
   RemoveTab(tab);
   if (!alive || closed_) {
@@ -189,7 +198,7 @@ void EmbeddedStateRegistry::CommitOuterSite(
   if (site.empty()) {
     return;
   }
-  tabs_[tab] = {site, base::UnguessableToken::Create(), document_url};
+  tabs_[tab] = {site, base::UnguessableToken::Create(), document_url, document_origin};
   if (auto entry = scopes_.find(Key(tab, site)); entry != scopes_.end()) {
     entry->second->keepalive.Stop();
   }
@@ -241,8 +250,8 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::Resolve(
     return {};
   }
   const auto outer_site = outer->second.site;
-  if (revoking_sites_.contains(frame_site) ||
-      revoking_sites_.contains(outer_site)) {
+  const auto outer_origin = outer->second.origin;
+  if (AnyOwns(revoking_, frame_origin) || AnyOwns(revoking_, outer_origin)) {
     return {};
   }
   if (frame_site == outer_site) {
@@ -252,7 +261,7 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::Resolve(
   const auto generation = outer->second.generation;
   const auto outer_url = outer->second.url;
   const auto operation = base::UnguessableToken::Create();
-  pending_resolutions_.emplace(operation, std::pair{outer_site, frame_site});
+  pending_resolutions_.emplace(operation, PendingResolution{outer_origin, frame_origin});
   const bool listed =
       policy_ && policy_->IsConsideredFirstParty(outer_url, frame_url);
   // A native policy reader must not carry an old frame decision across a
@@ -277,9 +286,11 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::Resolve(
   if (created) {
     entry->second = std::make_unique<Entry>();
   }
-  auto& state = entry->second->sites[frame_site];
+  auto& owned = entry->second->sites[frame_site];
+  auto& state = owned.state;
   if (!state || !state->Capability(StorePurpose::kDomStorage).active()) {
     state = base::MakeRefCounted<EmbeddedState>(profile_);
+    owned.origin = frame_origin;
   }
   return {Backing::kTemporary, state};
 }
@@ -289,13 +300,15 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::ResolveFirstParty(
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto site = RecordDomainForPrincipal(url, origin);
   if (closed_ || mode_ == StorageMode::kStateless || site.empty() ||
-      retiring_first_party_.contains(site) ||
-      (record_admitted_ && !record_admitted_.Run(site)) ||
+      AnyOwns(retiring_first_party_, origin) ||
+      (record_admitted_ && !record_admitted_.Run(origin)) ||
       (profile_settings_ && !profile_settings_->active())) {
     return {.temporary_admission_closed = true};
   }
-  auto& state = first_party_[site];
+  auto& owned = first_party_[site];
+  auto& state = owned.state;
   if (!state) {
+    owned.origin = origin;
     state = profile_settings_ ? base::MakeRefCounted<EmbeddedState>(*profile_settings_)
                               : base::MakeRefCounted<EmbeddedState>(profile_);
   }
@@ -305,71 +318,59 @@ EmbeddedStateRegistry::Resolution EmbeddedStateRegistry::ResolveFirstParty(
 }
 
 base::OnceClosure EmbeddedStateRegistry::BeginFirstPartyRetirement(
-    const GURL& url, const url::Origin& origin) {
+    const net::AlloyNetworkRecordTarget& target) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  const auto site = RecordDomainForPrincipal(url, origin);
-  CHECK(!site.empty());
-  CHECK(retiring_first_party_.insert(site).second);
+  const auto operation = base::UnguessableToken::Create();
+  retiring_first_party_.emplace(operation, target);
   // Detach/revoke before any native callbacks. No old selection can resolve
   // a replacement lease, and new selections remain closed until publication.
-  auto found = first_party_.extract(site);
+  std::vector<scoped_refptr<EmbeddedState>> retired;
+  std::erase_if(first_party_, [&](auto& entry) {
+    if (!target.Owns(entry.second.origin)) return false;
+    retired.push_back(std::move(entry.second.state));
+    return true;
+  });
   auto publication = base::BindOnce([](base::WeakPtr<EmbeddedStateRegistry> owner,
-                           std::string site) {
-    if (owner) owner->retiring_first_party_.erase(site);
-  }, weak_factory_.GetWeakPtr(), site);
-  if (!found.empty()) found.mapped()->Retire();
+                           base::UnguessableToken operation) {
+    if (owner) owner->retiring_first_party_.erase(operation);
+  }, weak_factory_.GetWeakPtr(), operation);
+  RetireStates(std::move(retired));
   return publication;
 }
 
-void EmbeddedStateRegistry::RevokeSite(const GURL& document_url,
-                                       const url::Origin& document_origin) {
+void EmbeddedStateRegistry::Revoke(const net::AlloyNetworkRecordTarget& target) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (closed_) {
     return;
   }
-  const auto site = RecordDomainForPrincipal(document_url, document_origin);
-  if (site.empty() || !revoking_sites_.insert(site).second) {
-    return;
-  }
-  for (auto pending = pending_resolutions_.begin();
-       pending != pending_resolutions_.end();) {
-    if (pending->second.first == site || pending->second.second == site) {
-      pending = pending_resolutions_.erase(pending);
-    } else {
-      ++pending;
-    }
-  }
-  for (auto pending = pending_commits_.begin();
-       pending != pending_commits_.end();) {
-    if (pending->second.site == site) {
-      pending = pending_commits_.erase(pending);
-    } else {
-      ++pending;
-    }
-  }
-  for (auto tab = tabs_.begin(); tab != tabs_.end();) {
-    if (tab->second.site == site) {
-      tab = tabs_.erase(tab);
-    } else {
-      ++tab;
-    }
-  }
+  const auto operation = base::UnguessableToken::Create();
+  revoking_.emplace(operation, target);
+  std::erase_if(pending_resolutions_, [&](const auto& pending) {
+    return target.Owns(pending.second.outer) || target.Owns(pending.second.frame);
+  });
+  std::erase_if(pending_commits_,
+                [&](const auto& pending) { return target.Owns(pending.second.origin); });
+  // A scope goes with its outer site. Its key has only the name, which the tabs and the
+  // states in it know better.
+  std::set<std::string> outer_sites;
+  target.Match([&](const std::string& domain) { outer_sites.insert(domain); },
+               [&] {
+                 for (const auto& [key, entry] : scopes_) outer_sites.insert(key.outer_site);
+                 for (const auto& [tab, owner] : tabs_)
+                   if (!target.Owns(owner.origin)) outer_sites.erase(owner.site);
+               });
+  std::erase_if(tabs_, [&](const auto& tab) { return target.Owns(tab.second.origin); });
   std::vector<scoped_refptr<EmbeddedState>> retired;
   for (auto scope = scopes_.begin(); scope != scopes_.end();) {
-    if (scope->first.outer_site == site) {
-      scope->second->keepalive.Stop();
-      for (auto& [embedded_site, state] : scope->second->sites) {
-        retired.push_back(std::move(state));
-      }
-      scope = scopes_.erase(scope);
-    } else {
-      auto found = scope->second->sites.find(site);
-      if (found != scope->second->sites.end()) {
-        retired.push_back(std::move(found->second));
-        scope->second->sites.erase(found);
-      }
-      ++scope;
-    }
+    const bool whole = outer_sites.contains(scope->first.outer_site);
+    if (whole) scope->second->keepalive.Stop();
+    std::erase_if(scope->second->sites, [&](auto& entry) {
+      if (!whole && !target.Owns(entry.second.origin)) return false;
+      retired.push_back(std::move(entry.second.state));
+      return true;
+    });
+    if (whole) scope = scopes_.erase(scope);
+    else ++scope;
   }
   // Every matching native graph has been detached, and every issuer is revoked
   // before callbacks. No callback can re-admit the same site during this
@@ -377,7 +378,7 @@ void EmbeddedStateRegistry::RevokeSite(const GURL& document_url,
   auto alive = weak_factory_.GetWeakPtr();
   RetireStates(std::move(retired));
   if (alive) {
-    revoking_sites_.erase(site);
+    revoking_.erase(operation);
   }
 }
 
@@ -390,8 +391,8 @@ void EmbeddedStateRegistry::Retire(const ScopeKey& key) {
   scopes_.erase(found);
   entry->keepalive.Stop();
   std::vector<scoped_refptr<EmbeddedState>> retired;
-  for (auto& [site, state] : entry->sites) {
-    retired.push_back(std::move(state));
+  for (auto& [site, owned] : entry->sites) {
+    retired.push_back(std::move(owned.state));
   }
   RetireStates(std::move(retired));
 }
@@ -404,21 +405,21 @@ void EmbeddedStateRegistry::Shutdown() {
   closed_ = true;
   auto first_party = std::move(first_party_);
   first_party_.clear();
-  for (auto& [domain, state] : first_party) state->RevokeAdmission();
+  for (auto& [domain, owned] : first_party) owned.state->RevokeAdmission();
   retiring_first_party_.clear();
   weak_factory_.InvalidateWeakPtrs();
   tabs_.clear();
   pending_commits_.clear();
   pending_resolutions_.clear();
-  revoking_sites_.clear();
+  revoking_.clear();
   auto scopes = std::move(scopes_);
   scopes_.clear();
   std::vector<scoped_refptr<EmbeddedState>> retired;
-  for (auto& [domain, state] : first_party) retired.push_back(std::move(state));
+  for (auto& [domain, owned] : first_party) retired.push_back(std::move(owned.state));
   for (auto& [key, entry] : scopes) {
     entry->keepalive.Stop();
-    for (auto& [site, state] : entry->sites) {
-      retired.push_back(std::move(state));
+    for (auto& [site, owned] : entry->sites) {
+      retired.push_back(std::move(owned.state));
     }
   }
   RetireStates(std::move(retired));

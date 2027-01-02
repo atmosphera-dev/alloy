@@ -6,7 +6,9 @@
 It uses the app and the runner of regular_devtools_probe.py. Every case runs in its own app
 process. A site record and its token are read as an app reads them: with ListSiteRecords,
 GetSiteRecordDetails and the preferences of the request context."""
+import base64
 from contextlib import contextmanager
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -25,6 +27,11 @@ WORD = 'needle'
 TOKENS = 'profile.content_settings.exceptions.braveShieldsMetadata'
 PLAIN = '<!doctype html><title>plain</title><p>plain</p>'
 COOKIE = 'kept=yes; Max-Age=86400'
+CACHED = ('Cache-Control', 'max-age=86400')
+STRICT = ('Strict-Transport-Security', 'max-age=86400')
+VISITED, UNVISITED = [255, 0, 0], [0, 255, 0]
+LINKS = ('<!doctype html><style>body { margin: 0 } a { display: block; width: 200px; height: 200px }'
+         ' a:link { background: #00ff00 } a:visited { background: #ff0000 }</style>')
 # Answers that end in an error status: the path, the status, the body and the cookie.
 STATUS_PAGES = {
     '/missing': (404, PLAIN, None),
@@ -61,13 +68,22 @@ class PageServer:
                 self.send_response(status)
                 self.send_header('Content-Type', 'text/html')
                 self.send_header('Content-Length', str(len(body)))
-                self.send_header('Cache-Control', 'no-store')
+                if 'Cache-Control' not in dict(headers):
+                    self.send_header('Cache-Control', 'no-store')
                 for name, value in headers:
                     self.send_header(name, value)
                 if cookie:
                     self.send_header('Set-Cookie', cookie)
                 self.end_headers()
-                self.wfile.write(body.encode())
+                if path == '/half':  # The rest comes when the case says so, if anyone still wants it.
+                    self.wfile.write(body[:len(body) // 2].encode())
+                    outer.held.set()
+                    outer.release.wait(WAIT)
+                    body = body[len(body) // 2:]
+                try:
+                    self.wfile.write(body.encode())
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # A view that closed or a download that ended.
 
             def log_message(self, *_args):
                 pass
@@ -82,6 +98,9 @@ class PageServer:
         self.thread = threading.Thread(target=self.server.serve_forever)
         self.thread.start()
         return self
+
+    def count(self, site, path):
+        return sum((host, at) == (site, path) for host, at, _ in self.languages)
 
     def noise(self, site, *paths):
         """The noise value in what each request of these pages said about languages."""
@@ -182,12 +201,18 @@ def find_page(frame):
     return ('<!doctype html><title>find</title><body style="margin:0">'
             f'<p>{WORD} one</p><div style="height:5000px"></div><p id="two">{WORD} two</p>'
             f'<div style="height:5000px"></div><p id="three">{WORD} three</p>'
+            '<div style="height:100px"></div>'
             f'<iframe src="{frame}" style="width:400px;height:300px"></iframe></body>')
 
 
 FIND_FRAME = ('<!doctype html><body style="margin:0"><div style="height:4000px"></div>'
-              f'<p id="four">{WORD} four</p><script>addEventListener("scroll", () => '
-              'parent.postMessage(scrollY, "*"))</script></body>')
+              f'<p id="four">{WORD} four</p><script>addEventListener("scroll", () => {{'
+              ' const {top, bottom} = document.getElementById("four").getBoundingClientRect();'
+              ' parent.postMessage({top, bottom, height: innerHeight}, "*"); })</script></body>')
+# The match has to be inside the frame's own viewport, and that part of the frame inside the page's.
+FRAME_SHOWN = '''(() => { if (!inner) return false;
+  const frame = document.querySelector('iframe'), at = frame.getBoundingClientRect().top + frame.clientTop;
+  return inner.top >= 0 && inner.bottom <= inner.height && at + inner.top >= 0 && at + inner.bottom <= innerHeight; })()'''
 
 
 def find(case):
@@ -201,7 +226,7 @@ def find(case):
         open_view(case, 'view', case.url(path='/find'))
         case.loaded('view', case.url(path='/find'))
         page = regular.Inspector(case.app, 'view')
-        page.evaluate('window.inner = 0; addEventListener("message", e => { inner = e.data })')
+        page.evaluate('window.inner = null; addEventListener("message", e => { inner = e.data })')
         seen = []
 
         def step(forward, following, active, expected):
@@ -216,14 +241,15 @@ def find(case):
                     return r.top >= 0 && r.bottom <= innerHeight; }};
                   if ({expected}) done(true); else if (--left) requestAnimationFrame(look); else done(false);
                 }}; look(); }})''', awaitPromise=True)
-            where = page.evaluate('({y: scrollY, inner})')
+            where = page.evaluate('({y: scrollY, inner, height: innerHeight, '
+                                  'frame: document.querySelector("iframe").getBoundingClientRect().top})')
             seen.append(dict(active=active, count=row['count'], reached=reached, **where))
 
         step(True, False, 0, 'scrollY === 0')  # The first call only counts.
         step(True, True, 1, 'scrollY === 0')
         step(True, True, 2, "shown('two')")
         step(True, True, 3, "shown('three')")
-        step(True, True, 4, 'inner > 3000')
+        step(True, True, 4, FRAME_SHOWN)
         step(False, True, 3, "shown('three')")
         step(False, True, 2, "shown('two')")
         step(False, True, 1, 'scrollY < 50')
@@ -339,7 +365,7 @@ def waiting_page_ends(case):
 
 
 def deletion_while_loading(case, every):
-    """A deletion ends the load of a site that has a record. A site without one goes on: a first visit."""
+    """A deletion ends a load that waits, with and without a record. Nothing of it is left."""
     case.start()
     case.open_context()
     profile, seen = Profile(case), {}
@@ -385,10 +411,216 @@ def deletion_while_loading(case, every):
     assert row['waiting']['token'] and row['ok'] and row['page'] == 'load-error', seen
     assert row['later'] == NOTHING and row['listed_later'] == others, seen
     row = seen['new']
-    # For one site nothing is found. For all sites, those that were there are gone.
-    assert row['waiting'] == NOTHING and row['ok'] == every and row['listed'] == others, seen
-    assert row['page'] == 'loaded' and row['later']['token'] and int(row['later']['visit']) > 0, seen
-    assert row['listed_later'] == sorted([*others, new]), seen
+    assert row['waiting'] == NOTHING and row['ok'] and row['listed'] == others, seen
+    assert row['page'] == 'load-error' and row['later'] == NOTHING and row['listed_later'] == others, seen
+    return seen
+
+
+class Places:
+    """Visits, each in a view of its own. What Alloy remembers of a site shows in the next one."""
+
+    def __init__(self, case, plain, secure):
+        self.case, self.plain, self.secure, self.number = case, plain, secure, 0
+        goal = f'http://goal{case.secret}.localhost:{plain.port}/goal'
+        plain.pages.update({
+            '/moved': (301, '', None, CACHED, ('Location', goal)), '/gone': (404, '', None, CACHED),
+            '/part': (200, PLAIN, None, CACHED),
+            '/outer': (200, f'<!doctype html><iframe src="{self.url("framed", "/part")}"></iframe>', None),
+            '/links': (200, LINKS + ''.join(f'<a id="{name}" href="{self.url(name, "/moved")}"></a>'
+                                            for name in ('old', 'fresh')), None),
+            '/kept': (200, PLAIN, COOKIE)})
+        secure.pages['/hop'] = (302, '', None, STRICT, ('Location', goal))
+
+    def site(self, name):
+        return f'{name}{self.case.secret}.localhost'
+
+    def url(self, name, path):
+        return f'http://{self.site(name)}:{self.plain.port}{path}'
+
+    def strict(self, name, scheme='http'):
+        return f'{scheme}://{name}{self.case.secret}.test:{self.secure.port}/hop'
+
+    @contextmanager
+    def view(self, url):
+        self.number += 1
+        name = f'visit{self.number}'
+        open_view(self.case, name, url)
+        self.case.app.wait('loaded', name)
+        yield name
+        self.case.app.ask('close', name, 'closed')
+
+    def visit(self, url):
+        with self.view(url):
+            pass
+
+    # Each says whether something is remembered. The first two also make it so.
+    def cached(self, name, path, through=None):
+        before = self.plain.count(self.site(name), path)
+        self.visit(through or self.url(name, path))
+        return self.plain.count(self.site(name), path) == before
+
+    def framed(self):
+        return self.cached('framed', '/part', through=self.url('outer', '/outer'))
+
+    def upgraded(self, name):
+        """Plain http to a port that only speaks TLS. The server hears of it only if the scheme was changed."""
+        site = f'{name}{self.case.secret}.test'
+        before = self.secure.count(site, '/hop')
+        self.visit(self.strict(name))
+        return self.secure.count(site, '/hop') > before
+
+    def follow(self, link):
+        """The user follows a link to a site that only redirects."""
+        with self.view(self.url('linking', '/links')) as view:
+            after = len(self.case.app.events)
+            regular.Inspector(self.case.app, view).evaluate(f'document.getElementById("{link}").click()')
+            self.case.app.wait('loaded', view, lambda row: row['url'].endswith('/goal'), after)
+
+    def colours(self, settled):
+        """The two links as the user sees them, once |settled| says so of the pair."""
+        with self.view(self.url('linking', '/links')) as view:
+            page = regular.Inspector(self.case.app, view)
+            page.enable('Page')
+
+            def look():
+                picture = base64.b64decode(page.call('Page.captureScreenshot', format='png')['data'])
+                return [regular.png_pixel(picture, 100, y) for y in (100, 300)]
+            until(lambda: settled(look()))
+            return look()
+
+    def stored(self):
+        """Cookie and localStorage of a site that has a page."""
+        with self.view(self.url('kept', '/part')) as view:
+            return regular.Inspector(self.case.app, view).evaluate('[document.cookie, localStorage.kept || ""]')
+
+
+def secure_switches(cert):
+    """The app trusts this one key, and every name under .test is this machine."""
+    public = subprocess.run(['openssl', 'x509', '-in', cert, '-noout', '-pubkey'], check=True, capture_output=True)
+    der = subprocess.run(['openssl', 'pkey', '-pubin', '-outform', 'der'], input=public.stdout, check=True,
+                         capture_output=True)
+    return ('--ignore-certificate-errors-spki-list=' + base64.b64encode(hashlib.sha256(der.stdout).digest()).decode(),
+            '--host-resolver-rules=MAP *.test 127.0.0.1')
+
+
+def delete(case, every, url=''):
+    return case.app.ask('delete-all' if every else 'delete', 'context', 'deleted', check=False, url=url)
+
+
+def deletion_without_a_record(case, every):
+    """A deletion also clears what Alloy remembers in memory of a site that never got a record."""
+    key = certificate(case, f'strict{case.secret}.test')
+    case.start(secure_switches(key[0]))
+    case.open_context()
+    profile, seen = Profile(case), {}
+    with serving() as plain, serving(certificate=key) as secure:
+        places = Places(case, plain, secure)
+        memories = {  # What is asked, and the address that is deleted for it.
+            'redirect': (lambda: places.cached('redirect', '/moved'), places.url('redirect', '/')),
+            'missing': (lambda: places.cached('missing', '/gone'), places.url('missing', '/')),
+            'framed': (places.framed, places.url('framed', '/')),
+            'strict': (lambda: places.upgraded('strict'), places.strict('strict', 'https')),
+            'other redirect': (lambda: places.cached('other', '/moved'), None),
+            'other strict': (lambda: places.upgraded('other'), None)}
+        for name, (remembered, _) in memories.items():
+            seen[name] = dict(first=remembered())
+            if 'strict' in name:
+                places.visit(places.strict(name.replace(' strict', ''), 'https'))
+            seen[name]['again'] = remembered()
+        places.follow('old')
+        seen['links'] = dict(before=places.colours(lambda pair: pair[0] == VISITED))
+        with places.view(places.url('kept', '/kept')) as view:
+            regular.Inspector(case.app, view).evaluate('localStorage.kept = "stored"')
+        seen['stored'] = dict(before=places.stored())
+        kept = {places.site(name) for name in ('goal', 'outer', 'linking', 'kept')}
+        seen['records'] = sorted(profile.visits())
+        answers = [delete(case, True)] if every else [
+            delete(case, False, url) for url in (*(url for _, url in memories.values() if url), places.url('old', '/'))]
+        seen['answers'] = [(row['ok'], row['result']) for row in answers]
+        seen['records after'] = sorted(profile.visits())
+        for name, (remembered, _) in memories.items():
+            seen[name]['after'] = remembered()
+        # The new visit shows that the page knows by now what was visited.
+        places.follow('fresh')
+        seen['links']['after'] = places.colours(lambda pair: pair[1] == VISITED)
+        seen['stored']['after'] = places.stored()
+    assert set(seen['records']) == kept and all(ok for ok, _ in seen['answers']), seen
+    for name, (_, url) in memories.items():
+        assert seen[name] == dict(first=False, again=True, after=not every and url is None), (name, seen)
+    assert seen['links'] == dict(before=[VISITED, UNVISITED], after=[UNVISITED, VISITED]), seen
+    assert seen['stored'] == dict(before=['kept=yes', 'stored'],
+                                  after=['', ''] if every else ['kept=yes', 'stored']), seen
+    assert seen['records after'] == ([] if every else seen['records']), seen
+    return seen
+
+
+def deletion_while_downloading(case, every):
+    """A download that runs ends with its site. A file that the user has saved stays."""
+    case.start()
+    case.open_context()
+    profile, seen = Profile(case), {}
+    folder = Path(str(case.root / 'app') + '-downloads')
+    folder.mkdir()
+    site = f'files{case.secret}.localhost'
+    with serving() as server:
+        for path in ('/saved', '/half'):
+            server.pages[path] = (200, path[1:] * 50000, None,
+                                  ('Content-Disposition', f'attachment; filename="{path[1:]}.txt"'))
+        open_view(case, 'saved', f'http://{site}:{server.port}/saved')
+        assert case.app.wait('downloaded', 'saved')['ok']
+        open_view(case, 'half', f'http://{site}:{server.port}/half')
+        assert server.held.wait(WAIT)
+        until(lambda: len(list(folder.iterdir())) == 2)
+        seen['record'] = profile.visits().get(site)
+        answer = delete(case, every, f'http://{site}:{server.port}/')
+        seen['answer'] = (answer['ok'], answer['result'])
+        server.release.set()
+        seen['finished'] = case.app.wait('downloaded', 'half')['ok']
+    seen['files'] = {path.name: path.stat().st_size for path in folder.iterdir()}
+    assert seen == dict(record=None, answer=(True, 0), finished=False, files={'saved.txt': 250000}), seen
+    return seen
+
+
+def deletion_leaves_the_app(case):
+    """The deletion of all sites leaves what the app declared, and its pages that have no record.
+    A page with a record ends with it, whoever serves the page."""
+    case.start()
+    case.open_context()
+    profile, seen = Profile(case), {}
+    folder = Path(str(case.root / 'app') + '-downloads')
+    folder.mkdir()
+    sites = {name: f'{name}{case.secret}.localhost' for name in ('asset', 'file', 'framed')}
+    local = case.root / 'local.html'
+    stay = {'plain': 'probe-plain:page', 'blank': 'about:blank', 'local': local.as_uri()}
+    assert case.app.ask('own-pages', 'context', 'own-pages')['ok']
+    with serving() as server:
+        local.write_text(f'<!doctype html><iframe src="http://{sites["framed"]}:{server.port}/part"></iframe>')
+        half = '/half'
+        server.pages[half] = (200, 'half' * 50000, None, ('Content-Disposition', 'attachment; filename="half.txt"'))
+        pages = {}
+        for name, url in {**stay, 'own': 'probe-app://ui/'}.items():
+            open_view(case, name, url)
+            case.app.wait('loaded', name, lambda row, url=url: row['url'] == url)
+            pages[name] = regular.Inspector(case.app, name)
+            pages[name].evaluate('window.alive = 1')
+        assert server.count(sites['framed'], '/part') == 1
+        case.app.send('asset', 'asset', context='context', url=f'http://{sites["asset"]}:{server.port}{half}')
+        assert case.app.ask('app-download', 'blank', 'app-download', url=f'http://{sites["file"]}:{server.port}{half}')['ok']
+        until(lambda: all(server.count(sites[name], half) for name in ('asset', 'file')) and list(folder.iterdir()))
+        seen['records'] = sorted(profile.visits())
+        seen['before'] = {name: pages[name].evaluate('[alive, frames.length]') for name in stay}
+        answer = delete(case, True)
+        seen['answer'] = (answer['ok'], answer['result'])
+        seen['closed'] = [name for name in pages if case.app.seen('closed', name)]
+        seen['after'] = {name: pages[name].evaluate('[alive, frames.length]') for name in stay}
+        server.release.set()
+        asset = case.app.wait('asset', 'asset')
+        seen['asset'] = (asset['code'], asset['size'])
+        seen['download'] = case.app.wait('downloaded', 'blank')['ok']
+    seen['files'] = {path.name: path.stat().st_size for path in folder.iterdir()}
+    assert seen == dict(records=['ui'], before=dict(plain=[1, 0], blank=[1, 0], local=[1, 1]), answer=(True, 0),
+                        closed=['own'], after=dict(plain=[1, 0], blank=[1, 0], local=[1, 0]), asset=(0, 200000),
+                        download=True, files={'half.txt': 200000}), seen
     return seen
 
 
@@ -610,6 +842,11 @@ CASES = {  # Name: the check and the modes in which its situation exists.
     'waiting-page-ends': (waiting_page_ends, ENCRYPTED),
     'delete-while-loading': (lambda case: deletion_while_loading(case, False), ENCRYPTED),
     'delete-all-while-loading': (lambda case: deletion_while_loading(case, True), ENCRYPTED),
+    'delete-without-a-record': (lambda case: deletion_without_a_record(case, False), ENCRYPTED),
+    'delete-all-without-a-record': (lambda case: deletion_without_a_record(case, True), ENCRYPTED),
+    'delete-while-downloading': (lambda case: deletion_while_downloading(case, False), ENCRYPTED),
+    'delete-all-while-downloading': (lambda case: deletion_while_downloading(case, True), ENCRYPTED),
+    'delete-all-leaves-the-app': (deletion_leaves_the_app, ENCRYPTED),
     'redirects': (redirects, ENCRYPTED),
     'download-address': (download_address, ENCRYPTED),
     'two-views': (two_views, ENCRYPTED),

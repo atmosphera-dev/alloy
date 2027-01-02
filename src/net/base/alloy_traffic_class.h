@@ -39,6 +39,12 @@ constexpr bool IsAlloyDownloadContinuation(int hash) {
          hash == AlloyAnnotationHash("parallel_download_job");
 }
 
+// What the app itself declared (docs/app-network.md), also when a download goes on.
+constexpr bool IsAlloyAppDeclared(int annotation, int owner) {
+  return IsAlloyAppPurposeAnnotation(annotation) ||
+         (IsAlloyDownloadContinuation(annotation) && IsAlloyAppDownloadOwner(owner));
+}
+
 constexpr bool IsAlloyPageDownloadOwner(int hash) {
   return hash == AlloyAnnotationHash("renderer_initiated_download") ||
          hash == AlloyAnnotationHash("navigation_url_loader");

@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "include/alloy/alloy_app_network.h"
 #include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_profile.h"
 #include "include/alloy/alloy_request_context.h"
@@ -23,6 +24,8 @@
 #include "include/cef_parser.h"
 #include "include/cef_registration.h"
 #include "include/cef_request_handler.h"
+#include "include/cef_resource_handler.h"
+#include "include/cef_scheme.h"
 #include "include/cef_task.h"
 
 namespace {
@@ -90,6 +93,7 @@ struct Context {
   CefRefPtr<AlloyProfile> profile;
 };
 std::map<std::string, Context> contexts;
+std::map<std::string, CefRefPtr<AlloyAppRequest>> requests;
 std::map<std::string, CefRefPtr<View>> views;
 // Kept past the views, so that a message after the end would still be seen.
 std::vector<CefRefPtr<CefRegistration>> registrations;
@@ -99,6 +103,7 @@ std::string downloads;  // Where files go that pages turn into.
 void QuitWhenClosed() {
   if (!quitting || !views.empty()) return;
   registrations.clear();
+  requests.clear();
   contexts.clear();
   CefQuitMessageLoop();
 }
@@ -292,6 +297,61 @@ class Details final : public AlloySiteRecordDetailsCallback {
   IMPLEMENT_REFCOUNTING(Details);
 };
 
+// Pages of the app itself, on schemes of its own. Only the first one has hosts, and so an
+// origin and a record.
+constexpr char kOwnScheme[] = "probe-app";
+constexpr char kPlainScheme[] = "probe-plain";
+class OwnPage final : public CefResourceHandler {
+ public:
+  bool Open(CefRefPtr<CefRequest>, bool& handled, CefRefPtr<CefCallback>) override {
+    return handled = true;
+  }
+  void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
+    response->SetMimeType("text/html");
+    response->SetStatus(200);
+    length = body_.size();
+  }
+  bool Read(void* out, int room, int& read, CefRefPtr<CefResourceReadCallback>) override {
+    read = static_cast<int>(body_.copy(static_cast<char*>(out), room, sent_));
+    sent_ += read;
+    return read > 0;
+  }
+  void Cancel() override {}
+
+ private:
+  const std::string body_ = "<!doctype html><title>own</title><p>own</p>";
+  size_t sent_ = 0;
+  IMPLEMENT_REFCOUNTING(OwnPage);
+};
+class OwnPages final : public CefSchemeHandlerFactory {
+ public:
+  CefRefPtr<CefResourceHandler> Create(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&,
+                                       CefRefPtr<CefRequest>) override {
+    return new OwnPage;
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(OwnPages);
+};
+
+// A request that the app declares for a purpose of its own.
+class Asset final : public AlloyAppRequestClient {
+ public:
+  explicit Asset(std::string name) : name_(std::move(name)) {}
+  void OnData(const void*, size_t length) override { size_ += length; }
+  void OnComplete(cef_errorcode_t error, CefRefPtr<CefResponse>) override {
+    auto fields = Event("asset", name_);
+    fields->SetInt("code", error);
+    fields->SetInt("size", static_cast<int>(size_));
+    Emit(fields);
+  }
+
+ private:
+  const std::string name_;
+  size_t size_ = 0;
+  IMPLEMENT_REFCOUNTING(Asset);
+};
+
 void Unlock(const std::string& name) {
   Context& context = contexts[name];
   context.request = nullptr;
@@ -373,6 +433,15 @@ void Perform(const std::string& line) {
     EmitPreferences(name);
   } else if (verb == "delete-all") {
     contexts[name].profile->DeleteAllSiteRecords(new Deleted(name));
+  } else if (verb == "own-pages") {
+    EmitResult("own-pages", name, contexts[name].request->RegisterSchemeHandlerFactory(
+        kOwnScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
+        kPlainScheme, "", new OwnPages));
+  } else if (verb == "asset") {
+    auto request = CefRequest::Create();
+    request->SetURL(text("url"));
+    requests[name] = AlloyCreateAppRequest(contexts[text("context")].request,
+                                           ALLOY_APP_REQUEST_PURPOSE_EMBEDDER_ASSET, request, new Asset(name));
   } else if (verb == "view") {
     CreateView(name, contexts[text("context")], text("url"));
   } else if (verb == "quit") {
@@ -405,6 +474,9 @@ void Perform(const std::string& line) {
   } else if (verb == "find") {
     browser->GetHost()->Find(text("text"), command->GetBool("forward"), false,
                              command->GetBool("next"));
+  } else if (verb == "app-download") {
+    EmitResult("app-download", name, AlloyStartAppDownload(
+        browser->GetHost(), ALLOY_APP_REQUEST_PURPOSE_APP_DOWNLOAD, text("url"), ""));
   } else if (verb == "zoom") {
     browser->GetHost()->SetZoomLevel(command->GetDouble("level"));
   } else if (verb == "close") {
@@ -417,6 +489,11 @@ void Perform(const std::string& line) {
 class App final : public CefApp, public CefBrowserProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
+  void OnRegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) override {
+    registrar->AddCustomScheme(kOwnScheme, CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE |
+                                               CEF_SCHEME_OPTION_CORS_ENABLED | CEF_SCHEME_OPTION_FETCH_ENABLED);
+    registrar->AddCustomScheme(kPlainScheme, CEF_SCHEME_OPTION_NONE);
+  }
   void OnContextInitialized() override { EmitResult("ready", "app", true); }
 
  private:

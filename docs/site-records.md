@@ -82,6 +82,13 @@ still [ends the profile](encrypted-profiles.md#site-stores-and-their-lifetime).
 
 `DeleteSiteRecord(site_url, callback)` accepts an absolute URL and deletes its
 whole record, not just that origin/path. Browser UI only; true means queued.
+
+It clears everything that Alloy holds of the site. The record is one part of that, not
+the condition for it: a site without one can still have cached answers, an HSTS entry or
+history [in memory](encrypted-profiles.md#native-first-party-working-state). Its deletion
+goes the same way and reports OK, and it gets no record until that is done. An address
+that is no site is refused with INVALID.
+
 Callback OK acknowledges durable wrapped-key removal, generated-reference
 pruning and retirement of the site's live documents, workers and grants.
 `files_pending=true` means unreadable opaque objects await unlink, not that
@@ -92,8 +99,9 @@ waited. The site can be deleted all the same, as the list says once that has end
 after the next unlock. Several sites can be deleted in a row, without waiting for the
 answers.
 
-A site has no record while its first page still waits for the server. Deleting it then
-does not report OK and does not end the load: the page that comes is a first visit.
+A first page that is still loading ends, also if its site has no record yet. So does a
+download from the site that is still running; its partial file goes. Files that the user
+has saved stay.
 
 Other records and explicitly selected external user files survive. The outer
 site's considered-first-party list belongs to its record; generated references
@@ -114,11 +122,28 @@ empty site set, then lifts the fence. Navigation admission itself is not blocked
 Record creation/writes during the fence are refused; the shared native settings
 journal also refuses preference mutations until retirement finishes. Reentrant
 listing from the callback is ordered before fence release. A later visit creates
-a fresh record with no old data. So does a first page of a new site that was still
-loading: it had nothing to delete. Profile-wide settings and key-source selection
+a fresh record with no old data. Profile-wide settings and key-source selection
 survive. This is not a loop over an initial snapshot while concurrent tabs keep
 creating records. Callback result and opaque `files_pending` semantics match
 single deletion; overlapping delete-all requests report CONFLICT.
+
+After the last record, and before the fence lifts, the same cleaning runs once more for
+every site, in every context of the profile, also if there was no record at all. So
+nothing is left of sites that never got one. Whatever of them is still going on ends: a
+first page that loads, a download, and a frame in a page that stays, for example in a
+local file. A step that fails is reported, and the fence lifts all the same.
+
+Every site means what the web serves. The step leaves:
+
+- what the app itself declared: [its requests and downloads](app-network.md)
+- pages that are not `http` or `https`, for example on a scheme of the app, and what they
+  load themselves
+- proxy logins, the HSTS list that comes with the browser, and settings of the whole profile
+- files that the user has saved, other profiles, and contexts that are not of this one
+
+A page on a scheme of the app, or an internal one like `chrome://version`, can have a
+record of its own, as the list shows. It then ends with that record, like any other page.
+A request of the app to a site that has a record ends with that record too.
 
 ## Honest deletion boundary
 

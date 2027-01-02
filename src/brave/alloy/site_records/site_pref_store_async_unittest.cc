@@ -17,6 +17,7 @@
 #include <atomic>
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
+#include "url/url_util.h"
 
 namespace alloy::site_records {
 namespace {
@@ -404,7 +405,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllHoldsWritesThroughNativeBarriersAndCallb
   int barriers = 0;
   bool deleted = false, enumerated = false, cancelled = false, duplicate = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [&](GURL, SitePrefStore::Completion next) {
+      [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion next) {
         ++barriers;
         EXPECT_EQ(FileStatus::kDenied, files_->EndSiteDeletion({})); // No caller-owned fence.
         RecordInfo refused;
@@ -429,7 +430,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllHoldsWritesThroughNativeBarriersAndCallb
       [&](FileStatus status, RecordDeletion) { EXPECT_EQ(FileStatus::kBusy, status); duplicate = true; }));
   tasks_.RunUntilIdle(); EXPECT_TRUE(cancelled); EXPECT_TRUE(duplicate);
   std::move(resume).Run(FileStatus::kOk);
-  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted); EXPECT_TRUE(enumerated); EXPECT_EQ(2, barriers);
+  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted); EXPECT_TRUE(enumerated); EXPECT_EQ(3, barriers);  // Two sites, then every site.
   const base::Value* theme = nullptr;
   ASSERT_TRUE(store_->GetValue("appearance.theme", &theme)); EXPECT_EQ("dark", theme->GetString());
   RecordInfo fresh;
@@ -445,7 +446,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllNativeMutableUpdatesUseOnlyDisposableScr
   store_->SetValue("appearance.theme", base::Value("accepted"), 0);
   bool completed = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [&](GURL, SitePrefStore::Completion done) {
+      [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion done) {
         EXPECT_TRUE(view->ReadOnly());
         base::Value* value = nullptr;
         ASSERT_TRUE(view->GetMutableValue("appearance.theme", &value));
@@ -497,7 +498,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllOldGenerationCannotRetireAReplacementUnl
   SitePrefStore::Completion resume;
   bool cancelled = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [&](GURL, SitePrefStore::Completion next) { resume = std::move(next); }),
+      [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion next) { resume = std::move(next); }),
       base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
         EXPECT_EQ(FileStatus::kCancelled, status); cancelled = true;
       }));
@@ -522,7 +523,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllFailedBarrierNeverAcknowledgesSuccessOrR
   Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
   bool replied = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [](GURL, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kIo); }),
+      [](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kIo); }),
       base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
         EXPECT_EQ(FileStatus::kIo, status); replied = true;
       }));
@@ -536,7 +537,7 @@ TEST_F(SitePrefStoreAsyncTest, DeleteAllRefusedNativeBarrierFailsClosedWithOther
   ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
   bool replied = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [](GURL, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kBusy); }),
+      [](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kBusy); }),
       base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
         EXPECT_EQ(FileStatus::kIo, status); replied = true;
       }));
@@ -604,6 +605,85 @@ TEST_F(SitePrefStoreAsyncTest, EmptyDeleteAllCompletesAsynchronouslyAndReleasesI
   EXPECT_FALSE(called); tasks_.RunUntilIdle(); EXPECT_TRUE(called);
   RecordInfo fresh;
   EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &fresh));
+}
+
+// What Alloy holds of sites without a record goes last, once no record is left and before
+// any can be made. Also when there was none.
+TEST_F(SitePrefStoreAsyncTest, DeleteAllCleansEverySiteAfterTheLastRecord) {
+  url::ScopedSchemeRegistryForTests schemes;
+  url::AddStandardScheme("app", url::SCHEME_WITH_HOST);
+  Initialize();
+  const auto create = [&] {
+    RecordInfo record;
+    return files_->ResolveRecord(a_, url::Origin::Create(a_), true, &record);
+  };
+  const auto app = url::Origin::Create(GURL("app://ui"));
+  for (const int sites : {0, 2}) {
+    SCOPED_TRACE(sites);
+    if (sites) for (const auto& site : {a_, c_}) ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {b_}));
+    std::vector<std::string> order;
+    SitePrefStore::Completion resume;
+    store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+        [&](const net::AlloyNetworkRecordTarget& target, SitePrefStore::Completion done) {
+          const bool every = target.Match([](const std::string&) { return false; }, [] { return true; });
+          order.push_back(every ? "every site" : "one site");
+          if (every) { EXPECT_TRUE(Domains().empty()); resume = std::move(done); }
+          else std::move(done).Run(FileStatus::kOk);
+        }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+          EXPECT_EQ(FileStatus::kOk, status); order.push_back("answer");
+        }));
+    tasks_.RunUntilIdle();
+    std::vector<std::string> expected(sites, "one site"); expected.push_back("every site");
+    EXPECT_EQ(expected, order); ASSERT_TRUE(resume);
+    EXPECT_EQ(FileStatus::kBusy, create());
+    EXPECT_FALSE(store_->WorkingStateAdmitted(url::Origin::Create(a_)));
+    EXPECT_TRUE(store_->WorkingStateAdmitted(app));
+    std::move(resume).Run(FileStatus::kOk); tasks_.RunUntilIdle();
+    expected.push_back("answer"); EXPECT_EQ(expected, order);
+    EXPECT_TRUE(store_->WorkingStateAdmitted(url::Origin::Create(a_)));
+    EXPECT_EQ(FileStatus::kOk, create());
+  }
+}
+
+// However the last step ends, the call says so and the fence opens.
+TEST_F(SitePrefStoreAsyncTest, ATroubledLastStepOfDeleteAllIsReportedAndOpensTheFence) {
+  for (const auto trouble : {FileStatus::kIo, FileStatus::kBusy, FileStatus::kCancelled}) {
+    SCOPED_TRACE(static_cast<int>(trouble));
+    store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
+    Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+    std::vector<FileStatus> answers;
+    store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+        [&](const net::AlloyNetworkRecordTarget& target, SitePrefStore::Completion done) {
+          std::move(done).Run(target.Match([](const std::string&) { return FileStatus::kOk; },
+                                           [&] { return trouble; }));
+        }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+    tasks_.RunUntilIdle();
+    const bool cancelled = trouble == FileStatus::kCancelled;
+    EXPECT_EQ(std::vector{cancelled ? FileStatus::kCancelled : FileStatus::kIo}, answers);
+    EXPECT_EQ(cancelled ? FileStatus::kOk : FileStatus::kIo, store_->last_status());
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(c_, url::Origin::Create(c_), true, &record));
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, ALockDuringTheLastStepOfDeleteAllCancelsIt) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  SitePrefStore::Completion resume;
+  std::vector<FileStatus> answers;
+  store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+      [&](const net::AlloyNetworkRecordTarget& target, SitePrefStore::Completion done) {
+        if (target.Match([](const std::string&) { return false; }, [] { return true; })) resume = std::move(done);
+        else std::move(done).Run(FileStatus::kOk);
+      }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+  tasks_.RunUntilIdle(); ASSERT_TRUE(resume);
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  std::move(resume).Run(FileStatus::kOk); tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{FileStatus::kCancelled}, answers);
+  store_.reset(); files_.reset(); tasks_.RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, AsyncKey(), &files_));
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &record));
 }
 
 TEST_F(SitePrefStoreAsyncTest, RestrictedOwnerInitializesPublishesAndFlushesOnTheIoSequence) {
@@ -760,7 +840,7 @@ TEST_F(SitePrefStoreAsyncTest, ADeletionOfAllSitesOutlivesTheDeletionBeforeIt) {
   store_->DeleteSiteAsync(a_, base::DoNothing(), base::BindLambdaForTesting(
       [&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [&](GURL, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kOk); }),
+      [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kOk); }),
       base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
   tasks_.RunUntilIdle();
   EXPECT_EQ((std::vector{FileStatus::kOk, FileStatus::kOk}), answers);
@@ -928,6 +1008,48 @@ TEST_F(SitePrefStoreAsyncTest, AsyncNativeBarrierWaitsAfterDurableKeyRetirement)
   ColdRead(c_, b_, true); EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
 }
 
+// Native owners can hold something of a site that never showed a page, so its deletion
+// goes the same way as with a record, and it gets no record meanwhile.
+TEST_F(SitePrefStoreAsyncTest, ASiteWithoutARecordIsDeletedTheSameWay) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {a_, b_}));
+  const auto record_of = [&](const GURL& site, bool create) {
+    RecordInfo record;
+    return files_->ResolveRecord(site, url::Origin::Create(site), create, &record);
+  };
+  ASSERT_EQ(FileStatus::kNotFound, record_of(a_, false));
+  SitePrefStore::Completion resume;
+  std::vector<FileStatus> answers;
+  const auto answer = base::BindLambdaForTesting(
+      [&](FileStatus status, RecordDeletion) { answers.push_back(status); });
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { resume = std::move(next); }), answer);
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(resume); EXPECT_TRUE(answers.empty());
+  EXPECT_EQ(FileStatus::kBusy, record_of(a_, true)); EXPECT_EQ(FileStatus::kOk, record_of(c_, false));
+  EXPECT_FALSE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("gamma.test"));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(c_, a_)); EXPECT_TRUE(store_->IsConsideredFirstParty(c_, b_));
+  std::move(resume).Run(FileStatus::kOk); tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{FileStatus::kOk}, answers);
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  ColdRead(c_, b_, true); EXPECT_FALSE(store_->IsConsideredFirstParty(c_, a_));
+  EXPECT_EQ(FileStatus::kNotFound, record_of(a_, false)); EXPECT_EQ(FileStatus::kOk, record_of(a_, true));
+  // With a record it is not this kind of deletion.
+  base::UnguessableToken ticket;
+  EXPECT_EQ(FileStatus::kExists, files_->RetireSiteWithoutRecord(a_, url::Origin::Create(a_), {}, &ticket));
+  EXPECT_TRUE(ticket.is_empty()); EXPECT_EQ(FileStatus::kOk, record_of(a_, false));
+}
+
+TEST_F(SitePrefStoreAsyncTest, AFailedDeletionOfASiteWithoutARecordIsReported) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
+  std::vector<FileStatus> answers;
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindOnce([](SitePrefStore::Completion done) {
+    std::move(done).Run(FileStatus::kIo);
+  }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{FileStatus::kIo}, answers); EXPECT_EQ(FileStatus::kIo, store_->last_status());
+}
+
 // Whoever refused a deleted site admits it when its next record can be opened, and the
 // deletion is answered after that.
 TEST_F(SitePrefStoreAsyncTest, ADeletedSiteIsAdmittedBetweenTheEndOfItsRecordAndTheAnswer) {
@@ -1086,7 +1208,7 @@ TEST_F(SitePrefStoreAsyncTest, AWriteWhileEverySiteIsDeletedIsRefusedAlsoBesideA
   store_->SetValue("appearance.theme", base::Value("accepted"), 0);
   bool deleted = false;
   store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-      [&](GURL, SitePrefStore::Completion next) {
+      [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion next) {
         store_->SetValue("appearance.theme", base::Value("refused"), 0);
         std::move(next).Run(FileStatus::kOk);
       }), base::BindLambdaForTesting(
@@ -1162,7 +1284,7 @@ TEST_F(SitePrefStoreAsyncTest, AFlushBehindADeleteAllAnswersForItselfWithSitesLe
         }));
       };
       store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
-          [&](GURL, SitePrefStore::Completion next) {
+          [&](const net::AlloyNetworkRecordTarget&, SitePrefStore::Completion next) {
             if (native == FileStatus::kOk) std::move(next).Run(native);
             else resume = std::move(next);
           }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {

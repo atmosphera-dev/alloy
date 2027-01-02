@@ -12,6 +12,7 @@
 #include "base/test/task_environment.h"
 #include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/url_util.h"
 #include "url/gurl.h"
 
 namespace alloy::site_records {
@@ -63,7 +64,8 @@ TEST_F(EmbeddedStateTest, FirstPartyRetirementClosesOldAndPendingAdmissionUntilP
   const auto other = resolve(beta).first_party;
   ASSERT_TRUE(old.active()); ASSERT_TRUE(other.active());
   EXPECT_EQ(old.generation(), resolve(GURL("http://alpha.test:8080/b")).first_party.generation());
-  auto publication = registry.BeginFirstPartyRetirement(alpha, url::Origin::Create(alpha));
+  auto publication = registry.BeginFirstPartyRetirement(
+      *net::AlloyNetworkRecordTarget::FromPrincipal(alpha, url::Origin::Create(alpha)));
   EXPECT_FALSE(old.active());
   EXPECT_TRUE(other.active());
   const auto pending = resolve(alpha);
@@ -80,12 +82,43 @@ TEST_F(EmbeddedStateTest, FirstPartyRetirementClosesOldAndPendingAdmissionUntilP
   EXPECT_FALSE(fresh.active()); EXPECT_FALSE(other.active());
 }
 
+TEST_F(EmbeddedStateTest, EverySiteLeavesPagesOfTheApp) {
+  url::ScopedSchemeRegistryForTests schemes;
+  url::AddStandardScheme("app", url::SCHEME_WITH_HOST);
+  for (const auto scope : {Scope::kPerOuterSite, Scope::kPerTab}) {
+    EmbeddedStateRegistry registry(profile_, StorageMode::kEncrypted, scope, nullptr);
+    const GURL site("https://alpha.test/"), app("app://ui/");
+    const auto first_party = [&](const GURL& url) {
+      return registry.ResolveFirstParty(url, url::Origin::Create(url));
+    };
+    Open(registry, tab_a_, "https://alpha.test/");
+    Open(registry, tab_b_, "app://ui/");
+    const auto of_site = first_party(site).first_party, of_app = first_party(app).first_party;
+    const auto in_site = Resolve(registry, tab_a_).temporary, in_app = Resolve(registry, tab_b_).temporary;
+    const auto app_in_app = Resolve(registry, tab_b_, "app://other/").temporary;
+    ASSERT_TRUE(in_site && in_app && app_in_app); ASSERT_TRUE(of_site.active() && of_app.active());
+    auto publication = registry.BeginFirstPartyRetirement(net::AlloyNetworkRecordTarget::EverySite());
+    EXPECT_FALSE(of_site.active()); EXPECT_TRUE(of_app.active());
+    EXPECT_TRUE(first_party(site).temporary_admission_closed);
+    EXPECT_EQ(of_app.generation(), first_party(app).first_party.generation());
+    registry.Revoke(net::AlloyNetworkRecordTarget::EverySite());
+    for (const auto& gone : {in_site, in_app})
+      EXPECT_FALSE(gone->Capability(StorePurpose::kDomStorage).active());
+    EXPECT_EQ(app_in_app, Resolve(registry, tab_b_, "app://other/").temporary);
+    EXPECT_TRUE(app_in_app->Capability(StorePurpose::kDomStorage).active());
+    EXPECT_FALSE(Resolve(registry, tab_a_).temporary);
+    std::move(publication).Run();
+    EXPECT_TRUE(first_party(site).first_party.active());
+    EXPECT_NE(in_app, Resolve(registry, tab_b_).temporary);
+  }
+}
+
 TEST_F(EmbeddedStateTest, NewContextCannotBypassSharedRecordRetirement) {
   bool retiring = true;
   EmbeddedStateRegistry registry(profile_, StorageMode::kEncrypted,
       Scope::kPerOuterSite, nullptr, {}, base::BindRepeating(
-          [](bool* retiring, std::string_view site) {
-            return !*retiring || site != "alpha.test";
+          [](bool* retiring, const url::Origin& site) {
+            return !*retiring || site.host() != "alpha.test";
           }, &retiring));
   const GURL a("https://alpha.test/"), b("https://beta.test/");
   const auto blocked = registry.ResolveFirstParty(a, url::Origin::Create(a));
@@ -579,8 +612,8 @@ TEST_F(EmbeddedStateTest, EmbeddedSiteGenerationsAreScopedAndR16Grouped) {
     EXPECT_EQ(alpha, same_site);
     EXPECT_NE(alpha, beta);
     EXPECT_EQ(alpha == peer, scope == Scope::kPerOuterSite);
-    registry.RevokeSite(GURL("file:///not-a-record"),
-                        url::Origin::Create(GURL("file:///not-a-record")));
+    const GURL file("file:///not-a-record");
+    EXPECT_FALSE(net::AlloyNetworkRecordTarget::FromPrincipal(file, url::Origin::Create(file)));
     EXPECT_TRUE(alpha->Capability(StorePurpose::kDomStorage).active());
     EXPECT_TRUE(beta->Capability(StorePurpose::kDomStorage).active());
   }
@@ -595,9 +628,7 @@ TEST_F(EmbeddedStateTest, RevokeSitePreservesOtherSitesAcrossScopes) {
   auto b = Resolve(registry, tab_b_, "https://sub.alpha.test/").temporary;
   auto sibling_a = Resolve(registry, tab_a_, "https://beta.test/").temporary;
   auto sibling_b = Resolve(registry, tab_b_, "https://beta.test/").temporary;
-  registry.RevokeSite(
-      GURL("http://different.alpha.test/path"),
-      url::Origin::Create(GURL("http://different.alpha.test/path")));
+  registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("http://different.alpha.test/path"), url::Origin::Create(GURL("http://different.alpha.test/path"))));
   EXPECT_FALSE(a->Capability(StorePurpose::kDomStorage).active());
   EXPECT_FALSE(b->Capability(StorePurpose::kQuota).active());
   EXPECT_TRUE(sibling_a->Capability(StorePurpose::kIndexedDb).active());
@@ -620,8 +651,7 @@ TEST_F(EmbeddedStateTest, RevokeOuterSiteRetiresItsJarAndAdmissionOnly) {
   auto alpha = Resolve(registry, tab_a_, "https://alpha.test/").temporary;
   auto beta = Resolve(registry, tab_a_, "https://beta.test/").temporary;
   auto other = Resolve(registry, tab_b_).temporary;
-  registry.RevokeSite(GURL("http://sub.outer.test/"),
-                      url::Origin::Create(GURL("http://sub.outer.test/")));
+  registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("http://sub.outer.test/"), url::Origin::Create(GURL("http://sub.outer.test/"))));
   EXPECT_FALSE(alpha->Capability(StorePurpose::kDomStorage).active());
   EXPECT_FALSE(beta->Capability(StorePurpose::kQuota).active());
   EXPECT_TRUE(other->Capability(StorePurpose::kDomStorage).active());
@@ -640,8 +670,7 @@ TEST_F(EmbeddedStateTest, RevokeSiteCancelsPendingPolicyAdmission) {
                                  std::move(policy));
   Open(registry, tab_a_);
   reader->callback = base::BindLambdaForTesting([&] {
-    registry.RevokeSite(GURL("https://embedded.test/"),
-                        url::Origin::Create(GURL("https://embedded.test/")));
+    registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://embedded.test/"), url::Origin::Create(GURL("https://embedded.test/"))));
   });
   EXPECT_EQ(Resolve(registry, tab_a_).backing, Backing::kNone);
   reader->callback = base::BindOnce([] {});
@@ -655,8 +684,7 @@ TEST_F(EmbeddedStateTest, RevokeUnrelatedSiteKeepsPendingPolicyAdmission) {
                                  std::move(policy));
   Open(registry, tab_a_);
   reader->callback = base::BindLambdaForTesting([&] {
-    registry.RevokeSite(GURL("https://unrelated.test/"),
-                        url::Origin::Create(GURL("https://unrelated.test/")));
+    registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://unrelated.test/"), url::Origin::Create(GURL("https://unrelated.test/"))));
   });
   EXPECT_EQ(Resolve(registry, tab_a_).backing, Backing::kRealSite);
 }
@@ -682,12 +710,10 @@ TEST_F(EmbeddedStateTest, AllSiteIssuersRevokeBeforeAnyShutdownCallback) {
           EXPECT_TRUE(beta->Capability(StorePurpose::kQuota).active());
           EXPECT_EQ(Resolve(registry, tab_a_, "https://alpha.test/").backing,
                     Backing::kNone);
-          registry.RevokeSite(GURL("https://alpha.test/"),
-                              url::Origin::Create(GURL("https://alpha.test/")));
+          registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://alpha.test/"), url::Origin::Create(GURL("https://alpha.test/"))));
         }));
       })));
-  registry.RevokeSite(GURL("https://alpha.test/"),
-                      url::Origin::Create(GURL("https://alpha.test/")));
+  registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://alpha.test/"), url::Origin::Create(GURL("https://alpha.test/"))));
   EXPECT_EQ(shutdown, 1);
   EXPECT_EQ(beta, Resolve(registry, tab_a_, "https://beta.test/").temporary);
 }
@@ -704,9 +730,7 @@ TEST_F(EmbeddedStateTest, SiteRevocationDuringFactoryCannotPublish) {
       &type, StorePurpose::kQuota,
       base::BindLambdaForTesting(
           [&](RecordCapability capability) -> std::unique_ptr<KeyedService> {
-            registry.RevokeSite(
-                GURL("https://alpha.test/"),
-                url::Origin::Create(GURL("https://alpha.test/")));
+            registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://alpha.test/"), url::Origin::Create(GURL("https://alpha.test/"))));
             EXPECT_FALSE(capability.active());
             return std::make_unique<NativeOwner>(
                 base::BindLambdaForTesting([&] { ++shutdown; }));
@@ -727,9 +751,7 @@ TEST_F(EmbeddedStateTest, RevokingOuterCancelsPendingCommit) {
           [&](RecordCapability) -> std::unique_ptr<KeyedService> {
             return std::make_unique<NativeOwner>(
                 base::BindLambdaForTesting([&] {
-                  registry.RevokeSite(
-                      GURL("https://destination.test/"),
-                      url::Origin::Create(GURL("https://destination.test/")));
+                  registry.Revoke(*net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://destination.test/"), url::Origin::Create(GURL("https://destination.test/"))));
                 }));
           })));
   Open(registry, tab_a_, "https://destination.test/");

@@ -20,6 +20,7 @@
 #include "base/timer/timer.h"
 #include "brave/alloy/site_records/record_capability.h"
 #include "components/keyed_service/core/keyed_service.h"
+#include "net/base/alloy_network_record_target.h"
 #include "url/gurl.h"
 
 namespace alloy::site_records {
@@ -118,7 +119,7 @@ class EmbeddedStateRegistry final {
                          EmbeddedStateScope scope,
                          std::unique_ptr<EmbeddedFirstPartyPolicy> policy,
                          std::optional<RecordCapability> profile_settings = {},
-                         base::RepeatingCallback<bool(std::string_view)> record_admitted = {});
+                         base::RepeatingCallback<bool(const url::Origin&)> record_admitted = {});
   ~EmbeddedStateRegistry();
   EmbeddedStateRegistry(const EmbeddedStateRegistry&) = delete;
   EmbeddedStateRegistry& operator=(const EmbeddedStateRegistry&) = delete;
@@ -134,12 +135,12 @@ class EmbeddedStateRegistry final {
   // R13 closes admission before native teardown. The returned publication
   // reopens admission only after the backend and record barriers complete.
   // Captured old leases remain revoked, including pending navigations.
-  base::OnceClosure BeginFirstPartyRetirement(const GURL& url,
-                                             const url::Origin& origin);
+  base::OnceClosure BeginFirstPartyRetirement(const net::AlloyNetworkRecordTarget& target);
   // Engine deletion/decay uses a trusted principal, canonicalized with R16.
   // Revoke this site in every outer/tab scope; deleting an outer also retires
   // its whole jar and tab admission. Siblings in other jars remain untouched.
-  void RevokeSite(const GURL& document_url, const url::Origin& document_origin);
+  // For every site it leaves the app's own pages, and not what sites have in them.
+  void Revoke(const net::AlloyNetworkRecordTarget& target);
   void Shutdown();
 
  private:
@@ -148,18 +149,30 @@ class EmbeddedStateRegistry final {
     base::UnguessableToken tab;
     friend auto operator<=>(const ScopeKey&, const ScopeKey&) = default;
   };
+  // The origin is the first that asked. It says whether the web serves this site.
+  struct OwnedState {
+    url::Origin origin;
+    scoped_refptr<EmbeddedState> state;
+  };
+  struct PendingResolution {
+    url::Origin outer;
+    url::Origin frame;
+  };
+  using Targets = std::map<base::UnguessableToken, net::AlloyNetworkRecordTarget>;
+  static bool AnyOwns(const Targets& targets, const url::Origin& origin);
   struct Entry {
-    std::map<std::string, scoped_refptr<EmbeddedState>> sites;
+    std::map<std::string, OwnedState> sites;
     base::OneShotTimer keepalive;
   };
   struct PendingCommit {
     base::UnguessableToken operation;
-    std::string site;
+    url::Origin origin;
   };
   struct TabOwner {
     std::string site;
     base::UnguessableToken generation;
     GURL url;
+    url::Origin origin;
   };
   ScopeKey Key(base::UnguessableToken tab, const std::string& outer_site) const;
   void RemoveTab(base::UnguessableToken tab);
@@ -170,16 +183,15 @@ class EmbeddedStateRegistry final {
   const EmbeddedStateScope scope_;
   const std::unique_ptr<EmbeddedFirstPartyPolicy> policy_;
   const std::optional<RecordCapability> profile_settings_;
-  const base::RepeatingCallback<bool(std::string_view)> record_admitted_;
-  std::map<std::string, scoped_refptr<EmbeddedState>> first_party_;
-  std::set<std::string> retiring_first_party_;
+  const base::RepeatingCallback<bool(const url::Origin&)> record_admitted_;
+  std::map<std::string, OwnedState> first_party_;
+  Targets retiring_first_party_;
   std::map<base::UnguessableToken, TabOwner> tabs_;
   std::map<base::UnguessableToken, PendingCommit> pending_commits_;
   // Per-operation reservations match pending_commits_: synchronous callbacks
   // cannot complete an admission that site deletion already canceled.
-  std::map<base::UnguessableToken, std::pair<std::string, std::string>>
-      pending_resolutions_;
-  std::set<std::string> revoking_sites_;
+  std::map<base::UnguessableToken, PendingResolution> pending_resolutions_;
+  Targets revoking_;
   std::map<ScopeKey, std::unique_ptr<Entry>> scopes_;
   bool closed_ = false;
   SEQUENCE_CHECKER(sequence_checker_);

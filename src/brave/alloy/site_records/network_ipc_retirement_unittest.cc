@@ -18,6 +18,8 @@
 #include "net/socket/transport_client_socket_pool_test_util.h"
 #include "net/url_request/url_request_context.h"
 #include "net/url_request/url_request_context_builder.h"
+#include "services/network/public/cpp/alloy_retirement_target.h"
+#include "url/url_util.h"
 #include "net/traffic_annotation/network_traffic_annotation_test_helper.h"
 #include "third_party/boringssl/src/include/openssl/ssl.h"
 
@@ -29,7 +31,8 @@ TEST_F(NetworkRecordTargetTest, CanonicalPrivateRegistryIpAndIntranet) {
       GURL("https://en.family.blogspot.com/page"),
       url::Origin::Create(GURL("https://en.family.blogspot.com")));
   ASSERT_TRUE(target);
-  EXPECT_EQ("family.blogspot.com",target->domain());
+  EXPECT_EQ("family.blogspot.com",
+            target->Match([](const std::string& domain) { return domain; },[] { return std::string("every site"); }));
   EXPECT_TRUE(target->Owns(url::Origin::Create(GURL("http://ru.family.blogspot.com"))));
   EXPECT_FALSE(target->Owns(url::Origin::Create(GURL("https://other.blogspot.com"))));
   EXPECT_TRUE(net::AlloyNetworkRecordTarget::FromCanonicalDomain("127.0.0.1"));
@@ -42,6 +45,55 @@ TEST_F(NetworkRecordTargetTest, RejectsNonRecordPrincipalsAndNonCanonicalWire) {
   EXPECT_FALSE(net::AlloyNetworkRecordTarget::FromPrincipal(GURL("https://alpha.test"),url::Origin()));
   for (const char* domain:{"","ALPHA.test","sub.alpha.test","alpha.test:443","https://alpha.test","alpha.test/path"})
     EXPECT_FALSE(net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain));
+}
+// A step that names only one of the two kinds does not compile.
+template <typename Target>
+concept MatchesOneSiteAlone = requires(Target target) { target.Match([](const std::string&) {}); };
+static_assert(!MatchesOneSiteAlone<net::AlloyNetworkRecordTarget>);
+
+TEST_F(NetworkRecordTargetTest, NoAddressMeansEverySite) {
+  const auto every=[](const net::AlloyNetworkRecordTarget& target) {
+    return target.Match([](const std::string&) { return false; },[] { return true; });
+  };
+  EXPECT_TRUE(every(net::AlloyNetworkRecordTarget::EverySite()));
+  for (const char* address:{"","*","https://","https:///","https://*/","http://./","every_site","about:blank",
+                            "file:///","data:,","javascript:0"}) {
+    SCOPED_TRACE(address);
+    const auto target=net::AlloyNetworkRecordTarget::FromPrincipal(GURL(address),url::Origin::Create(GURL(address)));
+    EXPECT_FALSE(target && every(*target));
+  }
+  for (const char* domain:{""," ","*","*.","/","every_site","https://"}) {
+    SCOPED_TRACE(domain);
+    const auto target=network::FromAlloyRetirementTarget(*network::mojom::AlloyRetirementTarget::NewSite(domain));
+    EXPECT_FALSE(target && every(*target));
+  }
+  EXPECT_FALSE(network::FromAlloyRetirementTarget(*network::mojom::AlloyRetirementTarget::NewSite("")));
+  // Each kind arrives as what it was sent.
+  const auto site=network::FromAlloyRetirementTarget(*network::ToAlloyRetirementTarget(
+      *net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test")));
+  ASSERT_TRUE(site); EXPECT_FALSE(every(*site));
+  EXPECT_TRUE(site->Owns(url::Origin::Create(GURL("https://alpha.test"))));
+  EXPECT_FALSE(site->Owns(url::Origin::Create(GURL("https://beta.test"))));
+  const auto all=network::FromAlloyRetirementTarget(
+      *network::ToAlloyRetirementTarget(net::AlloyNetworkRecordTarget::EverySite()));
+  ASSERT_TRUE(all); EXPECT_TRUE(every(*all));
+}
+TEST_F(NetworkRecordTargetTest, EverySiteIsWhatTheWebServes) {
+  url::ScopedSchemeRegistryForTests schemes;
+  url::AddStandardScheme("app",url::SCHEME_WITH_HOST);
+  const auto every=net::AlloyNetworkRecordTarget::EverySite();
+  for (const char* web:{"https://alpha.test","http://127.0.0.1:8080","http://intranet","wss://alpha.test"})
+    EXPECT_TRUE(every.Owns(url::Origin::Create(GURL(web)))) << web;
+  for (const char* own:{"app://ui/page","chrome://version","devtools://devtools","chrome-extension://abcdef","file:///a",
+                        "data:text/html,a","about:blank"})
+    EXPECT_FALSE(every.Owns(url::Origin::Create(GURL(own)))) << own;
+  // What is stored about a site goes, also if a page of the app has caused it.
+  const auto app=net::NetworkAnonymizationKey::CreateSameSite(net::SchemefulSite(GURL("app://ui")));
+  const auto alpha=net::NetworkAnonymizationKey::CreateSameSite(net::SchemefulSite(GURL("https://alpha.test")));
+  EXPECT_TRUE(every.DependsOnTransport(app,GURL("https://beta.test")));
+  EXPECT_TRUE(every.DependsOnTransport(alpha,GURL("https://cdn.test"),net::SessionUsage::kProxy));
+  EXPECT_FALSE(every.DependsOnTransport(app,GURL("app://ui/part")));
+  EXPECT_FALSE(every.DependsOnTransport({},GURL("https://proxy.test"),net::SessionUsage::kProxy));
 }
 TEST_F(NetworkRecordTargetTest, SeparatesNativeOwnershipServerDependencyAndProxy) {
   auto target=net::AlloyNetworkRecordTarget::FromCanonicalDomain("alpha.test");
@@ -70,7 +122,7 @@ class NetworkIPCRetirementTest : public WebBundleRetirementTest {
     mojo::Remote<network::mojom::AlloyNetworkRetirement> retirement;
     base::test::TestFuture<bool> prepared;
     network_->remote()->PrepareAlloyNetworkServiceRetirement(
-        "alpha.test",retirement.BindNewPipeAndPassReceiver(),prepared.GetCallback());
+        network::mojom::AlloyRetirementTarget::NewSite("alpha.test"),retirement.BindNewPipeAndPassReceiver(),prepared.GetCallback());
     EXPECT_TRUE(prepared.Get());
     return retirement;
   }
@@ -213,7 +265,7 @@ TEST_F(NetworkIPCRetirementTest, InvalidWireTargetCannotRetireNativeOwners) {
   auto loader=Request(token,client);
   mojo::Remote<network::mojom::AlloyNetworkRetirement> retirement;
   base::test::TestFuture<bool> prepared;
-  network_->remote()->PrepareAlloyNetworkServiceRetirement("sub.alpha.test",
+  network_->remote()->PrepareAlloyNetworkServiceRetirement(network::mojom::AlloyRetirementTarget::NewSite("sub.alpha.test"),
       retirement.BindNewPipeAndPassReceiver(),prepared.GetCallback());
   EXPECT_FALSE(prepared.Get());
   ASSERT_TRUE(factory);

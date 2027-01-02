@@ -413,29 +413,34 @@ while the profile begins to close: its value is saved.
 
 ### Native first-party working state
 
-Record deletion also retires the native working state of every attached request
-context, not just its encrypted files. A captured record lease closes admission
+Deletion also retires the native working state of every attached request context, not
+just encrypted files. It goes by the site, so a site without a record is cleaned the same
+way, and the deletion of all sites ends with one pass for every site. Both go through the
+same steps in the same order. A captured record lease closes admission
 before teardown. Replacement admission opens only after the native owners and
 the record coordinator finish; a context created during deletion observes the
 same shared admission block. Old documents, pending navigations and retained
 storage endpoints cannot adopt the replacement lease.
 
-| # | Native state | Retirement owner |
-|---|---|---|
-| 1 | Cookies, including partitioned cookies and bound script-cookie endpoints | Native network context and cookie store |
-| 2 | localStorage and sessionStorage, including namespace clones | The record's localStorage, and the DOM storage service for the rest; old area endpoints are disconnected |
-| 3 | IndexedDB, Cache Storage, OPFS, managed filesystems and quota metadata | Native quota clients, with deletion statuses joined |
-| 4 | Service workers, script resources and dependent background registrations | Existing worker teardown and native storage deletion |
-| 5 | HTTP and No-Vary-Search caches | Native resource and isolation-key ownership |
-| 6 | Generated code, media salts and persistent origin-trial working state | Record-owned native service instances |
-| 7 | HSTS, server properties, Reporting/NEL configuration, auth, DNS and client-certificate decisions | Typed native network owners; unrelated sites and proxy authentication are preserved |
-| 8 | History, visited-link projections, favicon mappings and download metadata | Native history, favicon and download owners; mappings without a history visit are included |
-| 9 | Notifications and CDM working files | Native endpoint and data retirement; this does not enable persistent CDM licenses |
+| # | Native state | Retirement owner | Every site |
+|---|---|---|---|
+| 1 | Cookies, including partitioned cookies and bound script-cookie endpoints | Native network context and cookie store | The whole jar |
+| 2 | localStorage and sessionStorage, including namespace clones | The record's localStorage, and the DOM storage service for the rest; old area endpoints are disconnected | The same, each `http(s)` origin |
+| 3 | IndexedDB, Cache Storage, OPFS, managed filesystems and quota metadata | Native quota clients, with deletion statuses joined | The same, each `http(s)` origin |
+| 4 | Service workers, script resources and dependent background registrations | Existing worker teardown and native storage deletion | The same, each `http(s)` origin |
+| 5 | HTTP and No-Vary-Search caches | Native resource and isolation-key ownership | Both caches as a whole |
+| 6 | Generated code, media salts and persistent origin-trial working state | Record-owned native service instances, and those of embedded sites | The same, each `http(s)` origin |
+| 7 | HSTS, server properties, Reporting/NEL configuration, auth, DNS and client-certificate decisions | Typed native network owners; unrelated sites and proxy authentication are preserved | All but proxy authentication and the HSTS list that comes with the browser |
+| 8 | History, visited-link projections, favicon mappings and download metadata | Native history, favicon and download owners; mappings without a history visit are included | All of `http(s)` addresses. An entry of a download that the app declared stays |
+| 9 | Notifications and CDM working files | Native endpoint and data retirement; this does not enable persistent CDM licenses | The same, each `http(s)` origin |
 
 The existing targeted transport barrier drains old network writers before
 native data is removed. It also retires CORS preflight, shared-dictionary and
-connection state. Native failure or a dropped storage reply is not reported as
-successful deletion. Another site's own data remains intact, including shared
+connection state, TLS sessions included. For one site its connections are closed. For
+every site they are shared with the app's own requests, so idle ones are closed, and one
+in use ends with what it carries and is not used again. Native failure or a dropped
+storage reply is not reported as successful deletion. Another site's own data remains
+intact, including shared
 favicon content still referenced by that site's pages. User-selected external
 files are never deleted by this operation.
 

@@ -170,8 +170,8 @@ class Case:
         self.site, self.other = (f'{name}{self.secret}.localhost' for name in ('inspected', 'other'))
         self.answers = {}
 
-    def start(self):
-        self.app = App(self.context['binary'], self.context['library'], self.root)
+    def start(self, switches=()):
+        self.app = App(self.context['binary'], self.context['library'], self.root, switches=switches)
         return self.app
 
     def url(self, site=None, query='', path='/page'):

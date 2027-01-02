@@ -166,7 +166,8 @@ alloy_site_settings_result_t SettingsResult(sr::FileStatus status) {
   }
 }
 
-void RetireNativeHistory(content::BrowserContext* context, const GURL& site,
+void RetireNativeHistory(content::BrowserContext* context,
+                         const net::AlloyNetworkRecordTarget& target,
                          base::OnceCallback<void(bool)> done) {
   auto* profile = Profile::FromBrowserContext(context);
   auto* original = profile->GetOriginalProfile();
@@ -181,8 +182,7 @@ void RetireNativeHistory(content::BrowserContext* context, const GURL& site,
   auto* service = HistoryServiceFactory::GetForProfileIfExists(
       profile, ServiceAccessType::EXPLICIT_ACCESS);
   if (!service) { std::move(done).Run(true); return; }
-  const auto target = *net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site));
-  service->RetireAlloyRecord(target.domain(), std::move(done));
+  service->RetireAlloyRecord(target, std::move(done));
 }
 
 // Destroys a browser whose site may no longer be open. DoClose can't refuse:
@@ -236,25 +236,29 @@ void RetireBrowserOf(content::WebContents* contents) {
   CHECK(browser); RetireBrowser(std::move(browser));
 }
 
-void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
-                      scoped_refptr<sr::RecordStores> stores, GURL site,
-                      sr::SitePrefStore::Completion done) {
+void RetireNativeState(scoped_refptr<sr::SitePrefStore> prefs,
+                       scoped_refptr<sr::RecordStores> stores,
+                       const net::AlloyNetworkRecordTarget& target,
+                       sr::SitePrefStore::Completion done) {
   CEF_REQUIRE_UIT();
-  const auto target = net::AlloyNetworkRecordTarget::FromPrincipal(
-      site, url::Origin::Create(site));
-  if (!target) { std::move(done).Run(sr::FileStatus::kInvalid); return; }
   // Last step: native owners have let go of the site, and none of its encrypted
   // stores is open any more. Their keys are already gone, so nothing is saved.
   // When a lock gives up on a store, the deletion ends as cancelled. An I/O error
   // would close the settings journal too, and lose what the lock still saves.
-  done = base::BindOnce([](scoped_refptr<sr::RecordStores> stores, GURL site,
+  done = base::BindOnce([](scoped_refptr<sr::RecordStores> stores, net::AlloyNetworkRecordTarget target,
                            sr::SitePrefStore::Completion done, sr::FileStatus status) {
-    stores->Retire(site, url::Origin::Create(site), base::BindOnce(
-        [](sr::SitePrefStore::Completion done, sr::FileStatus status, bool closed) {
-          if (!closed && status == sr::FileStatus::kOk) status = sr::FileStatus::kCancelled;
-          std::move(done).Run(status);
-        }, std::move(done), status));
-  }, std::move(stores), site, std::move(done));
+    target.Match(
+        [&](const std::string& domain) {
+          const auto site = sr::RecordPrincipalForHost(domain);
+          stores->Retire(site, url::Origin::Create(site), base::BindOnce(
+              [](sr::SitePrefStore::Completion done, sr::FileStatus status, bool closed) {
+                if (!closed && status == sr::FileStatus::kOk) status = sr::FileStatus::kCancelled;
+                std::move(done).Run(status);
+              }, std::move(done), status));
+        },
+        // Encrypted stores belong to records. Each one has closed with its own.
+        [&] { std::move(done).Run(status); });
+  }, std::move(stores), target, std::move(done));
   NativeContexts native;
   // An app that only drops its context does not cancel the deletion.
   std::vector<CefBrowserContext::Hold> holds;
@@ -262,7 +266,7 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
     auto* browser_context = context->AsBrowserContext();
     if (!BelongsTo(browser_context, prefs.get())) continue;
     prefs->DeferNativeRetirementNotification(
-        content::BeginAlloyFirstPartyRetirement(*browser_context, site));
+        content::BeginAlloyFirstPartyRetirement(*browser_context, target));
     native.push_back(browser_context->GetWeakPtr());
     holds.emplace_back(*context);
   }
@@ -271,7 +275,7 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
   // commit-iteration gate. A synchronous drain cannot release our holds.
   auto completed = base::BarrierClosure(native.size() * 2 + 1, base::BindOnce(
       [](std::vector<CefBrowserContext::Hold> holds,
-         NativeContexts contexts, GURL site, std::shared_ptr<bool> success,
+         NativeContexts contexts, net::AlloyNetworkRecordTarget target, std::shared_ptr<bool> success,
          sr::SitePrefStore::Completion done) {
         // No clear while old writers can still refill a context-wide backend.
         // Keep replacement admission closed until native completion AND the
@@ -291,16 +295,16 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
           }, success, removed);
           auto* context = content::LivingAlloyContext(weak);
           if (!context) { result.Run(false); result.Run(false); continue; }
-          RetireNativeHistory(context, site, result);
-          content::RetireAlloyFirstPartyStores(context, site, result);
+          RetireNativeHistory(context, target, result);
+          content::RetireAlloyFirstPartyStores(context, target, result);
         }
-      }, std::move(holds), native, site, success, std::move(done)));
-  auto owns = OwnerOf(*target);
+      }, std::move(holds), native, target, success, std::move(done)));
+  auto owns = OwnerOf(target);
   auto close = base::BindRepeating(&RetireBrowserOf);
   auto networks = std::make_shared<std::vector<base::OnceClosure>>();
   auto sites = std::make_shared<std::vector<base::OnceClosure>>();
   auto prepared = base::BarrierClosure(native.size() + 1, base::BindOnce(
-      [](NativeContexts contexts, GURL site,
+      [](NativeContexts contexts, net::AlloyNetworkRecordTarget target,
          std::shared_ptr<std::vector<base::OnceClosure>> networks,
          std::shared_ptr<std::vector<base::OnceClosure>> sites,
          base::OnceClosure committed) {
@@ -309,14 +313,14 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
         for (auto& commit : network_commits) std::move(commit).Run();
         for (const auto& weak : contexts)
           if (auto* context = content::LivingAlloyContext(weak))
-            content::RevokeAlloyEmbeddedSite(*context, site, url::Origin::Create(site));
+            content::RevokeAlloyEmbeddedState(*context, target);
         for (auto& commit : site_commits) std::move(commit).Run();
         std::move(committed).Run();
-      }, native, site, networks, sites, completed));
+      }, native, target, networks, sites, completed));
   // Capture/retain every original network endpoint before document preparation
   // shuts down CUT admission. No native commit runs during either prepare pass.
   for (const auto& context : native) {
-    content::PrepareAlloyNetworkServiceRetirement(context.get(), *target,
+    content::PrepareAlloyNetworkServiceRetirement(context.get(), target,
         base::BindOnce([](std::shared_ptr<std::vector<base::OnceClosure>> networks,
                           base::OnceClosure prepared, base::OnceClosure commit) {
           networks->push_back(std::move(commit)); std::move(prepared).Run();
@@ -392,9 +396,21 @@ class SettingsOwner final : public CefBaseRefCounted {
       CEF_POST_TASK(CEF_UIT, base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
                                            domain, found->second));
   }
-  // The native part of deleting any site.
+  // The native part of deleting one site or all.
+  base::RepeatingCallback<void(const net::AlloyNetworkRecordTarget&, sr::SitePrefStore::Completion)>
+  Teardown() {
+    return base::BindRepeating(&RetireNativeState, prefs_, stores_);
+  }
+  // For one address. One that is no site is refused.
   base::RepeatingCallback<void(GURL, sr::SitePrefStore::Completion)> SiteTeardown() {
-    return base::BindRepeating(&RetireNativeSite, prefs_, stores_);
+    return base::BindRepeating(
+        [](const base::RepeatingCallback<void(const net::AlloyNetworkRecordTarget&,
+                                              sr::SitePrefStore::Completion)>& teardown,
+           GURL site, sr::SitePrefStore::Completion done) {
+          const auto target = net::AlloyNetworkRecordTarget::FromPrincipal(site, url::Origin::Create(site));
+          if (target) teardown.Run(*target, std::move(done));
+          else std::move(done).Run(sr::FileStatus::kInvalid);
+        }, Teardown());
   }
   // A store that does not close in time loses what it had not saved. The lock
   // goes on and reports that, because keeping the keys would be worse.
@@ -1340,7 +1356,7 @@ class AlloyProfileImpl final : public AlloyProfile {
       return true;
     }
     prefs->DeleteAllSitesWithTeardownAsync(
-        Runtime()->settings->SiteTeardown(),
+        Runtime()->settings->Teardown(),
         base::BindOnce([](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
             CefRefPtr<AlloyRecordDeletionCallback> callback, sr::FileStatus status, sr::RecordDeletion deleted) {
           base::ScopedClosureRunner keepalive(std::move(release));

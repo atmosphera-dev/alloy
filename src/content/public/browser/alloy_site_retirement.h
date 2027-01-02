@@ -6,6 +6,7 @@
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "content/common/content_export.h"
+#include "net/base/alloy_network_record_target.h"
 #include "url/origin.h"
 
 namespace content {
@@ -21,7 +22,7 @@ CONTENT_EXPORT BrowserContext* LivingAlloyContext(const base::WeakPtr<BrowserCon
 // Completion reports native deletion failure rather than acknowledging it. It always
 // comes, and reports a failure when the context ends first.
 CONTENT_EXPORT void RetireAlloyFirstPartyStores(
-    BrowserContext* context, const GURL& site,
+    BrowserContext* context, const net::AlloyNetworkRecordTarget& target,
     base::OnceCallback<void(bool)> done);
 
 // UI-only, after durable key retirement. The browser supplies its native close

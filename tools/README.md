@@ -553,6 +553,8 @@ Find in page has to bring a match far down into view, also in a frame of another
 site. Pages that failed have to leave no site record: no such name, a refused
 connection, a bad certificate, a request the app refused, an error status without
 a page. Sites that were there before keep their record, date and noise token.
+Deleting one site or all has to clear what Alloy remembers in memory too, also of sites
+without a record, and to leave the app's own requests and pages.
 
 ```sh
 python3 repo/tools/regular_page_probe.py --out src/out/Release_Alloy \

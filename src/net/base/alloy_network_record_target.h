@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -32,10 +33,19 @@ inline std::string AlloyRecordDomainForPrincipal(const GURL& principal,
   return SchemefulSite(origin).GetURL().GetHost();
 }
 
-// Created by the browser's record coordinator, not a renderer request. Wire
-// decoding validates canonical identity again; no URL/domain heuristic at owners.
+// What a deletion is for: one site, or every site. Created by the browser's record
+// coordinator, not a renderer request. Wire decoding validates canonical identity
+// again; no URL/domain heuristic at owners.
+//
+// Every step of a deletion takes this and nothing else, so it serves both kinds. Most
+// only ask Owns() or DependsOnTransport(). One that needs the address itself has to
+// Match(), which wants an answer for both kinds or does not compile.
 class AlloyNetworkRecordTarget {
  public:
+  // Only this call means every site. No address does, and nothing that is missing.
+  static AlloyNetworkRecordTarget EverySite() {
+    return AlloyNetworkRecordTarget(Every());
+  }
   static std::optional<AlloyNetworkRecordTarget> FromPrincipal(
       const GURL& principal, const url::Origin& origin) {
     return FromCanonicalDomain(AlloyRecordDomainForPrincipal(principal, origin));
@@ -50,9 +60,18 @@ class AlloyNetworkRecordTarget {
     }
     return AlloyNetworkRecordTarget(domain);
   }
-  const std::string& domain() const { return domain_; }
+  template <typename OneSite, typename EverySite>
+  auto Match(OneSite one_site, EverySite every_site) const {
+    if (const auto* domain = std::get_if<std::string>(&target_))
+      return one_site(*domain);
+    return every_site();
+  }
+  // Every site means what the web serves. Pages of the app itself, on a scheme of
+  // their own, and internal addresses are none.
   bool Owns(const url::Origin& origin) const {
-    return domain_ == AlloyRecordDomainForPrincipal(origin.GetURL(), origin);
+    const auto owner = AlloyRecordDomainForPrincipal(origin.GetURL(), origin);
+    return Match([&](const std::string& domain) { return domain == owner; },
+                 [&] { return !owner.empty() && IsWeb(origin); });
   }
   bool DependsOnTransport(const NetworkAnonymizationKey& key,
                           const GURL& destination,
@@ -72,9 +91,14 @@ class AlloyNetworkRecordTarget {
   }
 
  private:
-  explicit AlloyNetworkRecordTarget(std::string domain)
-      : domain_(std::move(domain)) {}
-  std::string domain_;
+  struct Every {};
+  static bool IsWeb(const url::Origin& origin) {
+    return origin.scheme() == url::kHttpsScheme || origin.scheme() == url::kHttpScheme ||
+           origin.scheme() == url::kWssScheme || origin.scheme() == url::kWsScheme;
+  }
+  explicit AlloyNetworkRecordTarget(std::variant<std::string, Every> target)
+      : target_(std::move(target)) {}
+  std::variant<std::string, Every> target_;
 };
 
 inline base::OnceClosure CommitNetworkRetirementOnDrop(

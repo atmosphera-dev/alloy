@@ -11,6 +11,7 @@
 #include <string_view>
 #include <vector>
 
+#include "base/functional/function_ref.h"
 #include "brave/alloy/site_records/encrypted_file_contents.h"
 
 class GURL;
@@ -135,6 +136,25 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   void SetLeftoverObserver(std::function<void()> observer);
   base::UnguessableToken profile_id() const;
   std::vector<uint8_t> bootstrap() const;
+  // Both callbacks below run under the commit barrier, so they must not derive a key
+  // from a password or do anything else that takes long. The profile key stays behind
+  // it: a lock that is acknowledged has wiped the only copy.
+  //
+  // Sets |matches| to whether |unwrap| gets the key of this profile out of its
+  // bootstrap. kDenied: the files are locked. Changes nothing.
+  using UnwrapBootstrap = base::FunctionRef<FileStatus(
+      base::span<const uint8_t> bootstrap, SecretKey* profile_key)>;
+  FileStatus CheckBootstrapKey(UnwrapBootstrap unwrap, bool* matches);
+  // Publishes what waits, and then the root once more with the bootstrap that |wrap|
+  // makes. Later publications write that one too.
+  //
+  // kDenied: a lock came first, or |admitted| says that one is on its way. Nothing was
+  // written. kCommitUncertain: the new bootstrap is in place, but might not survive a
+  // loss of power. The files are closed. Anything else: the old one is in place. The
+  // files are open and unchanged, unless what waited could not be published.
+  using WrapBootstrap = base::FunctionRef<FileStatus(
+      const SecretKey& profile_key, std::vector<uint8_t>* bootstrap)>;
+  FileStatus ReplaceBootstrap(base::FunctionRef<bool()> admitted, WrapBootstrap wrap);
 
   // Browser-owned principal only; R16 grouping never changes origin/StorageKey
   // security checks inside the selected shard. Domains and private metadata

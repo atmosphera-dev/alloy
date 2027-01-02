@@ -48,7 +48,7 @@ not a remote `CefBrowser`, and Chromium or Brave internals are not SDK APIs.
 |---|---|---|
 | 1 | [Modes](profile-modes.md) | Stateless, memory-only and explicit encrypted request contexts |
 | 2 | [Key sources](profile-key-sources.md) | Password, Linux Secret Service or an explicit embedder provider |
-| 3 | [Profiles](encrypted-profiles.md) | Create/open, unlock, state and completed lock |
+| 3 | [Profiles](encrypted-profiles.md) | Create/open, unlock, change the password, state and completed lock |
 | 4 | [Site records](site-records.md) | Copied domain/last-visit snapshots and key-first deletion |
 | 5 | [Decay](profile-decay.md) | Persistent `SetDecaySettings` / `GetDecaySettings` period/timebase policy |
 | 6 | [Auto-lock](profile-auto-lock.md) | Runtime idle policy, native trigger availability and lock events |
@@ -65,7 +65,7 @@ not a remote `CefBrowser`, and Chromium or Brave internals are not SDK APIs.
 
 ## In-process profile threads and completion
 
-Create/open/unlock and synchronous `Lock` perform blocking crypto/filesystem
+Create/open/unlock, `ChangePassword` and synchronous `Lock` perform blocking crypto/filesystem
 work on an embedder background thread; they can run before `CefInitialize`.
 After a profile has native owners, `Lock` waits for UI teardown, so the embedder
 must keep browser UI pumping. Use `LockAsync` on browser UI instead.
@@ -124,7 +124,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`99aca8fa557d29dcf6884415e3d8da6ea3a321e5`; update that pin for an intentional
+`f5ab3f29def44c914c0f201eb4356f393f15a97f`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

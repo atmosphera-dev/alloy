@@ -36,6 +36,10 @@ void Free(uint8_t* memory, size_t size) {
 PasswordKeySource::PasswordKeySource(base::span<const uint8_t> password)
     : password_(password.begin(), password.end()) {}
 PasswordKeySource::~PasswordKeySource() { Cleanse(password_); }
+void PasswordKeySource::Clear() {
+  Cleanse(password_);
+  consumed_ = true;
+}
 KeySourceKind PasswordKeySource::kind() const { return KeySourceKind::kPassword; }
 
 FileStatus PasswordKeySource::Derive(const KeySourceParameters& parameters,
@@ -43,8 +47,7 @@ FileStatus PasswordKeySource::Derive(const KeySourceParameters& parameters,
   key->Clear();
   if (consumed_ || parameters.kind != kind() ||
       password_.size() > std::numeric_limits<uint32_t>::max()) {
-    Cleanse(password_);
-    consumed_ = true;
+    Clear();
     return FileStatus::kDenied;
   }
   consumed_ = true;

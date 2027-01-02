@@ -41,6 +41,9 @@ class PasswordKeySource final : public KeySource {
   KeySourceKind kind() const override;
   FileStatus Derive(const KeySourceParameters& parameters,
                     SecretKey* key) override;
+  bool empty() const { return password_.empty(); }
+  // Wipes a password that is not needed any more. Nothing can be derived afterwards.
+  void Clear();
   bool PasswordClearedForTesting() const;
 
  private:

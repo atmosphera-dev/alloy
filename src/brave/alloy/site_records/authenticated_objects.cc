@@ -40,6 +40,8 @@ namespace {
 
 constexpr std::string_view kUnfinished = ".alloy-creating-";
 constexpr size_t kCipherSize = kRecordChunkSize + 16;
+// An object is 16 bytes longer than a page, so it takes two 4 KiB blocks.
+constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
 constexpr size_t kMaxBootstrap = 4096;
 constexpr size_t kRootPrefix = 8 + 32 + 4;
 constexpr std::array<uint8_t, 8> kMagic = {'A', 'L', 'L', 'O', 'Y', 1, 1, 0};
@@ -266,6 +268,11 @@ FileStatus ParseRoot(base::span<const uint8_t> bytes,
   return FileStatus::kOk;
 }
 
+bool HasRoomForObjects(const DiskSpace& space, uint64_t objects) {
+  return (!space.bytes || *space.bytes >= objects * kObjectCost) &&
+         (!space.files || *space.files >= objects);
+}
+
 // Whether a file can be a root envelope, or what a loss of power left of one.
 bool MayBeEnvelope(int directory, const std::string& name) {
   base::File file(HANDLE_EINTR(openat(
@@ -334,14 +341,16 @@ bool IsZero(base::span<const uint8_t> bytes) {
 bool HasRoomToWrite(const DiskSpace& space,
                     uint64_t waiting_bytes,
                     uint64_t write_bytes) {
-  // An object is 16 bytes longer than a page, so it takes two 4 KiB blocks.
-  constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
   constexpr uint64_t kReserve = 32 * 1024 * 1024 / kObjectCost;
   const uint64_t reserve = write_bytes ? kReserve : kReserve / 2;
-  const uint64_t objects =
-      reserve + (waiting_bytes + SealedContentBound(write_bytes)) / kCipherSize;
-  return (!space.bytes || *space.bytes >= objects * kObjectCost) &&
-         (!space.files || *space.files >= objects);
+  return HasRoomForObjects(
+      space, reserve + (waiting_bytes + SealedContentBound(write_bytes)) / kCipherSize);
+}
+bool HasRoomToPublishTwice(const DiskSpace& space, uint64_t waiting_bytes) {
+  // The bootstrap makes a root longer than an object, so each counts as two.
+  constexpr uint64_t kRoots = 2 * 2;
+  return HasRoomForObjects(
+      space, kRoots + (waiting_bytes + SealedEntryBound()) / kCipherSize);
 }
 FileStatus RandomId(ObjectId* id) {
   // BoringSSL's OS RNG aborts on entropy failure, rather than using a weak
@@ -357,6 +366,9 @@ FileStatus RandomKey(SecretKey* key) {
   }
   Cleanse(bytes);
   return status;
+}
+bool SameKey(const SecretKey& a, const SecretKey& b) {
+  return CRYPTO_memcmp(a.bytes().data(), b.bytes().data(), a.bytes().size()) == 0;
 }
 SecretKey DeriveKey(const SecretKey& key,
                     base::span<const uint8_t> salt,
@@ -1016,8 +1028,12 @@ FileStatus ObjectDirectory::PublishRoot(
   }();
   // Failed unpublished envelopes must not accumulate a named recovery history.
   if (!renamed) {
-    if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0 ||
-        !directory_.Flush()) {
+    if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0) {
+      // A file server can rename and then answer with an error. If the file is not
+      // here any more, it is the root.
+      return errno == ENOENT ? FileStatus::kCommitUncertain : FileStatus::kIo;
+    }
+    if (!directory_.Flush()) {
       return FileStatus::kIo;
     }
   }

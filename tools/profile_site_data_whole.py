@@ -75,6 +75,18 @@ FINE, SITE_LOST, PROFILE_REFUSED = 'all sites fine', 'one site lost', 'profile r
 WAYS = ('changed', 'cut', 'removed')
 # How many damaged files of the `each-file` group are put back afterwards.
 RESTORED = 4
+# The two passwords that profile_api_consumer.cc tries with --which, by its answer.
+PASSWORDS = {1: 'CPP_PROFILE_PASSWORD_09fd1d7c\u00e4\U0001f331', 2: 'CPP_PROFILE_NEXT_6b20\u00f6'}
+# See alloy_password_result_t.
+CHANGED, LOCKED_FIRST = 0, 2
+# After how many milliseconds of a change of the password the process dies. Below writing pages the change takes about
+# 600, so these are before, around and after the moment when it is written.
+CHANGE_KILLS = (0, 250, 500, 575, 650, 850)
+# How the profile locks during a change, and after how many milliseconds: in the first derivation, in the second, and
+# about when it is written. The moment is not exact, and the answer has to be right whenever it comes.
+CHANGE_LOCKS = (('lock', 100), ('sleep', 100), ('block', 100), ('lock', 350), ('block', 500))
+DOWNLOAD = bytes(range(256))*4096
+START_DOWNLOAD = "(()=>{const a=document.createElement('a');a.href='/download';a.download='sdmark';document.body.append(a);a.click();return true})()"
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -252,6 +264,8 @@ STEPS = r'''
       found[name]=await value(c,'existing()')}
     return found},
   sleep:milliseconds=>sleep(milliseconds),
+  event:name=>waitEvent(name),
+  request:async url=>{const answer=await fetch(url);if(!answer.ok)throw Error(url+' '+answer.status)},
   now:async()=>Date.now(),
   fill:async(directory,label,{leave})=>{const {statfs,writeFile}=await import('node:fs/promises');const s=await statfs(directory);
     await writeFile(directory+'/filler',Buffer.alloc(s.bavail*s.bsize-leave))},
@@ -271,6 +285,8 @@ class WriterHandler(SiteHandler):
     answers = 0
     # By run: what hears of every document that its navigating pages ask for.
     on_move = {}
+    # The second half of a download waits for this.
+    rest_of_download = threading.Event()
 
     def reply(self, kind, body, cookie=None, cache='no-store'):
         self.send_response(200)
@@ -306,6 +322,11 @@ class WriterHandler(SiteHandler):
             self.reply('text/html', FRAME)
         elif url.path == '/writers.js':
             self.reply('text/javascript', WRITERS.encode())
+        elif url.path == '/download':
+            self.download()
+        elif url.path == '/rest-of-download':
+            self.rest_of_download.set()
+            self.reply('text/plain', b'ok')
         elif url.path == '/acks':
             with self.lock:
                 body = json.dumps(self.acks).encode()
@@ -321,6 +342,17 @@ class WriterHandler(SiteHandler):
                 query['key'][0], query['value'][0]))
         else:
             super().do_GET()
+
+    def download(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Disposition', 'attachment; filename="download.bin"')
+        self.send_header('Content-Length', str(len(DOWNLOAD)))
+        self.end_headers()
+        self.wfile.write(DOWNLOAD[:len(DOWNLOAD)//2])
+        self.wfile.flush()
+        self.rest_of_download.wait(600)
+        self.wfile.write(DOWNLOAD[len(DOWNLOAD)//2:])
 
     def listen(self):
         told = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -484,6 +516,11 @@ def outcome(found, value, unlocked):
     if not unlocked:
         return 'locked out'
     return 'unharmed' if found and set(found) == {value} else 'error'
+
+
+def change_agrees(result, before, after):
+    """Whether the one password that opens now (see PASSWORDS) is the one that the answer to a change names."""
+    return after == {CHANGED: 3-before, LOCKED_FIRST: before}.get(result)
 
 
 def spread(items, count):
@@ -930,6 +967,72 @@ class Whole:
         for end in (SITE_LOST, PROFILE_REFUSED):
             self.boolean(10, 'control: some files cost '+end, 'each-file', ends.get(end), ends)
 
+    def which(self, profile):
+        """Which of PASSWORDS opens this profile; 0 for none and 3 for both."""
+        told = subprocess.run([str(self.out/'alloy_profile_cpp_consumer'), '--which', str(profile)], capture_output=True, text=True,
+                              timeout=60, env=dict(os.environ, LD_LIBRARY_PATH=str(self.out)))
+        found = re.search(r'^OPENS ([0-3])$', told.stdout, re.M)
+        assert told.returncode == 0 and found, told.stdout+told.stderr
+        if held := re.search(r'^HELD (\d+)$', told.stdout, re.M):
+            self.reports.append(f'{profile.name}: still held by the killed process, {held[1]} looks')
+        return int(found[1])
+
+    def password(self):
+        """The password changes while every store is written, a download runs, the process dies or the profile locks."""
+        profile, target = self.profile('password'), self.root/'download.bin'
+        env = lambda now: dict(ALLOY_ENCRYPTED_PASSWORD=PASSWORDS[now], ALLOY_ENCRYPTED_NEXT=PASSWORDS[3-now],
+                               ALLOY_ENCRYPTED_DOWNLOAD=str(target))
+        WriterHandler.rest_of_download.clear()
+        self.phase('password-change', 'data-create', profile, self.steps(['open', ''], ['seed', 'kept', 'seeded'], self.write('change'),
+            ['each', '', None, dict(only=[self.urls[0]], expression=START_DOWNLOAD)], ['event', 'download-started'],
+            ['command', 'change-password', 'password-change'],
+            ['event', 'password-change-state'], self.wait('change'), ['request', self.server+'rest-of-download'],
+            ['event', 'download-ended'], ['command', 'finish', 'locked']), env=env(1))
+        told, state, ended = (self.event('password-change', name) for name in
+                              ('password-change', 'password-change-state', 'download-ended'))
+        self.boolean(12, 'the password changes below open pages', 'password', told['result'] == CHANGED, told)
+        self.boolean(12, 'the state says nothing of the change', 'state', state['unlocked'] and state['looks'] > 0, state)
+        self.boolean(12, 'a download goes on meanwhile', 'download',
+                     ended['complete'] and target.read_bytes() == DOWNLOAD, ended)
+        self.boolean(12, 'only the new password opens the profile', 'password', self.which(profile) == 2)
+        self.reports.append(f"password: changed after {told['milliseconds']} ms while everything writes")
+        got = self.phase('password-relock', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'], self.look('left'),
+            self.write('changeback'), ['command', 'change-password', 'password-change'], ['relock'], self.look('relocked'),
+            self.write('begin'), ['command', 'finish', 'locked']), env=env(2))
+        self.results += compare(12, 'data at rest after a change', kept(same(self.urls, 'kept')), got['static'], AT_REST)
+        self.results += judge(12, 'everything that was written during a change', self.urls, got['left'], self.acks(), 'change')
+        self.results += judge(12, 'the same after a lock in one process', self.urls, got['relocked'], self.acks(), 'changeback')
+        now, before, tag, killed = 1, None, 'begin', False
+        self.boolean(12, 'only the new password opens the profile', 'password', self.which(profile) == now)
+        for name, end in ((f'password-kill-{pause}', [['command', 'change-password'], ['sleep', pause]]) for pause in CHANGE_KILLS):
+            got = self.phase(name, 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write(name), end),
+                             kill=True, env=env(now))
+            self.results += judge(12, 'every site after a change that was killed' if killed else 'after a lock', self.urls, got['left'],
+                                  self.acks(), tag, before, killed=killed)
+            before, tag, killed, opens = got['left'], name, True, self.which(profile)
+            told = self.event(name, 'password-change')
+            # The page that gives the command may not have been heard yet, so either can be right.
+            self.boolean(12, 'exactly one password opens after a kill', 'password',
+                         opens == 3-now if told and told['result'] == CHANGED else opens in PASSWORDS, [told, now, opens])
+            self.reports.append(f"{name}: {'changed' if opens != now else 'not changed'}, {'answered' if told else 'no answer'}")
+            now = opens if opens in PASSWORDS else now
+        for ending, moment in CHANGE_LOCKS:
+            name = f'password-{ending}-{moment}'
+            got = self.phase(name, 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write(name),
+                ['command', f'change-password-and-{ending}:{moment}', 'locked'], ['event', 'password-change']), env=env(now))
+            self.results += judge(12, 'every site after a change that was killed' if killed else 'every site after a change and a lock',
+                                  self.urls, got['left'], self.acks(), tag, before, killed=killed)
+            before, tag, killed, opens = got['left'], name, False, self.which(profile)
+            told = self.event(name, 'password-change')
+            self.boolean(12, f'the answer names the password that opens, {ending} after {moment} ms', 'password',
+                         change_agrees(told['result'], now, opens), [told, now, opens])
+            self.reports.append(f"{name}: answer {told['result']} after {told['milliseconds']} ms")
+            now = opens if opens in PASSWORDS else now
+        got = self.phase('password-after', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['read', '', 'static'],
+            ['command', 'finish', 'locked']), env=env(now))
+        self.results += judge(12, 'every site after a change and a lock', self.urls, got['left'], self.acks(), tag)
+        self.results += compare(12, 'data at rest after all of them', kept(same(self.urls, 'kept')), got['static'], AT_REST)
+
     def closed_with_error(self, run, file, name):
         """Whether the profile closed by itself. It then has to say why."""
         closed = self.event(run, 'closed')
@@ -1003,7 +1106,7 @@ class Whole:
 
 
 GROUPS = {'writing': Whole.writing, 'decay': Whole.decay, 'session': Whole.session, 'embedded': Whole.embedded,
-          'memory': Whole.memory, 'dropped': Whole.dropped, 'last-moment': Whole.last_moment,
+          'memory': Whole.memory, 'dropped': Whole.dropped, 'last-moment': Whole.last_moment, 'password': Whole.password,
           'damaged': Whole.damaged, 'each-file': Whole.each_file, 'full': Whole.full, 'many': Whole.many}
 
 

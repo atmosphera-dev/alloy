@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // An app with regular off-screen views that inspects its own pages, driven by
-// regular_devtools_probe.py and regular_page_probe.py: one JSON command per input
+// regular_devtools_probe.py, regular_page_probe.py and regular_answers_probe.py: one JSON command per input
 // line, one JSON event per output line. DevTools goes in through SendDevToolsMessage, or for one case
 // ExecuteDevToolsMethod, and comes back only through OnDevToolsMessage.
 #include <cstdio>
@@ -23,6 +23,7 @@
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
+#include "include/cef_origin_whitelist.h"
 #include "include/cef_parser.h"
 #include "include/cef_registration.h"
 #include "include/cef_request_handler.h"
@@ -356,6 +357,7 @@ constexpr char kPageScheme[] = "page";
 struct Answer {
   std::string type = "text/html", body = "<!doctype html><title>own</title><p>own</p>";
   CefResponse::HeaderMap headers;
+  int status = 200;
 };
 std::map<std::string, Answer> answers;
 
@@ -368,7 +370,7 @@ class OwnPage final : public CefResourceHandler {
   void GetResponseHeaders(CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
     response->SetHeaderMap(answer_.headers);
     response->SetMimeType(answer_.type);
-    response->SetStatus(200);
+    response->SetStatus(answer_.status);
     length = body_.size();
   }
   bool Read(void* out, int room, int& read, CefRefPtr<CefResourceReadCallback>) override {
@@ -504,10 +506,21 @@ void Perform(const std::string& line) {
         kOwnScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
         kPlainScheme, "", new OwnPages) && contexts[name].request->RegisterSchemeHandlerFactory(
         kPageScheme, "", new OwnPages));
+  } else if (verb == "own-site") {  // The app answers for a host of the web.
+    EmitResult("own-site", name, contexts[name].request->RegisterSchemeHandlerFactory(
+        "http", text("host"), new OwnPages));
+  } else if (verb == "allow") {
+    EmitResult("allow", name, CefAddCrossOriginWhitelistEntry(text("origin"), text("scheme"),
+                                                             text("host"), false));
   } else if (verb == "own-answer") {
     Answer& answer = answers[text("url")];
     answer.type = text("type");
     answer.body = text("body");
+    if (auto bytes = CefBase64Decode(text("bytes"))) {
+      answer.body.assign(static_cast<const char*>(bytes->GetRawData()), bytes->GetSize());
+    }
+    answer.status = command->HasKey("status") ? command->GetInt("status") : 200;
+    answer.headers.clear();
     auto headers = command->GetDictionary("headers");
     CefDictionaryValue::KeyList keys;
     headers->GetKeys(keys);

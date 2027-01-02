@@ -51,6 +51,7 @@ class PageServer:
         self.pages = {'/': (200, PLAIN, None), **(pages or {})}
         self.certificate, self.port, self.server = certificate, port, None
         self.asked, self.languages = [], []  # The latter by site and path.
+        self.cookies = []  # As each request named them, or None.
         self.held, self.release = threading.Event(), threading.Event()
 
     def start(self):
@@ -61,6 +62,7 @@ class PageServer:
             def do_GET(self):
                 path = urlsplit(self.path).path
                 outer.asked.append(path)
+                outer.cookies.append(self.headers['Cookie'])
                 outer.languages.append((self.headers['Host'].split(':')[0], path,
                                         self.headers['Accept-Language']))
                 if path == '/held':

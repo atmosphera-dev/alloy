@@ -1957,6 +1957,11 @@
       "patch": "cef/0393-page-size-of-one-view.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0395-answers-of-the-app-keep-their-origin.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

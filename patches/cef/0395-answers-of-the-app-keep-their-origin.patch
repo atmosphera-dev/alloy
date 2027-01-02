@@ -1,0 +1,89 @@
+--- a/libcef/browser/net_service/proxy_url_loader_factory.cc
++++ b/libcef/browser/net_service/proxy_url_loader_factory.cc
+@@ -15,6 +15,7 @@
+ #include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
++#include "brave/alloy/app_network/app_answer.h"
+ #include "cef/libcef/browser/context.h"
+ #include "cef/libcef/browser/origin_whitelist_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
+@@ -156,19 +157,11 @@
+   return disabled;
+ }
+ 
+-// Match logic in devtools_url_loader_interceptor.cc
+-// InterceptionJob::CalculateResponseTainting.
+-network::mojom::FetchResponseType CalculateResponseTainting(
+-    bool should_check_cors,
+-    network::mojom::RequestMode mode,
+-    bool tainted_origin) {
+-  if (should_check_cors) {
+-    return network::mojom::FetchResponseType::kCors;
+-  }
+-  if (mode == network::mojom::RequestMode::kNoCors && tainted_origin) {
+-    return network::mojom::FetchResponseType::kOpaque;
+-  }
+-  return network::mojom::FetchResponseType::kBasic;
++// Whether the app lets the origin of |request| read its address.
++bool IsReadingAllowed(const network::ResourceRequest& request) {
++  return request.request_initiator &&
++         HasCrossOriginWhitelistEntry(*request.request_initiator,
++                                      url::Origin::Create(request.url));
+ }
+ 
+ }  // namespace
+@@ -372,6 +365,8 @@
+   bool request_was_redirected_ = false;
+   int redirect_limit_ = net::URLRequest::kMaxRedirects;
+   bool redirect_in_progress_ = false;
++  // A redirect led from one foreign origin to another one.
++  bool tainted_origin_ = false;
+ 
+   // To avoid sending multiple OnReceivedError callbacks.
+   bool sent_error_callback_ = false;
+@@ -540,18 +535,9 @@
+   // Maybe update |credentials_mode| for fetch requests.
+   if (request_.credentials_mode ==
+       network::mojom::CredentialsMode::kSameOrigin) {
+-    // Match logic in devtools_url_loader_interceptor.cc
+-    // InterceptionJob::FollowRedirect.
+-    bool tainted_origin = false;
+-    if (redirect_in_progress_ && request_.request_initiator &&
+-        !url::IsSameOriginWith(request_.url, original_url_) &&
+-        !request_.request_initiator->IsSameOriginWith(original_url_)) {
+-      tainted_origin = true;
+-    }
+-
+     // Match logic in CorsURLLoader::StartNetworkRequest.
+-    const auto response_tainting = CalculateResponseTainting(
+-        should_check_cors, request_.mode, tainted_origin);
++    const auto response_tainting = alloy::ResponseTainting(
++        request_, tainted_origin_, IsReadingAllowed(request_));
+     original_crendentials_mode_ = request_.credentials_mode;
+     request_.credentials_mode =
+         network::cors::CalculateCredentialsFlag(request_.credentials_mode,
+@@ -1092,6 +1078,8 @@
+   target_client_->OnReceiveRedirect(new_redirect_info,
+                                     std::move(current_response_));
+ 
++  tainted_origin_ |=
++      alloy::RedirectTaintsOrigin(request_, new_redirect_info.new_url);
+   request_.url = new_redirect_info.new_url;
+   request_.method = new_redirect_info.new_method;
+   request_.site_for_cookies = new_redirect_info.new_site_for_cookies;
+@@ -1209,6 +1197,14 @@
+       }
+     }
+ 
++    // Without this the page takes an answer of the app for one of its own
++    // origin, and reads for example the pixels of a picture.
++    if (stream_loader_ && !is_redirect &&
++        request_.mode != network::mojom::RequestMode::kNavigate) {
++      current_response_->response_type = alloy::ResponseTainting(
++          request_, tainted_origin_, IsReadingAllowed(request_));
++    }
++
+     // Resume handling of client messages after continuing from an async
+     // callback.
+     if (proxied_client_receiver_.is_bound()) {

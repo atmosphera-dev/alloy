@@ -72,7 +72,7 @@ SPDX-License-Identifier = "LGPL-3.0-or-later"
 SPDX-FileCopyrightText = "Alex Indigo"
 
 [[annotations]]
-path = "docs/images/alloy-logo.webp"
+path = "docs/images/alloy-logo-*.webp"
 precedence = "override"
-SPDX-License-Identifier = "Apache-2.0"
+SPDX-License-Identifier = "LicenseRef-NonCommercial-Artwork"
 SPDX-FileCopyrightText = "Alex Indigo"

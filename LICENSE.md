@@ -26,6 +26,12 @@ and verbatim-copy terms. You should have received a copy of the GNU Lesser
 General Public License and the GNU General Public License along with Alloy.
 If not, see <https://www.gnu.org/licenses/>.
 
+## Artwork
+
+The logo files in `docs/images/` are not part of the LGPL grant. They are
+licensed for non-commercial use only, see
+[LicenseRef-NonCommercial-Artwork](LICENSES/LicenseRef-NonCommercial-Artwork.txt).
+
 ## Third-party material
 
 Alloy is applied on top of Chromium and the Chromium Embedded Framework
